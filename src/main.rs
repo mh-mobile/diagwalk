@@ -32,7 +32,7 @@ const HELP: &str = "archify の図を、ターミナルで動かして読む。
 --repo は一度渡せば、次からは覚えている。
 
 DIAGWALK_MODEL  質問に答えるモデル（既定は sonnet）
-ARCHIFY         archify.mjs の場所（既定は ~/.agents/skills/archify/bin/archify.mjs）";
+ARCHIFY         archify.mjs の場所（既定は ~/.agents/skills/archify か ~/.claude/skills/archify の bin/archify.mjs）";
 
 #[derive(Default, Debug, PartialEq)]
 struct Args {
@@ -152,6 +152,10 @@ fn start() -> Result<(), String> {
     // 1 つがだめでも、ほかは開く
     if views.is_empty() {
         return Err(bad.join("\n"));
+    }
+    if let Some(w) = page::warning() {
+        eprintln!("{w}");
+        views[0].say = w;
     }
     if !bad.is_empty() {
         eprintln!("{}", bad.join("\n"));

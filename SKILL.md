@@ -10,7 +10,15 @@ disable-model-invocation: true
 題材を調べて archify の JSON を書き、ユーザーのターミナルで開いてもらう。
 同じ JSON から HTML もできる（archify が作る）。**図を自分で文字に描かない。**
 
-要るもの：archify スキル（`~/.agents/skills/archify`）と Node、Rust 1.88 以上（rustup があれば 1.95 を使う）。表示は archify 3.3 の HTML を読む。初めて開くときだけ、ビルドに 1 分ほどかかる。
+要るもの：archify スキル（3.3 で試した。`~/.agents/skills/archify` か `~/.claude/skills/archify`）と Node 18 以上、Rust 1.88 以上（rustup があれば 1.95 を使う）。初めて開くときだけ、ビルドに 1 分ほどかかる。
+
+archify がなければ、入れ方を伝え、入れてよいかを尋ねる（勝手に入れない）：
+
+```sh
+npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
+```
+
+開くと、試していない版の archify では警告が出る。図が崩れていたら、それを伝える。
 
 ## 1. 調べる
 
@@ -61,4 +69,4 @@ archify の検査が通り、HTML ができ、ターミナルでの見た目が�
 
 - `rustup run 1.95.0 cargo test`。
 - **tmux だけで見た目を確かめない。** 端末の種類で壊れ方が違う（curses は Ghostty で罫線を壊した）。`TERM=xterm-ghostty` と `xterm-256color` の pty で動かし、端末エミュレーターの画像で見る。
-- archify の HTML の属性（`data-node-id`、`data-edge-from`、`data-composition-points`、`archify-source-evidence-data`）に頼っている。archify を上げたら、10 種類の例を `--print` で通す。
+- archify の HTML の属性（`data-node-id`、`data-edge-from`、`data-composition-points`、`archify-source-evidence-data`）に頼っている。archify を上げたら、10 種類の例を `--print` で通し、通れば `src/page.rs` の `TRIED` を上げる。
