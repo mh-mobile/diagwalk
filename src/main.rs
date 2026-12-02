@@ -32,7 +32,7 @@ const HELP: &str = "archify の図を、ターミナルで動かして読む。
 --repo は一度渡せば、次からは覚えている。
 
 DIAGWALK_MODEL  質問に答えるモデル（既定は sonnet）
-ARCHIFY         archify.mjs の場所（既定は ~/.agents/skills/archify か ~/.claude/skills/archify の bin/archify.mjs）";
+ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）";
 
 #[derive(Default, Debug, PartialEq)]
 struct Args {

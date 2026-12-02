@@ -10,7 +10,7 @@ disable-model-invocation: true
 題材を調べて archify の JSON を書き、ユーザーのターミナルで開いてもらう。
 同じ JSON から HTML もできる（archify が作る）。**図を自分で文字に描かない。**
 
-要るもの：archify スキル（3.3.3 で試した。`~/.agents/skills/archify` か `~/.claude/skills/archify`）と Node 18 以上、Rust 1.88 以上（rustup があれば 1.95 を使う）。初めて開くときだけ、ビルドに 1 分ほどかかる。
+要るもの：archify スキル（3.3.4 で試した。`~/.claude/skills/archify` か `~/.agents/skills/archify`。両方あれば前を使う）と Node 18 以上、Rust 1.88 以上（rustup があれば 1.95 を使う）。初めて開くときだけ、ビルドに 1 分ほどかかる。
 
 archify がなければ、入れ方を伝え、入れてよいかを尋ねる（勝手に入れない）：
 

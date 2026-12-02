@@ -25,7 +25,8 @@ fn find() -> Result<(PathBuf, Option<String>), String> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let script = match std::env::var_os("ARCHIFY") {
         Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
-        None => [".agents/skills/archify", ".claude/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file()),
+        // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
+        None => [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file()),
     }
     .ok_or(MISSING)?;
     let release = script.parent().and_then(Path::parent).map(|d| d.join("skill-release.json"));
