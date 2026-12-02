@@ -12,6 +12,7 @@ mod text;
 mod ui;
 mod view;
 
+use ask::Agent;
 use finish::Finish;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::crossterm::{cursor, execute, style::Print, terminal};
@@ -29,10 +30,12 @@ const HELP: &str = "archify の図を、ターミナルで動かして読む。
   diagwalk                                                 ~/.diagwalk にある図を全部開く（tab で次の図）
   diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
 
---session id  図を作った claude の会話。? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
+--session id  図を作った Claude Code か Codex の会話。質問はその会話のエージェントに聞く。
+              ? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
 --repo と --session は一度渡せば、次からは覚えている。
 
-DIAGWALK_MODEL  質問に答えるモデル（既定は sonnet）
+DIAGWALK_AGENT  会話が分からないときに聞くほう（claude か codex。既定は入っているほう、両方なら claude）
+DIAGWALK_MODEL  質問に答えるモデル（既定は、claude なら sonnet、codex なら codex の既定）
 ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）";
 
 #[derive(Default, Debug, PartialEq)]
@@ -98,6 +101,15 @@ fn shelf(dir: &Path) -> Vec<PathBuf> {
     list(dir).into_iter().chain(samples).collect()
 }
 
+/// 図を作った会話の id を、図の隣に覚えておく。渡されなければ、前に覚えたもの。
+fn remember(file: &Path, session: Option<&str>) -> Option<String> {
+    let memo = file.with_extension("session");
+    if let Some(s) = session {
+        let _ = std::fs::write(&memo, s);
+    }
+    session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()).filter(|s| is_id(s)))
+}
+
 fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View, String> {
     // 一度渡されたリポジトリを、次からも使う
     let memo = file.with_extension("repo");
@@ -126,12 +138,11 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         format!("archify{version} の HTML の形が変わったかもしれない（{what}）")
     });
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
-    // 図を作った会話も、覚えておく
-    let memo = file.with_extension("session");
-    if let Some(s) = session {
-        let _ = std::fs::write(&memo, s);
-    }
-    v.session = session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()).filter(|s| is_id(s)));
+    // 会話の記録があるエージェントに聞く（写せる）。記録がなければ、入っているほうに、写さずに聞く
+    let session = remember(file, session);
+    let agent = session.as_deref().and_then(Agent::of);
+    v.session = session.filter(|_| agent.is_some());
+    v.agent = agent.unwrap_or_else(Agent::guess);
     if let Some(w) = doubt {
         eprintln!("{}：{w}", file.display());
         v.say = w;
@@ -462,11 +473,13 @@ mod tests {
         std::fs::remove_dir_all(dir.join("r")).unwrap();
         assert_eq!(load(&file, None, None).unwrap().repo, None, "なくなったリポジトリは使わない");
         let id = "3001a980-f25f-4182-beda-e82d8010abd5";
-        assert_eq!(load(&file, None, None).unwrap().session, None);
-        load(&file, None, Some(id)).unwrap();
-        assert_eq!(load(&file, None, None).unwrap().session.as_deref(), Some(id));
+        assert_eq!(remember(&file, None), None);
+        assert_eq!(remember(&file, Some(id)).as_deref(), Some(id));
+        assert_eq!(remember(&file, None).as_deref(), Some(id));
+        // 記録のない会話は、覚えていても写さない
+        assert_eq!(load(&file, None, Some(id)).unwrap().session, None);
         std::fs::write(file.with_extension("session"), "--x").unwrap();
-        assert_eq!(load(&file, None, None).unwrap().session, None, "壊れた控えは使わない");
+        assert_eq!(remember(&file, None), None, "壊れた控えは使わない");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

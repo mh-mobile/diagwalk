@@ -1,6 +1,6 @@
 //! 1 枚の図を見ている状態と、押されたキーでどう変わるか。
 
-use crate::ask::{Deep, HOW, ask};
+use crate::ask::{Agent, Deep, HOW, ask};
 use crate::canvas::Canvas;
 use crate::code;
 use crate::graph::{self, Lit, Way};
@@ -61,6 +61,8 @@ pub struct View {
     pub repo: Option<PathBuf>,
     /// 図を作った claude の会話。深く聞くとき、写して続ける
     pub session: Option<String>,
+    /// 質問に答えるエージェント。図を作った会話のほう
+    pub agent: Agent,
     pub at: usize,
     pub mode: Mode,
     pub play: bool,
@@ -108,6 +110,7 @@ impl View {
             page,
             repo,
             session: None,
+            agent: Agent::Claude,
             at: 0,
             mode: Mode::Play,
             play: true,
@@ -588,7 +591,7 @@ impl View {
         let how = if deep {
             let rev = self.d.rev.as_deref().map_or(String::new(), |r| format!("図は版 {} のコードをもとにしている。作業中のファイルは、それと違うことがある。", &r[..r.len().min(8)]));
             // --repo がなければ、道具は渡していない
-            let read = if self.repo.is_some() { format!("渡した資料に加えて、Read、Grep、Glob でこの場所のコードを読み、確かめてから、{rev}") } else { "これまでの会話と渡した資料をもとに、".into() };
+            let read = if self.repo.is_some() { format!("渡した資料に加えて、この場所のコードを読んで確かめてから、{rev}") } else { "これまでの会話と渡した資料をもとに、".into() };
             format!(
                 "これまでの会話があれば、それは図を作るために調べた記録。いまは、図を見ている人の質問に答える。\
                  {read}日本語で答える。コードに触れるときは path:行 を添える。分からないことは、分からないと言う。"
@@ -619,9 +622,9 @@ impl View {
         let place = if self.code.is_some() && from.is_none() { Place::Node(self.at) } else { place };
         let mut t = Talk::new(place, from, code, q);
         // 深く聞くなら、リポジトリを読ませ、図を作った会話を写す
-        let deep = deep.then(|| Deep { dir: self.repo.clone(), session: self.session.clone().filter(|s| crate::ask::known(s)) });
+        let deep = deep.then(|| Deep { dir: self.repo.clone(), session: self.session.clone() });
         t.deep = deep.is_some();
-        t.asking = Some(ask(prompt, deep));
+        t.asking = Some(ask(prompt, self.agent, deep));
         self.talk.push(t);
         let n = self.talk.len() - 1;
         self.latest = Some(n);
@@ -734,7 +737,7 @@ pub mod tests {
         assert!(!no_repo.contains("Grep") && no_repo.contains("これまでの会話と渡した資料"), "{no_repo}");
         v.repo = Some("/r".into());
         let (quick, deep) = (v.prompt("x", None, false), v.prompt("x", None, true));
-        assert!(deep.contains("Read、Grep、Glob") && deep.contains("版 01234567") && !deep.contains("渡した資料だけ"), "{deep}");
+        assert!(deep.contains("この場所のコードを読んで") && deep.contains("版 01234567") && !deep.contains("渡した資料だけ"), "{deep}");
         assert!(quick.contains("渡した資料だけ") && !quick.contains("Grep"));
         for p in [&quick, &deep] {
             assert!(p.ends_with(&format!("答え方：{HOW}")) && !p.contains("文以内"), "{p}");

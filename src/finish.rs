@@ -31,7 +31,7 @@ pub fn prompt(views: &[View]) -> String {
 
 impl Finish {
     pub fn start(views: &[View]) -> Finish {
-        Finish { draft: String::new(), done: false, scroll: 0, asking: Some(ask(prompt(views), None)) }
+        Finish { draft: String::new(), done: false, scroll: 0, asking: Some(ask(prompt(views), views[0].agent, None)) }
     }
 
     #[cfg(test)]
@@ -44,6 +44,7 @@ impl Finish {
         while let Ok(p) = asking.rx.try_recv() {
             match p {
                 Piece::Text(t) => self.draft.push_str(&clean(&t)),
+                Piece::Whole(t) => self.draft = clean(&t),
                 Piece::Reading(_) => {}
                 Piece::Done => self.done = true,
                 Piece::Failed(why) => {

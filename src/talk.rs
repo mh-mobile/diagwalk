@@ -48,6 +48,8 @@ impl Talk {
         while let Ok(p) = asking.rx.try_recv() {
             match p {
                 Piece::Text(t) => self.a.push_str(&clean(&t).replace('`', "")),
+                // ひとまとめに届く答えは、前に届いた前置きと置き換える
+                Piece::Whole(t) => self.a = clean(&t).replace('`', ""),
                 // 道具を使う前の前置きは、答えではない
                 Piece::Reading(r) => (self.a, self.reading) = (String::new(), clean(&r)),
                 Piece::Done => {
@@ -311,6 +313,11 @@ mod tests {
         t.asking = Some(given(vec![Text("- `a.rs:1` の答え。\n* 次。\n-1 は残す".into()), Done]));
         t.listen();
         assert_eq!((t.a.as_str(), t.done), ("a.rs:1 の答え。\n次。\n-1 は残す", true));
+        // Codex はひとまとめに届く。道具を使わずに前置きのあと答えが来ても、前置きは残らない
+        let mut c = Talk::new(Place::Whole, None, None, "q".into());
+        c.asking = Some(given(vec![Whole("確認します。\n".into()), Whole("`a.rs:1` です。".into()), Done]));
+        c.listen();
+        assert_eq!((c.a.as_str(), c.done), ("a.rs:1 です。", true));
         let d = three();
         let back = load(&d, &save(&d, std::slice::from_ref(&t)));
         assert!(back[0].deep && markdown(&d, &back).contains("**問** q（コードを読んで答えた）"));

@@ -1,20 +1,83 @@
-//! 質問を `claude -p` に渡し、答えを届いた順に受け取る。設定は読ませない。
-//! ふつうは道具を渡さない（答えるだけ）。深く聞くときは、読むだけの道具（Read、Grep、Glob）を渡し、
-//! 図を作った会話があれば、それを写して続ける（`--fork-session`。元の会話には書かない。写しも残さない）。
+//! 質問を、図を作ったエージェント（Claude Code か Codex）に渡し、答えを届いた順に受け取る。
+//! 本人の設定（MCP、hooks、通知）は読ませない。
+//!
+//! - Claude：ふつうは道具なし。深く聞くときは Read、Grep、Glob だけ、作業の場所の中だけ。
+//!   図を作った会話があれば `--resume --fork-session` で写して続ける（元の会話に書かず、写しも残さない）。
+//! - Codex：道具を外せないので、読むだけのサンドボックスで動かす（書けないが、読むのは場所を選ばない）。
+//!   図を作った会話があれば `exec fork` で写して続ける（`--ephemeral` で写しは残さない）。
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Piece {
+    /// 答えの続き（Claude は少しずつ届く）
     Text(String),
+    /// 答えの全文。前に届いたものと置き換える（Codex はひとまとめに届く）
+    Whole(String),
     /// 道具を使った（深く聞いたとき）。何を読んでいるか
     Reading(String),
     Done,
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+        }
+    }
+
+    /// その会話の記録が、どちらにあるか。なければ写せない。
+    pub fn of(session: &str) -> Option<Agent> {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let codex = std::env::var_os("CODEX_HOME").map_or(home.join(".codex"), PathBuf::from);
+        Agent::found(&home.join(".claude"), &codex, session)
+    }
+
+    /// Claude は projects/<場所>/<id>.jsonl、Codex は sessions/<年>/<月>/<日>/rollout-<時刻>-<id>.jsonl。
+    fn found(claude: &Path, codex: &Path, session: &str) -> Option<Agent> {
+        let mine = std::fs::read_dir(claude.join("projects")).into_iter().flatten().flatten().any(|d| d.path().join(format!("{session}.jsonl")).is_file());
+        if mine {
+            Some(Agent::Claude)
+        } else if has(&codex.join("sessions"), &format!("-{session}.jsonl")) {
+            Some(Agent::Codex)
+        } else {
+            None
+        }
+    }
+
+    /// 会話が分からないとき：DIAGWALK_AGENT、なければ入っているほう（claude を先に）。
+    pub fn guess() -> Agent {
+        match std::env::var("DIAGWALK_AGENT").as_deref() {
+            Ok("codex") => Agent::Codex,
+            Ok("claude") => Agent::Claude,
+            _ if !on_path("claude") && on_path("codex") => Agent::Codex,
+            _ => Agent::Claude,
+        }
+    }
+}
+
+/// その名前で終わるファイルが、下のどこかにあるか（Codex は日付のフォルダーに分けて置く）。
+fn has(dir: &Path, end: &str) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() { has(&p, end) } else { p.to_string_lossy().ends_with(end) }
+    })
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
 pub struct Asking {
@@ -23,7 +86,7 @@ pub struct Asking {
 }
 
 impl Drop for Asking {
-    /// 待っている間に閉じられたら、claude も止める。
+    /// 待っている間に閉じられたら、エージェントも止める。
     fn drop(&mut self) {
         if let Some(Ok(mut c)) = self.child.as_ref().map(|c| c.lock()) {
             let _ = c.kill();
@@ -32,10 +95,12 @@ impl Drop for Asking {
     }
 }
 
-/// 1 行の JSON から、答えの続きを取り出す。
+/// 1 行の JSON から、答えの続きを取り出す。Claude（stream-json）と Codex（exec --json）の両方。
 fn piece(line: &str) -> Option<Piece> {
     let v: Value = serde_json::from_str(line).ok()?;
+    let item = &v["item"];
     match v["type"].as_str()? {
+        // Claude
         "stream_event" if v["event"]["delta"]["type"] == "text_delta" => Some(Piece::Text(v["event"]["delta"]["text"].as_str()?.into())),
         "result" if v["is_error"] == true => Some(Piece::Failed(v["result"].as_str().unwrap_or("claude が失敗しました").into())),
         "result" => Some(Piece::Done),
@@ -44,6 +109,16 @@ fn piece(line: &str) -> Option<Piece> {
             let what = [&i["file_path"], &i["pattern"], &i["path"]].into_iter().find_map(|s| s.as_str()).unwrap_or("");
             Piece::Reading(format!("{} {what}", c["name"].as_str().unwrap_or("")))
         }),
+        // Codex
+        "item.completed" if item["type"] == "agent_message" => Some(Piece::Whole(item["text"].as_str()?.into())),
+        "item.started" if item["type"] == "command_execution" => {
+            let command = item["command"].as_str()?;
+            // 「/bin/zsh -lc 'cat a.rs'」の、中のコマンドだけ
+            Some(Piece::Reading(command.split_once(" -lc ").map_or(command, |c| c.1.trim_matches('\'')).into()))
+        }
+        "turn.completed" => Some(Piece::Done),
+        "turn.failed" => Some(Piece::Failed(v["error"]["message"].as_str().unwrap_or("codex が失敗しました").into())),
+        "error" => Some(Piece::Failed(v["message"].as_str().unwrap_or("codex が失敗しました").into())),
         _ => None,
     }
 }
@@ -54,51 +129,70 @@ pub const HOW: &str = "最初の 1 文で、問いに直接答える。そのあ
      （「どこ」「はい・いいえ」なら 1〜2 文、「なぜ」「どう動く」なら 3〜5 文が目安。詳しくと頼まれたら長くてよい）。\
      1 文に 1 つのことを、60 字くらいまでで書く。箇条書きにせず、文で書く。";
 
-/// 深く聞くとき：読んでよい場所（なければ、何も読ませない）と、写す会話。
+/// 深く聞くとき：読んでよい場所と、写す会話。
 pub struct Deep {
     pub dir: Option<PathBuf>,
     pub session: Option<String>,
 }
 
-/// 図を作った会話の記録があるか。なければ、写せない。
-pub fn known(session: &str) -> bool {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().any(|d| d.path().join(format!("{session}.jsonl")).is_file())
-}
+/// Codex の道具のうち、答えるのに要らないもの（本人の MCP、ブラウザ、画面の操作、Web、画像、目標、ほかのエージェント）は外す。
+const CODEX: &[&str] = &[
+    "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
+    "--disable", "browser_use", "--disable", "computer_use", "--disable", "apps", "--disable", "in_app_browser",
+    "--disable", "multi_agent", "--disable", "goals", "--disable", "image_generation", "--disable", "skill_search",
+    "-c", "web_search=\"disabled\"", "-c", "sandbox_mode=\"read-only\"", "-c", "model_reasoning_effort=\"low\"",
+];
 
-pub fn ask(prompt: String, deep: Option<Deep>) -> Asking {
-    let (tx, rx) = channel();
-    let program = std::env::var("DIAGWALK_CLAUDE").unwrap_or("claude".into());
-    let model = std::env::var("DIAGWALK_MODEL").unwrap_or("sonnet".into());
-    let mut cmd = Command::new(program);
-    cmd.arg("-p");
-    if let Some(d) = &deep {
-        // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
-        cmd.args(["--effort", "low", "--append-system-prompt", HOW]);
-        if let Some(s) = &d.session {
-            cmd.args(["--resume", s, "--fork-session"]);
+fn command(agent: Agent, deep: Option<Deep>) -> Command {
+    match agent {
+        Agent::Claude => {
+            let mut cmd = Command::new(std::env::var("DIAGWALK_CLAUDE").unwrap_or("claude".into()));
+            cmd.arg("-p");
+            if let Some(d) = &deep {
+                // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
+                cmd.args(["--effort", "low", "--append-system-prompt", HOW]);
+                if let Some(s) = &d.session {
+                    cmd.args(["--resume", s, "--fork-session"]);
+                }
+            }
+            match deep.and_then(|d| d.dir) {
+                // 作業の場所がなければ、道具は渡さない（一時フォルダーを読ませない）
+                None => cmd.args(["--tools", ""]).current_dir(std::env::temp_dir()),
+                // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
+                Some(dir) => {
+                    let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk"];
+                    cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(dir)
+                }
+            };
+            let model = std::env::var("DIAGWALK_MODEL").unwrap_or("sonnet".into());
+            cmd.args(["--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
+                .args(["--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", &model]);
+            cmd
+        }
+        Agent::Codex => {
+            let mut cmd = Command::new(std::env::var("DIAGWALK_CODEX").unwrap_or("codex".into()));
+            cmd.arg("exec");
+            if let Some(s) = deep.as_ref().and_then(|d| d.session.as_ref()) {
+                cmd.args(["fork", s]);
+            }
+            cmd.arg("-").args(CODEX);
+            // 既定は Codex の既定のモデル（本人の設定は読まない）
+            if let Ok(m) = std::env::var("DIAGWALK_MODEL") {
+                cmd.args(["-m", &m]);
+            }
+            cmd.current_dir(deep.and_then(|d| d.dir).unwrap_or(std::env::temp_dir()));
+            cmd
         }
     }
-    match deep.and_then(|d| d.dir) {
-        // 作業の場所がなければ、道具は渡さない（一時フォルダーを読ませない）
-        None => cmd.args(["--tools", ""]).current_dir(std::env::temp_dir()),
-        // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
-        Some(dir) => {
-            let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk"];
-            cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(dir)
-        }
-    };
-    let child = cmd
-        .args(["--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
-        .args(["--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", &model])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+}
+
+pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
+    let (tx, rx) = channel();
+    let child = command(agent, deep).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(Piece::Failed(format!("claude を実行できません：{e}")));
+            let _ = tx.send(Piece::Failed(format!("{} を実行できません：{e}", agent.name())));
             return Asking { rx, child: None };
         }
     };
@@ -154,5 +248,46 @@ mod tests {
         for other in ["", "not json", r#"{"type":"system"}"#, r#"{"type":"assistant","message":{}}"#, r#"{"type":"stream_event","event":{"type":"message_stop"}}"#] {
             assert!(piece(other).is_none(), "{other}");
         }
+    }
+
+    #[test]
+    fn the_agent_is_the_one_that_kept_the_conversation() {
+        let d = std::env::temp_dir().join(format!("diagwalk-agent-{}", std::process::id()));
+        let (claude, codex) = (d.join("claude"), d.join("codex"));
+        std::fs::create_dir_all(claude.join("projects/-r")).unwrap();
+        std::fs::create_dir_all(codex.join("sessions/2026/12/02")).unwrap();
+        std::fs::write(claude.join("projects/-r/aaa.jsonl"), "").unwrap();
+        std::fs::write(codex.join("sessions/2026/12/02/rollout-2026-12-02T23-01-58-bbb.jsonl"), "").unwrap();
+        assert_eq!(Agent::found(&claude, &codex, "aaa"), Some(Agent::Claude));
+        assert_eq!(Agent::found(&claude, &codex, "bbb"), Some(Agent::Codex));
+        assert_eq!(Agent::found(&claude, &codex, "ccc"), None);
+        assert_eq!(Agent::found(&claude, &codex, "b"), None, "id の終わりだけでは合わない");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 実際に codex exec --json が出した行（2026-12-02、codex-cli 0.167.0）。
+    #[test]
+    fn a_codex_answer_comes_whole() {
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"01a2370f-e18c-72c0-aa64-19fb1182c3a8"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"シェルで確認します。\n"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'cat ./inside.txt'","status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'cat ./inside.txt'","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"答え。"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#,
+        ];
+        let got: Vec<String> = lines
+            .iter()
+            .filter_map(|l| piece(l))
+            .map(|p| match p {
+                Piece::Whole(t) => format!("whole {t}"),
+                Piece::Reading(t) => format!("reading {t}"),
+                Piece::Done => "done".into(),
+                Piece::Text(t) | Piece::Failed(t) => format!("other {t}"),
+            })
+            .collect();
+        assert_eq!(got, ["whole シェルで確認します。\n", "reading cat ./inside.txt", "whole 答え。", "done"]);
+        assert!(matches!(piece(r#"{"type":"turn.failed","error":{"message":"だめ"}}"#), Some(Piece::Failed(t)) if t == "だめ"));
     }
 }
