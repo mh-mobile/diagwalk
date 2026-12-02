@@ -595,7 +595,7 @@ impl View {
         let how = if deep {
             let rev = self.d.rev.as_deref().map_or(String::new(), |r| format!("図は版 {} のコードをもとにしている。作業中のファイルは、それと違うことがある。", &r[..r.len().min(8)]));
             // --repo がなければ、道具は渡していない
-            let read = if self.repo.is_some() { format!("渡した資料に加えて、この場所のコードを読んで確かめてから、{rev}") } else { "これまでの会話と渡した資料をもとに、".into() };
+            let read = if self.repo.is_some() { format!("{rev}渡した資料に加えて、この場所のコードを読んで確かめてから、") } else { "これまでの会話と渡した資料をもとに、".into() };
             format!(
                 "これまでの会話があれば、それは図を作るために調べた記録。いまは、図を見ている人の質問に答える。\
                  {read}日本語で答える。コードに触れるときは path:行 を添える。分からないことは、分からないと言う。"
@@ -741,7 +741,7 @@ pub mod tests {
         assert!(!no_repo.contains("Grep") && no_repo.contains("これまでの会話と渡した資料"), "{no_repo}");
         v.repo = Some("/r".into());
         let (quick, deep) = (v.prompt("x", None, false), v.prompt("x", None, true));
-        assert!(deep.contains("この場所のコードを読んで") && deep.contains("版 01234567") && !deep.contains("渡した資料だけ"), "{deep}");
+        assert!(deep.contains("違うことがある。渡した資料に加えて、この場所のコードを読んで確かめてから、日本語で答える。") && deep.contains("版 01234567") && !deep.contains("渡した資料だけ"), "{deep}");
         assert!(quick.contains("渡した資料だけ") && !quick.contains("Grep"));
         for p in [&quick, &deep] {
             assert!(p.ends_with(&format!("答え方：{HOW}")) && !p.contains("文以内"), "{p}");
