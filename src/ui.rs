@@ -656,7 +656,7 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         under.extend(wrap(&format!("{what} {s}▏"), r.width as usize).into_iter().map(|l| (l, Look::Mark)));
         let hint = match *what {
             '/' => "enter 探す  esc やめる",
-            crate::view::DEEP => "enter 深く聞く（コードを読む。数分と、多めの利用枠）  tab ふつうに  esc やめる",
+            crate::view::DEEP => "enter 深く聞く（コードを読む。数十秒と、多めの利用枠）  tab ふつうに  esc やめる",
             _ => "enter 聞く  tab 深く聞く  esc やめる",
         };
         under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, Look::Dim)));
