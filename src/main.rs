@@ -335,9 +335,18 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool) ->
     }
 }
 
+/// 見ている所をずらす（升）。
+fn pan(v: &mut View, dx: f64, dy: f64) {
+    if let Some(cam) = &mut v.cam {
+        (cam.0, cam.1) = (cam.0 + dx, cam.1 + dy);
+        (v.aim, v.free) = (*cam, true);
+    }
+}
+
 fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
     let wheel = |up: bool| if up { -3i32 } else { 3 };
     match kind {
+        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => pan(v, if kind == MouseEventKind::ScrollLeft { -6.0 } else { 6.0 }, 0.0),
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let by = wheel(kind == MouseEventKind::ScrollUp);
             if v.seen.panel.contains(p) {
@@ -349,7 +358,8 @@ fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
                 let most = c.lines.as_ref().map_or(0, |l| l.len().saturating_sub(1));
                 c.top = c.top.saturating_add_signed(by as isize).min(most);
             } else {
-                v.zoom = (v.zoom * if by < 0 { 1.1 } else { 1.0 / 1.1 }).clamp(0.4, 6.0);
+                // 図は動かす。トラックパッドの 2 本指はホイールとして届くので、大きさを変えると一気に 6 倍になっていた
+                pan(v, 0.0, by as f64);
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
@@ -367,10 +377,9 @@ fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
-            if let (Some((x, y)), Some(cam)) = (v.drag, &mut v.cam) {
-                cam.0 -= p.x as f64 - x as f64;
-                cam.1 -= p.y as f64 - y as f64;
-                (v.aim, v.free, v.drag) = (*cam, true, Some((p.x, p.y)));
+            if let Some((x, y)) = v.drag {
+                pan(v, x as f64 - p.x as f64, y as f64 - p.y as f64);
+                v.drag = Some((p.x, p.y));
             }
         }
         MouseEventKind::Up(_) => v.drag = None,
@@ -416,7 +425,8 @@ mod tests {
         assert_eq!((v.cam.unwrap(), v.free), ((cam.0 - 5.0, cam.1 - 2.0), true));
         mouse(&mut v, MouseEventKind::Up(MouseButton::Left), empty.into());
         mouse(&mut v, MouseEventKind::ScrollUp, (5, 5).into());
-        assert!(v.zoom > 1.0);
+        mouse(&mut v, MouseEventKind::ScrollRight, (5, 5).into());
+        assert_eq!((v.cam.unwrap(), v.zoom), ((cam.0 + 1.0, cam.1 - 5.0), 1.0), "ホイールでは動かすだけ");
         mouse(&mut v, MouseEventKind::ScrollDown, (139, 5).into());
         assert_eq!(v.scroll, 3);
         v.talk.push(view::tests::said(talk::Place::Whole, None, "問", "文。"));

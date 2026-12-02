@@ -41,9 +41,9 @@ const HELP: &[(&str, &str)] = &[
     ("t", "答えの文を選び、その文について聞く"),
     ("] / [", "質問のある場所を順に見る"),
     ("a", "答えに出てきた箱を光らせる"),
-    ("+ / - / 0", "大きさ（ホイールも）"),
+    ("+ / - / 0", "大きさ"),
     ("f", "全体を見る"),
-    ("ドラッグ", "図を動かす"),
+    ("ドラッグ", "図を動かす（ホイールも）"),
     ("PgUp / PgDn", "右の欄を動かす（ホイールも）"),
     ("tab / shift-tab", "次の図、前の図"),
     ("H", "いまの状態で HTML を開く"),
@@ -307,7 +307,15 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     if !v.free {
         v.aim = aim;
     }
-    let cam = *v.cam.get_or_insert(aim);
+    // 動かしても、図の外へは画面の半分まで（ホイールを回し続けて、何もない所に出ないように）
+    let edge = |lo: i32, hi: i32, room: i32| ((lo - room / 2) as f64, ((hi - room / 2).max(lo - room / 2)) as f64);
+    let ((xl, xh), (yl, yh)) = (edge(b.left, b.right, mw), edge(b.top, b.bottom, mh));
+    let cam = v.cam.get_or_insert(aim);
+    (cam.0, cam.1) = (cam.0.clamp(xl, xh), cam.1.clamp(yl, yh));
+    let cam = *cam;
+    if v.free {
+        v.aim = cam;
+    }
     let (x0, y0) = (cam.0.round() as i32, cam.1.round() as i32);
     // 登場者を上に残すなら、図の上端より上は見せない（見せると、残した登場者の下に本物がもう一度出る）
     let y0 = if pin > 0 { y0.max(b.top) } else { y0 };
@@ -773,6 +781,21 @@ mod tests {
                 if c.symbol().chars().next().is_some_and(|ch| wide(ch) == 2) {
                     assert_eq!(row.get(x + 1).map(|n| n.symbol()), Some(" "), "{}", c.symbol());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn moving_far_away_still_shows_the_diagram() {
+        for mut v in [view(), serial(60)] {
+            screen(&mut v, 120, 30);
+            for far in [(0.0, 1000.0), (1000.0, 0.0), (-1000.0, -1000.0)] {
+                let cam = v.cam.unwrap();
+                (v.free, v.cam) = (true, Some((cam.0 + far.0, cam.1 + far.1)));
+                let b = screen(&mut v, 120, 30);
+                let m = v.seen.map;
+                let seen = (m.top()..m.bottom()).flat_map(|y| (m.left()..m.right()).map(move |x| (x, y))).filter(|&p| b[p].symbol() != " ").count();
+                assert!(seen > 20, "{far:?}\n{}", text(&b));
             }
         }
     }
