@@ -243,7 +243,9 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                                     .filter_map(|p| p.split_once(','))
                                     .filter_map(|(x, y)| Some((number(x)? + now.dx, number(y)? + now.dy)))
                                     .collect();
-                                wires[n].class = class.into();
+                                // 戻りの線は、class ではなく stroke-dasharray で点線になる（シーケンス図）
+                                let dashed = if get("stroke-dasharray").is_empty() { "" } else { " dash" };
+                                wires[n].class = format!("{class}{dashed}");
                             }
                         }
                         ("path", Owner::Back) => {
@@ -461,6 +463,13 @@ pub mod tests {
         let d = read(&page(900, 400, &(wire("x", "a", "nobody", "0,0;9,9", "") + &wire("y", "a", "a", "0,0;9,9", "自") + &boxed("a", 1, 1, "A")))).unwrap();
         assert_eq!(d.edges.len(), 1);
         assert_eq!(d.edges[0].key, "y");
+    }
+
+    #[test]
+    fn a_line_drawn_with_dashes_is_dashed() {
+        let back = wire("r", "b", "a", "9,0;0,0", "返す").replace(r#"class="a-default""#, r#"class="a-default" stroke-dasharray="3,5""#);
+        let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B") + &wire("w", "a", "b", "0,0;9,0", "頼む") + &back))).unwrap();
+        assert_eq!(d.edges.iter().map(|e| e.class.contains("dash")).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]
