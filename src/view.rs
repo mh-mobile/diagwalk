@@ -562,6 +562,14 @@ impl View {
                 }
                 code += &format!("{}:{}（{}：{}）\n{}\n", s.path, s.line, name(n), s.label, code::around(&read[s.path.as_str()], s.line, 30));
             }
+            // 質問と線の名前に出てくる名前が、ほかにどこで使われているか
+            let label = self.step().map_or("", |n| self.d.edges[n].label.as_str());
+            for w in code::names(&format!("{q} {label}")) {
+                let hits = code::refs(repo, rev, w, 6);
+                if !hits.is_empty() {
+                    code += &format!("{w} が出てくる行（path:行:中身）\n{}\n", hits.join("\n"));
+                }
+            }
         }
         // コードを開いているなら、いま画面に見えている所も
         if let Some(CodeView { lines: Ok(l), top, .. }) = &self.code {
@@ -756,7 +764,7 @@ pub mod tests {
         let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).status().unwrap().success());
         git(&["init", "-q"]);
         std::fs::write(d.join("caller.swift"), "a\ncall()\n").unwrap();
-        std::fs::write(d.join("callee.c"), "x\ny\nvoid call() {}\n").unwrap();
+        std::fs::write(d.join("callee.c"), "x\ny\nvoid call() {}\nvoid other_call() {}\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "x"]);
         let mut v = View::new(three(), PathBuf::from("/x.html"), Some(d.clone()));
@@ -766,7 +774,8 @@ pub mod tests {
         v.d.sources.insert(1, at("callee.c", 3));
         press(&mut v, "n");
         let p = v.prompt("x", None);
-        for part in ["caller.swift:2（待ち受け：根拠）", "2: call()", "callee.c:3（B：根拠）", "3: void call() {}"] {
+        let p = v.prompt("other_call はどこから？", None) + &p;
+        for part in ["caller.swift:2（待ち受け：根拠）", "2: call()", "callee.c:3（B：根拠）", "3: void call() {}", "other_call が出てくる行", "callee.c:4:void other_call() {}"] {
             assert!(p.contains(part), "{part}\n{p}");
         }
         std::fs::remove_dir_all(&d).unwrap();

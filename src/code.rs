@@ -15,6 +15,41 @@ pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(|l| clean(&l.replace('\t', "    "))).collect())
 }
 
+/// 名前らしい語（`_` を含むか、途中に大文字がある）。英語のふつうの語は拾わない。
+pub fn names(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = vec![];
+    for w in text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| w.len() >= 4 && w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && (w.contains('_') || w.chars().skip(1).any(|c| c.is_ascii_uppercase())) && w.chars().any(|c| c.is_ascii_lowercase()))
+    {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+/// その名前が出てくる行（その版で）。1 ファイル 2 行、全部で `max` 行まで。定義らしい行を先に。
+pub fn refs(repo: &Path, rev: &str, name: &str, max: usize) -> Vec<String> {
+    let Ok(out) = Command::new("git").arg("-C").arg(repo).args(["grep", "-n", "-w", "-F", "-e", name, rev, "--"]).output() else { return vec![] };
+    let mut seen: Vec<&str> = vec![];
+    let mut hits: Vec<(String, bool)> = vec![];
+    let text = String::from_utf8_lossy(&out.stdout);
+    for l in text.lines().filter_map(|l| l.strip_prefix(rev)?.strip_prefix(':')) {
+        let path = l.split(':').next().unwrap_or("");
+        let secret = ["secret", "credential", ".env", ".pem", ".key", "token"].iter().any(|s| path.to_lowercase().contains(s));
+        if secret || seen.iter().filter(|&&p| p == path).count() >= 2 {
+            continue;
+        }
+        seen.push(path);
+        let def = [" fn ", "func ", "def ", "class ", "struct ", "enum ", "protocol "].iter().any(|d| format!(" {l}").contains(d));
+        hits.push((clean(&l.chars().take(200).collect::<String>()), def));
+    }
+    hits.sort_by_key(|h| !h.1);
+    hits.into_iter().take(max).map(|h| h.0).collect()
+}
+
 /// その行と、前後の行。
 pub fn around(lines: &[String], line: usize, n: usize) -> String {
     let (from, to) = (line.saturating_sub(n + 1), (line + n).min(lines.len()));
@@ -79,6 +114,11 @@ mod tests {
         let c = colors("let x = \"a // b\"; // 終");
         assert_eq!(c.last().unwrap(), &("// 終".to_string(), MUTE));
         assert!(c.iter().any(|(s, _)| s == "\"a // b\""));
+    }
+
+    #[test]
+    fn only_names_are_looked_up() {
+        assert_eq!(names("rr_device_way と look と README と DeviceSession の HTML、rr_device_way"), ["rr_device_way", "DeviceSession"]);
     }
 
     #[test]
