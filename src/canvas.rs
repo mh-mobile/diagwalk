@@ -387,7 +387,9 @@ impl Canvas {
             let last = spots.len() - 1;
             for (i, (r, c)) in spots.into_iter().enumerate() {
                 let cells = || (0..width(&s) as i32).map(|k| self.get(r, c + k));
-                let empty = cells().all(|x| x.is_none_or(|x| matches!(x.part, Part::Life | Part::Frame)));
+                // ほかの名前とくっつけない（「approved」「tool error」が「approvedtool error」に読めた）
+                let apart = [c - 1, c + width(&s) as i32].iter().all(|&k| self.get(r, k).is_none_or(|x| x.part != Part::Name));
+                let empty = apart && cells().all(|x| x.is_none_or(|x| matches!(x.part, Part::Life | Part::Frame)));
                 let over = must && i == last && cells().all(|x| x.is_none_or(|x| !matches!(x.owner, Owner::Node(_)) && x.part != Part::Name));
                 if !s.is_empty() && r >= 0 && c >= 0 && (empty || over) {
                     return self.write(r, c, &s, owner, Part::Name);
@@ -503,6 +505,15 @@ mod tests {
         let body = wire("e", "a", "b", "100,100;100,300;200,300;200,320", "a fairly long name") + &boxed("a", 20, 40, "A") + &boxed("b", 120, 320, "B");
         let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
         assert!(all.contains("a fairly long name"), "{all}");
+    }
+
+    #[test]
+    fn names_of_lines_dont_touch_each_other() {
+        // 右の線が「wxyz」の右側をふさぐので、左に書こうとすると「abcd」とくっつく
+        let body = wire("e", "a", "b", "100,100;100,300", "abcd") + &wire("f", "a", "b", "199,100;199,300", "wxyz") + &wire("g", "a", "b", "226,100;226,300", "")
+            + &boxed("a", 20, 400, "A") + &boxed("b", 300, 400, "B");
+        let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
+        assert!(all.contains("abcd") && all.contains("wxyz") && !all.contains("abcdwxyz"), "{all}");
     }
 
     #[test]
