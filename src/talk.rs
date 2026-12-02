@@ -50,7 +50,11 @@ impl Talk {
                 Piece::Text(t) => self.a.push_str(&clean(&t).replace('`', "")),
                 // 道具を使う前の前置きは、答えではない
                 Piece::Reading(r) => (self.a, self.reading) = (String::new(), clean(&r)),
-                Piece::Done => self.done = true,
+                Piece::Done => {
+                    // 言っても箇条書きにすることがある。頭の記号だけ落とす
+                    self.a = self.a.lines().map(|l| l.strip_prefix("- ").or(l.strip_prefix("* ")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
+                    self.done = true;
+                }
                 Piece::Failed(why) => {
                     self.a = flat(&why);
                     self.done = true;
@@ -304,9 +308,9 @@ mod tests {
         t.asking = Some(given(vec![Text("まず読みます".into()), Reading("Read /r/a.rs".into())]));
         t.listen();
         assert_eq!((t.a.as_str(), t.reading.as_str(), t.done), ("", "Read /r/a.rs", false));
-        t.asking = Some(given(vec![Text("`a.rs:1` の答え。".into()), Done]));
+        t.asking = Some(given(vec![Text("- `a.rs:1` の答え。\n* 次。\n-1 は残す".into()), Done]));
         t.listen();
-        assert_eq!((t.a.as_str(), t.done), ("a.rs:1 の答え。", true));
+        assert_eq!((t.a.as_str(), t.done), ("a.rs:1 の答え。\n次。\n-1 は残す", true));
         let d = three();
         let back = load(&d, &save(&d, std::slice::from_ref(&t)));
         assert!(back[0].deep && markdown(&d, &back).contains("**問** q（コードを読んで答えた）"));
