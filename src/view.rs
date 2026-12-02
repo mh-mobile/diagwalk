@@ -565,13 +565,17 @@ impl View {
         let lit = self.lit().map_or(String::new(), |l| l.0.iter().map(|&n| name(n)).collect::<Vec<_>>().join("、"));
         let mut code = String::new();
         if let (Some(repo), Some(rev)) = (&self.repo, &self.d.rev) {
-            let mut read: HashMap<&str, Vec<String>> = HashMap::new();
+            // ファイルごとに中身と、もう出した行の番号（近い根拠どうしで同じ行を二度送らない）
+            let mut read: HashMap<&str, (Vec<String>, BTreeSet<usize>)> = HashMap::new();
             for (&n, s) in ends.iter().flat_map(|n| self.d.sources.get(n).into_iter().flatten().take(3).map(move |s| (n, s))) {
                 if !read.contains_key(s.path.as_str()) {
                     let Ok(lines) = code::file(repo, rev, &s.path) else { continue };
-                    read.insert(&s.path, lines);
+                    read.insert(&s.path, (lines, BTreeSet::new()));
                 }
-                code += &format!("{}:{}（{}：{}）\n{}\n", s.path, s.line, name(n), s.label, code::around(&read[s.path.as_str()], s.line, 30));
+                let (lines, shown) = read.get_mut(s.path.as_str()).unwrap();
+                let new: String = code::around(lines, s.line, 30).lines().filter(|l| l.split(':').next().and_then(|k| k.parse().ok()).is_none_or(|k| shown.insert(k))).map(|l| format!("{l}\n")).collect();
+                let new = if new.is_empty() { "（上に出したところ）\n".into() } else { new };
+                code += &format!("{}:{}（{}：{}）\n{new}\n", s.path, s.line, name(n), s.label);
             }
             // 質問と線の名前に出てくる名前が、ほかにどこで使われているか
             let label = self.step().map_or("", |n| self.d.edges[n].label.as_str());
@@ -825,6 +829,11 @@ pub mod tests {
         for part in ["caller.swift:2（待ち受け：根拠）", "2: call()", "callee.c:3（B：根拠）", "3: void call() {}", "other_call が出てくる行", "callee.c:4:void other_call() {}"] {
             assert!(p.contains(part), "{part}\n{p}");
         }
+        // 同じファイルの近い根拠は、重なる行を一度だけ送る
+        v.d.sources.get_mut(&1).unwrap().push(crate::svg::Source { path: "callee.c".into(), line: 4, label: "別".into() });
+        let p = v.prompt("x", None, false);
+        assert_eq!(p.matches("3: void call() {}").count(), 1, "{p}");
+        assert!(p.contains("callee.c:4（B：別）\n（上に出したところ）"), "{p}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
