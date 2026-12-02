@@ -216,25 +216,37 @@ fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish, clock: f64) {
 
 fn head(pen: &mut Pen, titles: &[String], at: usize, w: u16) {
     pen.fill(Rect { x: 0, y: 0, width: w, height: 1 }, style(MUTE, DARK));
-    // 開いている図の名前は、必ず見せる：入るところまで、前の図から並べる
+    // 開いている図の名前は、必ず全部見せる。入るなら、どの名前も全部。入らなければ、ほかの図を短くし、
+    // 前の図から入るところまで並べ、入らない図の数を「+N」で出す
     let many = titles.len() > 1;
-    let names: Vec<String> = titles.iter().map(|t| format!(" {} ", trim(t, if many { 30 } else { w as usize }))).collect();
+    let count = if many { format!("{}/{} ", at + 1, titles.len()) } else { String::new() };
+    let room = (w as usize).saturating_sub(1 + width(&count));
+    let all: usize = titles.iter().map(|t| width(t) + 3).sum();
+    let names: Vec<String> = titles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!(" {} ", trim(t, if i == at { room.saturating_sub(2) } else if all <= room { usize::MAX } else { 16 })))
+        .collect();
+    let more = if all <= room { 0 } else { 5 }; // 「 +NN」の分
     let mut first = at;
-    let mut used = width(&names[at]) + 8;
-    while first > 0 && used + width(&names[first - 1]) < w as usize {
+    let mut used = width(&names[at]);
+    while first > 0 && used + 1 + width(&names[first - 1]) + more <= room {
         first -= 1;
-        used += width(&names[first]) + 1;
+        used += 1 + width(&names[first]);
     }
-    let mut x = 1;
-    if many {
-        x += pen.write(x, 0, 8, &format!("{}/{} ", at + 1, titles.len()), style(MUTE, DARK));
+    let mut last = at;
+    while last + 1 < names.len() && used + 1 + width(&names[last + 1]) + more <= room {
+        last += 1;
+        used += 1 + width(&names[last]);
     }
-    for (i, name) in names.iter().enumerate().skip(first) {
-        if x >= w {
-            break;
-        }
+    let mut x = 1 + pen.write(1, 0, w.saturating_sub(1), &count, style(MUTE, DARK));
+    for (i, name) in names.iter().enumerate().take(last + 1).skip(first) {
         let st = if i == at { style(TEXT, mix(DARK, LINE, 0.3)).add_modifier(Modifier::BOLD) } else { style(MUTE, DARK) };
-        x += pen.write(x, 0, w - x, name, st) + 1;
+        x += pen.write(x, 0, w.saturating_sub(x), name, st) + 1;
+    }
+    let hidden = titles.len() - (last + 1 - first);
+    if hidden > 0 {
+        pen.write(x, 0, w.saturating_sub(x), &format!("+{hidden}"), style(MUTE, DARK));
     }
 }
 
@@ -795,8 +807,15 @@ mod tests {
                 draw(&mut Pen { buf: &mut buf, plain: false }, &titles, at, &mut view(), None);
                 let top = text(&buf).lines().next().unwrap().to_string();
                 assert!(top.contains(&format!("number {at} with")) && top.contains(&format!("{}/12", at + 1)), "{w} {at} {top}");
+                assert!(top.contains('+'), "入らない図があると分かる：{w} {at} {top}");
             }
         }
+        // 入るなら、どの名前も切らない
+        let two = ["issue #225：look が画面ストリームでも効く".to_string(), "issue #225：PNG の look で tap がずれる".to_string()];
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 30));
+        draw(&mut Pen { buf: &mut buf, plain: false }, &two, 1, &mut view(), None);
+        let top = text(&buf).lines().next().unwrap().replace(' ', "");
+        assert!(top.contains("画面ストリームでも効く") && top.contains("tapがずれる") && !top.contains('…') && !top.contains('+'), "{top}");
     }
 
     #[test]
