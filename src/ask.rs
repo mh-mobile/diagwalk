@@ -48,6 +48,12 @@ fn piece(line: &str) -> Option<Piece> {
     }
 }
 
+/// 答え方。数で縛らず、問いに合わせる（ほかの道具も、Claude Code 2.0 も Codex の新しい版もそうしている）。
+/// 最初の文で答えるのは、途中で読むのをやめても要点が伝わるように。60 字は「公用文作成の考え方」の目安。
+pub const HOW: &str = "最初の 1 文で、問いに直接答える。そのあとは、問いに合う分だけ足す\
+     （「どこ」「はい・いいえ」なら 1〜2 文、「なぜ」「どう動く」なら 3〜5 文が目安。詳しくと頼まれたら長くてよい）。\
+     1 文に 1 つのことを、60 字くらいまでで書く。箇条書きにせず、文で書く。";
+
 /// 深く聞くとき：読んでよい場所（なければ、何も読ませない）と、写す会話。
 pub struct Deep {
     pub dir: Option<PathBuf>,
@@ -67,7 +73,8 @@ pub fn ask(prompt: String, deep: Option<Deep>) -> Asking {
     let mut cmd = Command::new(program);
     cmd.arg("-p");
     if let Some(d) = &deep {
-        cmd.args(["--effort", "low"]);
+        // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
+        cmd.args(["--effort", "low", "--append-system-prompt", HOW]);
         if let Some(s) = &d.session {
             cmd.args(["--resume", s, "--fork-session"]);
         }
