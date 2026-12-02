@@ -25,13 +25,17 @@ pub struct Talk {
     pub a: String,
     pub done: bool,
     pub asking: Option<Asking>,
+    /// コードを読んで答えた（深く聞いた）
+    pub deep: bool,
+    /// 深く聞いて、いま読んでいるもの
+    pub reading: String,
     /// 消した問答。番号がずれないように残す
     pub gone: bool,
 }
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, gone: false }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -43,7 +47,9 @@ impl Talk {
         let Some(asking) = &self.asking else { return };
         while let Ok(p) = asking.rx.try_recv() {
             match p {
-                Piece::Text(t) => self.a.push_str(&clean(&t)),
+                Piece::Text(t) => self.a.push_str(&clean(&t).replace('`', "")),
+                // 道具を使う前の前置きは、答えではない
+                Piece::Reading(r) => (self.a, self.reading) = (String::new(), clean(&r)),
                 Piece::Done => self.done = true,
                 Piece::Failed(why) => {
                     self.a = flat(&why);
@@ -169,7 +175,7 @@ pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
                 && let Some(quote) = all[p].sentences().get(s) {
                     out += &format!("> {quote}\n\n");
                 }
-            let code = t.code.as_ref().map_or(String::new(), |c| format!("（{c}）"));
+            let code = t.code.as_ref().map_or(String::new(), |c| format!("（{c}）")) + if t.deep { "（コードを読んで答えた）" } else { "" };
             let cut = if t.done { "" } else { "（答えの途中で終わった）" };
             out += &format!("**問** {}{code}\n\n{}{cut}\n\n", t.q, t.a);
         }
@@ -191,7 +197,7 @@ pub fn save(d: &Diagram, all: &[Talk]) -> Value {
                 Place::Edge(n) => json!({"edge": d.edges[n].key}),
             };
             let parent = t.parent.and_then(|(p, s)| Some(json!([new(p)?, s])));
-            json!({"place": place, "parent": parent, "code": t.code, "q": t.q, "a": t.a})
+            json!({"place": place, "parent": parent, "code": t.code, "deep": t.deep, "q": t.q, "a": t.a})
         })
         .collect();
     Value::Array(list)
@@ -213,7 +219,7 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
         // 図から消えた場所の問答は、全体に付ける
         let parent = v["parent"].as_array().and_then(|p| Some((p.first()?.as_u64()? as usize, p.get(1)?.as_u64()? as usize))).filter(|p| p.0 < out.len());
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
-        out.push(Talk { a: text(&v["a"]).unwrap_or_default(), done: true, ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) });
+        out.push(Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) });
     }
     out
 }
@@ -288,6 +294,22 @@ mod tests {
         let lost = load(&d, &json!([{"place": {"node": "nobody"}, "q": "q\u{1b}[31m", "a": "a", "parent": [7, 0]}, {"place": {"node": "c"}, "q": 3}, 5]));
         assert_eq!(lost.iter().map(|t| (t.place, t.q.as_str(), t.parent)).collect::<Vec<_>>(), [(Place::Whole, "q[31m", None), (Place::Node(2), "", None), (Place::Whole, "", None)]);
         assert!(load(&d, &json!({"not": "a list"})).is_empty());
+    }
+
+    #[test]
+    fn a_deep_answer_drops_what_it_said_before_reading_and_is_remembered_as_deep() {
+        use crate::ask::{Piece::*, given};
+        let mut t = Talk::new(Place::Whole, None, None, "q".into());
+        t.deep = true;
+        t.asking = Some(given(vec![Text("まず読みます".into()), Reading("Read /r/a.rs".into())]));
+        t.listen();
+        assert_eq!((t.a.as_str(), t.reading.as_str(), t.done), ("", "Read /r/a.rs", false));
+        t.asking = Some(given(vec![Text("`a.rs:1` の答え。".into()), Done]));
+        t.listen();
+        assert_eq!((t.a.as_str(), t.done), ("a.rs:1 の答え。", true));
+        let d = three();
+        let back = load(&d, &save(&d, std::slice::from_ref(&t)));
+        assert!(back[0].deep && markdown(&d, &back).contains("**問** q（コードを読んで答えた）"));
     }
 
     #[test]

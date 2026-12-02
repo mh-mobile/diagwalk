@@ -31,7 +31,7 @@ pub fn prompt(views: &[View]) -> String {
 
 impl Finish {
     pub fn start(views: &[View]) -> Finish {
-        Finish { draft: String::new(), done: false, scroll: 0, asking: Some(ask(prompt(views))) }
+        Finish { draft: String::new(), done: false, scroll: 0, asking: Some(ask(prompt(views), None)) }
     }
 
     #[cfg(test)]
@@ -44,6 +44,7 @@ impl Finish {
         while let Ok(p) = asking.rx.try_recv() {
             match p {
                 Piece::Text(t) => self.draft.push_str(&clean(&t)),
+                Piece::Reading(_) => {}
                 Piece::Done => self.done = true,
                 Piece::Failed(why) => {
                     self.draft = format!("（下書きを作れませんでした：{}）\n\n## 分かったこと\n\n## 図に足すこと、直すこと\n\n## 本筋に返すこと\n", flat(&why));

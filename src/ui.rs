@@ -620,12 +620,13 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         if let Some(quote) = t.parent.and_then(|(p, s)| v.talk[p].sentences().get(s).cloned()) {
             add(&mut rows, &format!("└ {}", trim(&quote, room.saturating_sub(2))), Look::Dim, None);
         }
-        add(&mut rows, &format!("? {}", t.q), Look::Mark, Some((n, 0)));
+        add(&mut rows, &format!("{} {}", if t.deep { crate::view::DEEP } else { '?' }, t.q), Look::Mark, Some((n, 0)));
         if let Some(code) = &t.code {
             add(&mut rows, code, Look::Dim, None);
         }
         if t.a.is_empty() && !t.done {
-            add(&mut rows, &format!("考えています{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+            let what = if t.reading.is_empty() { "考えています".into() } else { format!("読んでいます：{}", v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
+            add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
             add(&mut rows, s, Look::Plain, Some((n, i + 1)));
@@ -653,7 +654,12 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
             under.push((format!("└ {}", trim(&quote, (r.width as usize).saturating_sub(2))), Look::Dim));
         }
         under.extend(wrap(&format!("{what} {s}▏"), r.width as usize).into_iter().map(|l| (l, Look::Mark)));
-        under.push((if *what == '/' { "enter 探す  esc やめる" } else { "enter 聞く  esc やめる" }.into(), Look::Dim));
+        let hint = match *what {
+            '/' => "enter 探す  esc やめる",
+            crate::view::DEEP => "enter 深く聞く（コードを読む。数分と、多めの利用枠）  tab ふつうに  esc やめる",
+            _ => "enter 聞く  tab 深く聞く  esc やめる",
+        };
+        under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, Look::Dim)));
     } else if !v.say.is_empty() {
         under.extend(wrap(&v.say, r.width as usize).into_iter().map(|l| (l, Look::Mark)));
     }

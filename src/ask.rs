@@ -1,13 +1,18 @@
-//! 質問を `claude -p` に渡し、答えを届いた順に受け取る。道具も設定も渡さない：答えるだけで、何も実行できない。
+//! 質問を `claude -p` に渡し、答えを届いた順に受け取る。設定は読ませない。
+//! ふつうは道具を渡さない（答えるだけ）。深く聞くときは、読むだけの道具（Read、Grep、Glob）を渡し、
+//! 図を作った会話があれば、それを写して続ける（`--fork-session`。元の会話には書かない。写しも残さない）。
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Piece {
     Text(String),
+    /// 道具を使った（深く聞いたとき）。何を読んでいるか
+    Reading(String),
     Done,
     Failed(String),
 }
@@ -34,18 +39,47 @@ fn piece(line: &str) -> Option<Piece> {
         "stream_event" if v["event"]["delta"]["type"] == "text_delta" => Some(Piece::Text(v["event"]["delta"]["text"].as_str()?.into())),
         "result" if v["is_error"] == true => Some(Piece::Failed(v["result"].as_str().unwrap_or("claude が失敗しました").into())),
         "result" => Some(Piece::Done),
+        "assistant" => v["message"]["content"].as_array()?.iter().find(|c| c["type"] == "tool_use").map(|c| {
+            let i = &c["input"];
+            let what = [&i["file_path"], &i["pattern"], &i["path"]].into_iter().find_map(|s| s.as_str()).unwrap_or("");
+            Piece::Reading(format!("{} {what}", c["name"].as_str().unwrap_or("")))
+        }),
         _ => None,
     }
 }
 
-pub fn ask(prompt: String) -> Asking {
+/// 深く聞くとき：読んでよい場所と、写す会話。
+pub struct Deep {
+    pub dir: PathBuf,
+    pub session: Option<String>,
+}
+
+/// 図を作った会話の記録があるか。なければ、写せない。
+pub fn known(session: &str) -> bool {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().any(|d| d.path().join(format!("{session}.jsonl")).is_file())
+}
+
+pub fn ask(prompt: String, deep: Option<Deep>) -> Asking {
     let (tx, rx) = channel();
     let program = std::env::var("DIAGWALK_CLAUDE").unwrap_or("claude".into());
     let model = std::env::var("DIAGWALK_MODEL").unwrap_or("sonnet".into());
-    let child = Command::new(program)
-        .args(["-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
+    let mut cmd = Command::new(program);
+    cmd.arg("-p");
+    match &deep {
+        None => cmd.args(["--tools", ""]).current_dir(std::env::temp_dir()),
+        Some(d) => {
+            if let Some(s) = &d.session {
+                cmd.args(["--resume", s, "--fork-session"]);
+            }
+            // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
+            let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk", "--effort", "low"];
+            cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(&d.dir)
+        }
+    };
+    let child = cmd
+        .args(["--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
         .args(["--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", &model])
-        .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -65,7 +99,7 @@ pub fn ask(prompt: String) -> Asking {
         let mut over = false;
         for line in BufReader::new(stdout.into_iter().next().expect("piped")).lines().map_while(Result::ok) {
             if let Some(p) = piece(&line) {
-                over |= !matches!(p, Piece::Text(_));
+                over |= matches!(p, Piece::Done | Piece::Failed(_));
                 if tx.send(p).is_err() {
                     return;
                 }
@@ -86,6 +120,14 @@ pub fn never() -> Asking {
     Asking { rx: channel().1, child: None }
 }
 
+/// 決まった答えが届く質問。
+#[cfg(test)]
+pub fn given(pieces: Vec<Piece>) -> Asking {
+    let (tx, rx) = channel();
+    pieces.into_iter().for_each(|p| tx.send(p).unwrap());
+    Asking { rx, child: None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +138,8 @@ mod tests {
         assert!(matches!(piece(text), Some(Piece::Text(t)) if t == "こ"));
         assert!(matches!(piece(r#"{"type":"result","is_error":false,"result":"x"}"#), Some(Piece::Done)));
         assert!(matches!(piece(r#"{"type":"result","is_error":true,"result":"だめ"}"#), Some(Piece::Failed(t)) if t == "だめ"));
+        let read = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"見ます"},{"type":"tool_use","name":"Read","input":{"file_path":"/r/a.rs"}}]}}"#;
+        assert!(matches!(piece(read), Some(Piece::Reading(t)) if t == "Read /r/a.rs"));
         for other in ["", "not json", r#"{"type":"system"}"#, r#"{"type":"assistant","message":{}}"#, r#"{"type":"stream_event","event":{"type":"message_stop"}}"#] {
             assert!(piece(other).is_none(), "{other}");
         }

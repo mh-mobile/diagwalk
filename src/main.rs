@@ -29,7 +29,8 @@ const HELP: &str = "archify の図を、ターミナルで動かして読む。
   diagwalk                                                 ~/.diagwalk にある図を全部開く（tab で次の図）
   diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
 
---repo は一度渡せば、次からは覚えている。
+--session id  図を作った claude の会話。? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
+--repo と --session は一度渡せば、次からは覚えている。
 
 DIAGWALK_MODEL  質問に答えるモデル（既定は sonnet）
 ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）";
@@ -38,6 +39,7 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
 struct Args {
     files: Vec<PathBuf>,
     repo: Option<PathBuf>,
+    session: Option<String>,
     print: Option<f64>,
     help: bool,
 }
@@ -49,6 +51,8 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
         match s.as_str() {
             "-h" | "--help" => a.help = true,
             "--repo" => a.repo = Some(list.next().ok_or("--repo の後に、リポジトリの場所が要る")?.into()),
+            // 置き換わらなかった ${CLAUDE_SESSION_ID} などは、黙って捨てる（なくても開ける）
+            "--session" => a.session = list.next().filter(|s| s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')),
             "--print" => {
                 let cols = list.peek().and_then(|n| n.parse::<f64>().ok());
                 if cols.is_some() {
@@ -89,7 +93,7 @@ fn shelf(dir: &Path) -> Vec<PathBuf> {
     list(dir).into_iter().chain(samples).collect()
 }
 
-fn load(file: &Path, repo: Option<&Path>) -> Result<View, String> {
+fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View, String> {
     // 一度渡されたリポジトリを、次からも使う
     let memo = file.with_extension("repo");
     let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
@@ -117,6 +121,12 @@ fn load(file: &Path, repo: Option<&Path>) -> Result<View, String> {
         format!("archify{version} の HTML の形が変わったかもしれない（{what}）")
     });
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
+    // 図を作った会話も、覚えておく
+    let memo = file.with_extension("session");
+    if let Some(s) = session {
+        let _ = std::fs::write(&memo, s);
+    }
+    v.session = session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()));
     if let Some(w) = doubt {
         eprintln!("{}：{w}", file.display());
         v.say = w;
@@ -152,7 +162,7 @@ fn start() -> Result<(), String> {
     let mut views = vec![];
     let mut bad = vec![];
     for f in &files {
-        match load(f, a.repo.as_deref()) {
+        match load(f, a.repo.as_deref(), a.session.as_deref()) {
             Ok(v) => views.push(v),
             Err(why) => bad.push(format!("{} を開けません：{why}", f.display())),
         }
@@ -376,6 +386,11 @@ mod tests {
         assert_eq!(parse("a.json a.delivery.json a.delivery-pending.json a.talk.json").unwrap().files, [PathBuf::from("a.json")]);
         assert!(parse("").unwrap().files.is_empty());
         assert!(parse("--help").unwrap().help);
+        let id = "3001a980-f25f-4182-beda-e82d8010abd5";
+        assert_eq!(parse(&format!("a.json --session {id}")).unwrap().session.as_deref(), Some(id));
+        for bad in ["--session ${CLAUDE_SESSION_ID}", "--session", "--session ../../x"] {
+            assert_eq!(parse(bad).unwrap().session, None, "{bad}");
+        }
     }
 
     #[test]
@@ -420,11 +435,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("r")).unwrap();
         let file = dir.join("x.html");
         std::fs::write(&file, svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"))).unwrap();
-        assert_eq!(load(&file, None).unwrap().repo, None);
-        load(&file, Some(&dir.join("r"))).unwrap();
-        assert_eq!(load(&file, None).unwrap().repo, Some(dir.join("r")));
+        assert_eq!(load(&file, None, None).unwrap().repo, None);
+        load(&file, Some(&dir.join("r")), None).unwrap();
+        assert_eq!(load(&file, None, None).unwrap().repo, Some(dir.join("r")));
         std::fs::remove_dir_all(dir.join("r")).unwrap();
-        assert_eq!(load(&file, None).unwrap().repo, None, "なくなったリポジトリは使わない");
+        assert_eq!(load(&file, None, None).unwrap().repo, None, "なくなったリポジトリは使わない");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
