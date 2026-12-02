@@ -256,7 +256,13 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool) ->
     let mut finish: Option<Finish> = None;
     loop {
         execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
-        term.draw(|f| ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut()))?;
+        term.draw(|f| {
+            ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut());
+            // 打っている間だけ、本物のカーソルを打つ所へ（IME の候補と変換中の字が、そこに出る）
+            if let Some(p) = views[at].seen.caret {
+                f.set_cursor_position(p);
+            }
+        })?;
         execute!(stdout(), terminal::EndSynchronizedUpdate)?;
         // 動いている間は 1 秒に 30 回。止まっていれば、押されるまでほとんど何もしない
         let busy = match &finish {

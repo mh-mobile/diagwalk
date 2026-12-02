@@ -51,6 +51,8 @@ pub struct Seen {
     /// 小さな全体図の場所と、その 1 升が図の何升ぶんか
     pub mini: Option<(Rect, f64, f64)>,
     pub code_rows: usize,
+    /// 打っている所。端末のカーソルをここに置く（IME の候補がここに出る）
+    pub caret: Option<(u16, u16)>,
 }
 
 pub struct View {

@@ -115,6 +115,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     v.seen.hits.clear();
     v.seen.lines.clear();
     v.seen.mini = None;
+    v.seen.caret = None;
     if all.width < 50 || all.height < 14 {
         pen.fill(all, style(TEXT, BG));
         pen.write(1, 0, all.width.saturating_sub(1), "50x14 以上に広げてください", style(TEXT, BG));
@@ -703,6 +704,9 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
     }
     for (i, (s, look)) in under.iter().enumerate() {
         pen.write(r.x, r.y + (room + i) as u16, r.width, &trim(s, r.width as usize), paint(*look));
+        if let Some(before) = s.split_once('▏').map(|p| p.0).filter(|_| v.typing.is_some()) {
+            v.seen.caret = Some((r.x + width(before).min(r.width as usize - 1) as u16, r.y + (room + i) as u16));
+        }
     }
     if most > 0 && r.height > 3 {
         let at = r.y + (top * (room - 1) / most) as u16;
@@ -822,6 +826,22 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: false }, &two, 1, &mut view(), None);
         let top = text(&buf).lines().next().unwrap().replace(' ', "");
         assert!(top.contains("画面ストリームでも効く") && top.contains("tapがずれる") && !top.contains('…') && !top.contains('+'), "{top}");
+    }
+
+    #[test]
+    fn the_cursor_waits_where_the_question_is_typed() {
+        let mut v = view();
+        screen(&mut v, 120, 30);
+        assert_eq!(v.seen.caret, None);
+        press(&mut v, "?");
+        v.paste("あいう");
+        let b = screen(&mut v, 120, 30);
+        let (x, y) = v.seen.caret.unwrap();
+        assert_eq!(b[(x, y)].symbol(), "▏");
+        assert_eq!(b[(x - 2, y)].symbol(), "う");
+        press(&mut v, "\x1b");
+        screen(&mut v, 120, 30);
+        assert_eq!(v.seen.caret, None);
     }
 
     #[test]
