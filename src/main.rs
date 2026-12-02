@@ -357,7 +357,8 @@ fn pan(v: &mut View, dx: f64, dy: f64) {
 fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
     let wheel = |up: bool| if up { -3i32 } else { 3 };
     match kind {
-        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => pan(v, if kind == MouseEventKind::ScrollLeft { -6.0 } else { 6.0 }, 0.0),
+        // 図の上でだけ（右の欄やコードの上で横になでても、図は動かさない）
+        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if v.code.is_none() && v.seen.map.contains(p) => pan(v, if kind == MouseEventKind::ScrollLeft { -6.0 } else { 6.0 }, 0.0),
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let by = wheel(kind == MouseEventKind::ScrollUp);
             if v.seen.panel.contains(p) {
@@ -438,6 +439,8 @@ mod tests {
         mouse(&mut v, MouseEventKind::ScrollUp, (5, 5).into());
         mouse(&mut v, MouseEventKind::ScrollRight, (5, 5).into());
         assert_eq!((v.cam.unwrap(), v.zoom), ((cam.0 + 1.0, cam.1 - 5.0), 1.0), "ホイールでは動かすだけ");
+        mouse(&mut v, MouseEventKind::ScrollRight, (139, 5).into());
+        assert_eq!(v.cam.unwrap(), (cam.0 + 1.0, cam.1 - 5.0), "右の欄の上では、図は動かない");
         mouse(&mut v, MouseEventKind::ScrollDown, (139, 5).into());
         assert_eq!(v.scroll, 3);
         v.talk.push(view::tests::said(talk::Place::Whole, None, "問", "文。"));
