@@ -1,0 +1,20 @@
+[package]
+name = "diagwalk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "archify の図を、ターミナルで動かして読む"
+
+[dependencies]
+html5gum = "0.9.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 2
+strip = true
+
+[lints.rust]
+warnings = "deny"

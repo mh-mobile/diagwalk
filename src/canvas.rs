@@ -1,0 +1,530 @@
+//! 図を、文字の升に置き直す。
+
+use crate::svg::{Anchor, Diagram, Owner, Text};
+use crate::text::{cut, trim, wide, width, wrap};
+use std::collections::HashMap;
+
+/// 升の文字。全角の右半分は Tail。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ink {
+    Ch(char),
+    Tail,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    Frame,
+    Life,
+    Note,
+    Border,
+    Fill,
+    Bar,
+    Name,
+    Wire,
+    Head,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub ink: Ink,
+    pub owner: Owner,
+    pub part: Part,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// 縦横の比を守るときの、1 桁と 1 行の長さ（1 行は 2 桁ぶんの高さ）。
+pub fn square(per: f64) -> (f64, f64) {
+    (per, 2.0 * per)
+}
+
+pub struct Canvas {
+    /// 1 桁と 1 行あたりの長さ。縦横の比は守らない
+    pub per: (f64, f64),
+    origin: (f64, f64),
+    cells: HashMap<(i32, i32), Cell>,
+    /// 線ごとの、始まりから終わりまでの升
+    pub tracks: Vec<Vec<(i32, i32)>>,
+    /// 箱ごとの場所
+    pub spans: Vec<Span>,
+    /// 何か描いてある範囲
+    pub bounds: Span,
+}
+
+impl Canvas {
+    pub fn new(d: &Diagram, per: (f64, f64)) -> Canvas {
+        let mut c = Canvas {
+            per,
+            origin: (d.area[0], d.area[1]),
+            cells: HashMap::new(),
+            tracks: vec![],
+            spans: vec![],
+            bounds: Span { left: 0, top: 0, right: 0, bottom: 0 },
+        };
+        c.paint(d);
+        let keys = || c.cells.keys();
+        c.bounds = Span {
+            left: keys().map(|k| k.1).min().unwrap_or(0),
+            top: keys().map(|k| k.0).min().unwrap_or(0),
+            right: keys().map(|k| k.1).max().unwrap_or(0),
+            bottom: keys().map(|k| k.0).max().unwrap_or(0),
+        };
+        c
+    }
+
+    pub fn get(&self, r: i32, c: i32) -> Option<&Cell> {
+        self.cells.get(&(r, c))
+    }
+
+    pub fn col(&self, x: f64) -> i32 {
+        ((x - self.origin.0) / self.per.0).round() as i32
+    }
+
+    pub fn row(&self, y: f64) -> i32 {
+        ((y - self.origin.1) / self.per.1).round() as i32
+    }
+
+    fn set(&mut self, r: i32, c: i32, ch: char, owner: Owner, part: Part) {
+        match self.cells.get(&(r, c)).map(|x| x.ink) {
+            // 全角の片方だけが残らないように
+            Some(Ink::Tail) => {
+                if let Some(left) = self.cells.get_mut(&(r, c - 1)) {
+                    left.ink = Ink::Ch(' ');
+                }
+            }
+            Some(Ink::Ch(old)) if wide(old) == 2 && wide(ch) != 2 => {
+                if let Some(right) = self.cells.get_mut(&(r, c + 1)) {
+                    right.ink = Ink::Ch(' ');
+                }
+            }
+            _ => {}
+        }
+        if wide(ch) == 2 {
+            if let Some(Cell { ink: Ink::Ch(old), .. }) = self.cells.get(&(r, c + 1)).copied()
+                && wide(old) == 2
+                    && let Some(after) = self.cells.get_mut(&(r, c + 2)) {
+                        after.ink = Ink::Ch(' ');
+                    }
+            self.cells.insert((r, c + 1), Cell { ink: Ink::Tail, owner, part });
+        }
+        self.cells.insert((r, c), Cell { ink: Ink::Ch(ch), owner, part });
+    }
+
+    fn write(&mut self, r: i32, mut c: i32, s: &str, owner: Owner, part: Part) {
+        for ch in s.chars().filter(|&ch| wide(ch) > 0) {
+            self.set(r, c, ch, owner, part);
+            c += wide(ch) as i32;
+        }
+    }
+
+    fn span(&self, [x, y, w, h]: [f64; 4]) -> Span {
+        let (left, top) = (self.col(x), self.row(y));
+        if h < 20.0 && (w > 2.0 * h || w < 20.0) {
+            // 帯（ウォーターフォール）は 1 行
+            let top = self.row(y + h / 2.0);
+            return Span { left, top, right: left.max(self.col(x + w) - 1), bottom: top };
+        }
+        Span { left, top, right: (left + 4).max(self.col(x + w) - 1), bottom: (top + 2).max(self.row(y + h) - 1) }
+    }
+
+    fn frame(&mut self, s: Span, owner: Owner, part: Part, marks: &str) {
+        let m: Vec<char> = marks.chars().collect();
+        for c in s.left..=s.right {
+            self.set(s.top, c, m[0], owner, part);
+            self.set(s.bottom, c, m[0], owner, part);
+        }
+        for r in s.top..=s.bottom {
+            self.set(r, s.left, m[1], owner, part);
+            self.set(r, s.right, m[1], owner, part);
+        }
+        for (r, c, ch) in [(s.top, s.left, m[2]), (s.top, s.right, m[3]), (s.bottom, s.left, m[4]), (s.bottom, s.right, m[5])] {
+            self.set(r, c, ch, owner, part);
+        }
+    }
+
+    fn start(&self, t: &Text, w: usize) -> i32 {
+        self.col(t.x)
+            - match t.anchor {
+                Anchor::Start => 0,
+                Anchor::Middle => w as i32 / 2,
+                Anchor::End => w as i32,
+            }
+    }
+
+    fn paint(&mut self, d: &Diagram) {
+        for f in &d.frames {
+            let [x, y, w, h] = *f;
+            let s = Span { left: self.col(x), top: self.row(y), right: self.col(x + w) - 1, bottom: self.row(y + h) - 1 };
+            self.frame(s, Owner::Back, Part::Frame, "╌╎╭╮╰╯");
+        }
+        for &[x1, y1, x2, y2] in &d.lines {
+            if x1 == x2 {
+                for r in self.row(y1.min(y2))..=self.row(y1.max(y2)) {
+                    self.set(r, self.col(x1), '┊', Owner::Back, Part::Life);
+                }
+            } else if y1 == y2 {
+                for c in self.col(x1.min(x2))..=self.col(x1.max(x2)) {
+                    self.set(self.row(y1), c, '┄', Owner::Back, Part::Life);
+                }
+            }
+        }
+        let mut notes: Vec<&Text> = d.texts.iter().filter(|t| t.owner == Owner::Back).collect();
+        notes.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
+        for t in notes {
+            let s = cut(&t.s, 60);
+            let r = self.row(t.y - t.size / 3.0);
+            let c = self.start(t, width(&s)).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
+            self.write(r, c, &s, Owner::Back, Part::Note);
+            ends.insert(r, c + width(&s) as i32);
+        }
+        for n in 0..d.edges.len() {
+            self.wire(d, n);
+        }
+        for n in 0..d.nodes.len() {
+            let span = self.span(d.nodes[n].rect);
+            self.spans.push(span);
+            self.node(d, n, span);
+        }
+        for n in 0..d.edges.len() {
+            self.name(d, n);
+        }
+    }
+
+    fn node(&mut self, d: &Diagram, n: usize, s: Span) {
+        let owner = Owner::Node(n);
+        let [x, _, w, _] = d.nodes[n].rect;
+        let bar = s.top == s.bottom;
+        if bar {
+            self.write(s.top, s.left, &"█".repeat((s.right - s.left + 1) as usize), owner, Part::Bar);
+        }
+        let mine = || d.texts.iter().filter(move |t| t.owner == owner);
+        let away = |t: &&Text| bar || t.x < x - 2.0 || t.x > x + w + 2.0;
+        for t in mine().filter(away) {
+            let c = self.start(t, width(&t.s));
+            let room = if c < s.left { (s.left - c - 1).max(0) as usize } else { 40 };
+            let r = if bar { s.top } else { self.row(t.y - t.size / 3.0) };
+            self.write(r, c.max(0), &trim(&t.s, room), owner, Part::Name);
+        }
+        if bar {
+            return;
+        }
+        for r in s.top..=s.bottom {
+            self.write(r, s.left, &" ".repeat((s.right - s.left + 1) as usize), owner, Part::Fill);
+        }
+        self.frame(s, owner, Part::Border, "─│┌┐└┘");
+        // 高さの近い文字を 1 行にする
+        let mut inside: Vec<&Text> = mine().filter(|t| !away(t)).collect();
+        inside.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let mut rows: Vec<Vec<&Text>> = vec![];
+        for t in inside {
+            match rows.last_mut() {
+                Some(row) if (row[0].y - t.y).abs() <= 1.0 => row.push(t),
+                _ => rows.push(vec![t]),
+            }
+        }
+        let high = (s.bottom - s.top - 1).max(0) as usize;
+        if rows.len() > high {
+            // 入りきらないなら、名前を先に
+            rows.sort_by_key(|row| !row.iter().any(|t| t.label));
+            rows.truncate(high);
+            rows.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
+        }
+        // 行が余っていれば、長い言葉を折り返す
+        let room = (s.right - s.left - 1).max(0) as usize;
+        let mut spare = high - rows.len();
+        let mut split: Vec<Vec<Text>> = vec![];
+        for row in rows {
+            let mut parts = vec![];
+            if let [t] = row[..] {
+                let fit = if t.anchor == Anchor::Middle { room } else { room.saturating_sub(1) };
+                if width(&t.s) > fit && fit >= 4 && spare > 0 {
+                    let mut lines = wrap(&t.s, fit);
+                    if lines.len() > spare + 1 {
+                        let rest: String = lines.split_off(spare).join(" ");
+                        lines.push(rest);
+                    }
+                    spare -= lines.len() - 1;
+                    parts = lines.into_iter().map(|s| vec![Text { s, ..t.clone() }]).collect();
+                }
+            }
+            if parts.is_empty() {
+                parts = vec![row.into_iter().cloned().collect()];
+            }
+            split.extend(parts);
+        }
+        let first = s.top + 1 + ((high - split.len()) / 2) as i32;
+        for (i, row) in split.iter().enumerate() {
+            self.line(first + i as i32, s.left + 1, s.right - 1, &row.iter().collect::<Vec<_>>(), owner);
+        }
+    }
+
+    /// 箱の中の 1 行。いくつも並ぶなら、元の位置どおりに、重ねずに。
+    fn line(&mut self, r: i32, left: i32, right: i32, row: &[&Text], owner: Owner) {
+        let room = (right - left + 1).max(0) as usize;
+        if let [t] = row {
+            let middle = t.anchor == Anchor::Middle;
+            let s = trim(&t.s, if middle { room } else { room.saturating_sub(1) });
+            let c = if middle { left + (room as i32 - width(&s) as i32) / 2 } else { left + 1 };
+            return self.write(r, c, &s, owner, Part::Name);
+        }
+        let mut row: Vec<&&Text> = row.iter().collect();
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut at: Vec<i32> = row
+            .iter()
+            .map(|t| {
+                let w = width(&t.s).min(room.saturating_sub(1));
+                self.start(t, w).min(right - w as i32 + 1).max(left)
+            })
+            .collect();
+        for i in 1..at.len() {
+            at[i] = at[i].max((at[i - 1] + 4).min(right - 1));
+        }
+        for i in 0..at.len() {
+            let end = at.get(i + 1).map_or(right + 1, |next| next - 1);
+            self.write(r, at[i], &trim(&row[i].s, (end - at[i]).max(0) as usize), owner, Part::Name);
+        }
+    }
+
+    fn wire(&mut self, d: &Diagram, n: usize) {
+        let e = &d.edges[n];
+        let owner = Owner::Edge(n);
+        let dash = e.class.contains("dash") || e.class.contains("return");
+        let pts: Vec<(i32, i32)> = e.points.iter().map(|&(x, y)| (self.col(x), self.row(y))).collect();
+        let mut track = vec![];
+        for w in pts.windows(2) {
+            let ((x1, y1), (x2, y2)) = (w[0], w[1]);
+            let steps = (x2 - x1).abs().max((y2 - y1).abs()).max(1);
+            for i in 0..=steps {
+                let (x, y) = (x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
+                let level = y1 == y2;
+                let mut ch = if level {
+                    if dash { '╌' } else { '─' }
+                } else if x1 == x2 {
+                    if dash { '╎' } else { '│' }
+                } else {
+                    '·'
+                };
+                if let Some(Cell { ink: Ink::Ch(old), owner: Owner::Edge(other), part: Part::Wire }) = self.get(y, x).copied() {
+                    let across = matches!(old, '│' | '╎') && level || matches!(old, '─' | '╌') && x1 == x2;
+                    if other != n && across {
+                        ch = '┼';
+                    }
+                }
+                self.set(y, x, ch, owner, Part::Wire);
+                if track.last() != Some(&(y, x)) {
+                    track.push((y, x));
+                }
+            }
+        }
+        for w in pts.windows(3) {
+            let dir = |a: (i32, i32), b: (i32, i32)| ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+            let turn = match (dir(w[0], w[1]), dir(w[1], w[2])) {
+                ((1, 0), (0, 1)) | ((0, -1), (-1, 0)) => '┐',
+                ((1, 0), (0, -1)) | ((0, 1), (-1, 0)) => '┘',
+                ((-1, 0), (0, 1)) | ((0, -1), (1, 0)) => '┌',
+                ((-1, 0), (0, -1)) | ((0, 1), (1, 0)) => '└',
+                _ => continue,
+            };
+            self.set(w[1].1, w[1].0, turn, owner, Part::Wire);
+        }
+        self.tracks.push(track);
+    }
+
+    fn is_node(&self, r: i32, c: i32) -> bool {
+        matches!(self.get(r, c), Some(Cell { owner: Owner::Node(_), .. }))
+    }
+
+    /// 線の名前と矢の先。箱の上には書かない。
+    fn name(&mut self, d: &Diagram, n: usize) {
+        let e = &d.edges[n];
+        let owner = Owner::Edge(n);
+        let pts: Vec<(i32, i32)> = e.points.iter().map(|&(x, y)| (self.col(x), self.row(y))).collect();
+        self.tracks[n] = std::mem::take(&mut self.tracks[n]).into_iter().filter(|&(r, c)| !self.is_node(r, c)).collect();
+        let Some(&[(x1, y1), (x2, y2)]) = pts.windows(2).last().and_then(|w| <&[(i32, i32); 2]>::try_from(w).ok()) else { return };
+        let (dx, dy) = ((x2 - x1).signum(), (y2 - y1).signum());
+        let (mut x, mut y) = (x2, y2);
+        for _ in 0..(x2 - x1).abs().max((y2 - y1).abs()) {
+            if !self.is_node(y, x) {
+                break;
+            }
+            (x, y) = (x - dx, y - dy);
+        }
+        if !self.is_node(y, x) {
+            let head = match (dx, dy) {
+                (1, 0) => '►',
+                (-1, 0) => '◄',
+                (0, 1) => '▼',
+                (0, -1) => '▲',
+                _ => '•',
+            };
+            self.set(y, x, head, owner, Part::Head);
+        }
+        if e.label.is_empty() {
+            return;
+        }
+        // 切れずに書ける所を、長い区間から探す。なければ、いちばん長い区間に切って書く
+        let mut runs: Vec<&[(i32, i32)]> = pts.windows(2).collect();
+        runs.sort_by_key(|w| -(2 * (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()));
+        let whole = runs.iter().filter(|w| w[0].1 != w[1].1 || (w[0].0 - w[1].0).abs() - 3 >= width(&e.label) as i32);
+        for (w, must) in whole.map(|w| (*w, false)).chain(runs.first().map(|w| (*w, true))).collect::<Vec<_>>() {
+            let ((x1, y1), (x2, y2)) = (w[0], w[1]);
+            let (s, spots) = if y1 == y2 {
+                let s = trim(&e.label, ((x2 - x1).abs() - 3).max(0) as usize);
+                let c = x1.min(x2) + ((x2 - x1).abs() - width(&s) as i32) / 2 + 1;
+                (s, vec![(y1 - 1, c), (y1 + 1, c), (y1, c)])
+            } else {
+                let s = trim(&e.label, 24);
+                let (mid, w) = ((y1 + y2) / 2, width(&s) as i32);
+                (s, vec![(mid, x1 + 2), (mid, x1 - 1 - w), (mid - 1, x1 + 2), (mid + 1, x1 + 2), (mid, x1)])
+            };
+            let last = spots.len() - 1;
+            for (i, (r, c)) in spots.into_iter().enumerate() {
+                let cells = || (0..width(&s) as i32).map(|k| self.get(r, c + k));
+                let empty = cells().all(|x| x.is_none_or(|x| matches!(x.part, Part::Life | Part::Frame)));
+                let over = must && i == last && cells().all(|x| x.is_none_or(|x| !matches!(x.owner, Owner::Node(_)) && x.part != Part::Name));
+                if !s.is_empty() && r >= 0 && c >= 0 && (empty || over) {
+                    return self.write(r, c, &s, owner, Part::Name);
+                }
+            }
+        }
+    }
+
+    /// 箱と線の名前が、たいてい切れずに入る、1 桁あたりの長さ。
+    pub fn readable(d: &Diagram) -> f64 {
+        let nodes = d.nodes.iter().filter(|n| n.rect[3] >= 20.0).map(|n| n.rect[2] / (width(&n.label) as f64 + 2.5));
+        // 線は短いものもあるので、線の名前のためには縮めすぎない
+        let level = |p: &[(f64, f64)]| (p[0].1 == p[1].1).then(|| (p[0].0 - p[1].0).abs());
+        let edges = d
+            .edges
+            .iter()
+            .filter(|e| !e.label.is_empty())
+            .filter_map(|e| e.points.windows(2).filter_map(level).max_by(f64::total_cmp).map(|len| len / (width(&e.label) as f64 + 5.0)))
+            .map(|per| per.max(5.5));
+        // 1 つだけ長い名前に合わせて、全体を大きくしない
+        let mut all: Vec<f64> = nodes.chain(edges).collect();
+        all.sort_by(f64::total_cmp);
+        all.get(all.len() / 5).copied().unwrap_or(8.0).clamp(3.5, 8.0)
+    }
+
+    pub fn text(&self) -> Vec<String> {
+        let b = self.bounds;
+        (b.top..=b.bottom)
+            .map(|r| {
+                let s: String = (b.left..=b.right)
+                    .filter_map(|c| match self.get(r, c).map(|x| x.ink) {
+                        Some(Ink::Ch(ch)) => Some(ch),
+                        Some(Ink::Tail) => None,
+                        None => Some(' '),
+                    })
+                    .collect();
+                s.trim_end().to_string()
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::square;
+    use crate::svg::{read, tests::{boxed, page, three, wire}};
+
+    #[test]
+    fn full_width_letters_are_whole_and_boxes_are_not_broken() {
+        let d = three();
+        for cols in [40, 60, 90, 140, 300] {
+            let c = Canvas::new(&d, square(d.area[2] / cols as f64));
+            for (&(r, x), cell) in &c.cells {
+                let next = c.get(r, x + 1).map(|n| n.ink);
+                let whole = matches!(cell.ink, Ink::Ch(ch) if wide(ch) == 2);
+                assert_eq!(next == Some(Ink::Tail), whole, "{cols} {r} {x} {:?}", cell.ink);
+            }
+            for (n, s) in c.spans.iter().enumerate() {
+                for (r, x) in [(s.top, s.left), (s.top, s.right), (s.bottom, s.left), (s.bottom, s.right)] {
+                    assert_eq!(c.get(r, x).unwrap().owner, Owner::Node(n), "{cols}");
+                }
+            }
+            let all = c.text().join("\n");
+            assert!(all.contains('►'), "{cols}\n{all}");
+            assert!(cols < 60 || all.contains("待ち受け"), "{cols}\n{all}");
+        }
+    }
+
+    #[test]
+    fn names_that_dont_fit_say_so() {
+        let all = Canvas::new(&three(), square(9.0)).text().join("\n");
+        assert!(all.contains("とても長い名前") && all.contains('…'), "{all}");
+        let per = Canvas::readable(&three());
+        assert!((3.5..=8.0).contains(&per));
+        let all = Canvas::new(&three(), (4.0, 14.0)).text().join("\n");
+        assert!(all.contains("とても長い名前の、箱に入らない箱"), "{all}");
+    }
+
+    #[test]
+    fn three_words_of_a_row_all_stay() {
+        let row = r#"<text x="12" y="30">PK</text><text x="40" y="30">customer_id</text><text x="165" y="30" text-anchor="end">bigint</text>"#;
+        let d = read(&page(900, 400, &boxed("a", 5, 1, "L").replace("<text data-node-label", &format!("{row}<text data-node-label")).replace("y=\"31\"", "y=\"12\""))).unwrap();
+        let all = Canvas::new(&d, square(6.0)).text().join("\n");
+        assert!(all.contains("PK") && all.contains("customer") && all.contains("bigint"), "{all}");
+    }
+
+    #[test]
+    fn a_thin_box_is_a_bar_with_its_name_outside() {
+        let d = read(&page(900, 400, r#"<g data-node-id="a" data-node-label="L"><rect x="300" y="90" width="200" height="14"/><text x="20" y="101">名前</text></g>"#)).unwrap();
+        let t = Canvas::new(&d, square(9.0)).text();
+        assert_eq!(t.len(), 1);
+        assert!(t[0].contains("名前") && t[0].contains('█'), "{t:?}");
+    }
+
+    #[test]
+    fn long_names_are_folded_where_there_is_room() {
+        let d = read(&page(900, 400, &boxed("a", 40, 40, "Payment failure alert"))).unwrap();
+        let all = Canvas::new(&d, (9.0, 10.0)).text().join("\n");
+        assert!(all.contains("Payment failure") && all.contains("alert") && !all.contains('…'), "{all}");
+        let low = Canvas::new(&d, (9.0, 20.0)).text().join("\n");
+        assert!(low.contains("Payment") && low.contains('…'), "{low}");
+        // 余りが足りなければ、最後の行だけが切れる
+        let d = read(&page(900, 400, &boxed("a", 40, 40, "とても長い名前がいくつもいくつも続いている箱の名前です"))).unwrap();
+        for y in [6.0, 8.0, 12.0, 15.0, 20.0, 30.0] {
+            let all = Canvas::new(&d, (9.0, y)).text();
+            assert!(all.iter().all(|l| width(l) <= 24) && all.join("").contains("とても"), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn a_lines_name_goes_where_it_isnt_cut() {
+        let body = wire("e", "a", "b", "100,100;100,300;200,300;200,320", "a fairly long name") + &boxed("a", 20, 40, "A") + &boxed("b", 120, 320, "B");
+        let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
+        assert!(all.contains("a fairly long name"), "{all}");
+    }
+
+    #[test]
+    fn notes_on_a_row_dont_write_over_each_other() {
+        let d = read(&page(900, 400, &(r#"<text x="20" y="20">一つめの長い言葉</text><text x="60" y="20">二つめ</text>"#.to_string() + &boxed("a", 1, 100, "A")))).unwrap();
+        assert!(Canvas::new(&d, square(9.0)).text()[0].contains("一つめの長い言葉 二つめ"));
+    }
+
+    #[test]
+    fn a_track_goes_from_one_box_to_the_other_outside_them() {
+        let c = Canvas::new(&three(), square(9.0));
+        for t in &c.tracks {
+            assert!(t.len() > 5);
+            assert!(t.iter().all(|&(r, x)| !c.is_node(r, x)));
+        }
+    }
+
+    #[test]
+    fn strange_geometry_doesnt_stop_it() {
+        let body = wire("e", "a", "a", "1,1;1,1", "x") + &wire("f", "a", "a", "", "y") + &wire("g", "a", "a", "-90,5;-40,5;-40,-80", "外") + &boxed("a", -300, -300, "A");
+        for cols in [1, 7, 900] {
+            Canvas::new(&read(&page(900, 400, &body)).unwrap(), square(900.0 / cols as f64)).text();
+        }
+    }
+}

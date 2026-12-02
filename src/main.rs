@@ -1,0 +1,422 @@
+//! archify の図を、ターミナルで動かして読む。HTML と同じものを見ていて、今の状態のまま HTML でも開ける。
+
+mod ask;
+mod canvas;
+mod code;
+mod finish;
+mod graph;
+mod page;
+mod svg;
+mod talk;
+mod text;
+mod ui;
+mod view;
+
+use finish::Finish;
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::{cursor, execute, style::Print, terminal};
+use ratatui::layout::Position;
+use std::io::{IsTerminal, Write, stdout};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use view::View;
+
+const HELP: &str = "archify の図を、ターミナルで動かして読む。
+
+  diagwalk 図.json [別の図.json ...] [--repo リポジトリ]   archify で HTML にして開く（HTML は JSON の隣に残る）
+  diagwalk 図.html [別の図.html ...] [--repo リポジトリ]   archify の HTML を開く
+  diagwalk                                                 ~/.diagwalk にある図を全部開く（tab で次の図）
+  diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
+
+--repo は一度渡せば、次からは覚えている。
+
+DIAGWALK_MODEL  質問に答えるモデル（既定は sonnet）
+ARCHIFY         archify.mjs の場所（既定は ~/.agents/skills/archify/bin/archify.mjs）";
+
+#[derive(Default, Debug, PartialEq)]
+struct Args {
+    files: Vec<PathBuf>,
+    repo: Option<PathBuf>,
+    print: Option<f64>,
+    help: bool,
+}
+
+fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut list = list.peekable();
+    while let Some(s) = list.next() {
+        match s.as_str() {
+            "-h" | "--help" => a.help = true,
+            "--repo" => a.repo = Some(list.next().ok_or("--repo の後に、リポジトリの場所が要る")?.into()),
+            "--print" => {
+                let cols = list.peek().and_then(|n| n.parse::<f64>().ok());
+                if cols.is_some() {
+                    list.next();
+                }
+                a.print = Some(cols.unwrap_or(100.0).clamp(20.0, 1000.0));
+            }
+            s if s.starts_with('-') => return Err(format!("{s} は分からない")),
+            s => a.files.push(s.into()),
+        }
+    }
+    // *.json で一緒に渡される、archify の控えと、前の問答
+    a.files.retain(|f| is_diagram(f));
+    Ok(a)
+}
+
+fn is_diagram(f: &Path) -> bool {
+    let name = f.file_name().unwrap_or_default().to_string_lossy();
+    !name.ends_with(".delivery.json") && !name.ends_with(".talk.json")
+}
+
+/// ~/.diagwalk と、その下の samples にある図。新しいものから、見本は最後に。
+fn shelf(dir: &Path) -> Vec<PathBuf> {
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json") && is_diagram(p))
+            .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .collect();
+        all.sort();
+        all.into_iter().rev().map(|(_, p)| p).collect()
+    };
+    let mut samples = list(&dir.join("samples"));
+    samples.sort();
+    list(dir).into_iter().chain(samples).collect()
+}
+
+fn load(file: &Path, repo: Option<&Path>) -> Result<View, String> {
+    // 一度渡されたリポジトリを、次からも使う
+    let memo = file.with_extension("repo");
+    let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
+    if let Some(full) = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir()) {
+        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
+    }
+    let repo = repo.or(known.as_deref());
+    let mut data = None;
+    let mut page = file.to_path_buf();
+    if file.extension().is_some_and(|e| e == "json") {
+        let json = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let json: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("JSON として読めない：{e}"))?;
+        page = file.with_extension("html");
+        if !page::fresh(file, &page) {
+            page = page::deliver(file, &json, repo)?;
+        }
+        data = Some(json);
+    }
+    let mut d = svg::read(&std::fs::read_to_string(&page).map_err(|e| e.to_string())?)?;
+    if let Some(data) = &data {
+        svg::add_views(&mut d, data);
+    }
+    let mut v = View::new(d, page, repo.map(Path::to_path_buf));
+    // 前に聞いたこと
+    if let Some(saved) = std::fs::read_to_string(v.page.with_extension("talk.json")).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        v.talk = talk::load(&v.d, &saved);
+    }
+    Ok(v)
+}
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> Result<(), String> {
+    let a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{HELP}"))?;
+    if a.help {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".diagwalk");
+    let files = if a.files.is_empty() { shelf(&home) } else { a.files };
+    if files.is_empty() {
+        return Err(format!("開く図がない。\n\n{HELP}"));
+    }
+    let mut views = vec![];
+    let mut bad = vec![];
+    for f in &files {
+        match load(f, a.repo.as_deref()) {
+            Ok(v) => views.push(v),
+            Err(why) => bad.push(format!("{} を開けません：{why}", f.display())),
+        }
+    }
+    // 1 つがだめでも、ほかは開く
+    if views.is_empty() {
+        return Err(bad.join("\n"));
+    }
+    if !bad.is_empty() {
+        eprintln!("{}", bad.join("\n"));
+        views[0].say = format!("開けなかった図が {} 枚ある（終わると理由が出る）", bad.len());
+    }
+    if let Some(cols) = a.print {
+        let mut out = stdout().lock();
+        for v in &views {
+            let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
+            if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
+                break; // 読み手が先に閉じた
+            }
+        }
+        return Ok(());
+    }
+    if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
+        return Err("端末で開いてください（--print なら文字で出せます）".into());
+    }
+    let asked_before: Vec<usize> = views.iter().map(|v| v.talk.len()).collect();
+    let done = run(&mut views);
+    for v in &mut views {
+        for t in &mut v.talk {
+            t.listen();
+            t.asking = None; // 待っている claude を止める
+        }
+        finish::keep(v).map_err(|e| format!("問答を残せません：{e}"))?;
+    }
+    let draft = done.map_err(|e| format!("画面を出せません：{e}"))?;
+    // 開いて見ただけなら、前のまとめをそのまま残す
+    let new = views.iter().zip(asked_before).any(|(v, n)| v.talk.len() > n || v.talk.iter().any(|t| t.gone));
+    if (new || draft.is_some())
+        && let Some(path) = finish::notes(&views, draft.as_deref()).map_err(|e| format!("まとめを書けません：{e}"))? {
+            println!("{}：{}", if draft.is_some() { "まとめを書きました" } else { "聞いたことを書きました" }, path.display());
+        }
+    Ok(())
+}
+
+/// 罫線を全角で出す端末か。
+fn plain() -> bool {
+    let _ = execute!(stdout(), cursor::MoveTo(0, 0), Print('─'));
+    cursor::position().is_ok_and(|p| p.0 > 1)
+}
+
+fn run(views: &mut [View]) -> std::io::Result<Option<String>> {
+    let mut term = ratatui::try_init()?;
+    let plain = plain();
+    let done = reach(true).and_then(|()| term.clear()).and_then(|()| show(&mut term, views, plain));
+    let _ = reach(false);
+    ratatui::restore();
+    done
+}
+
+/// マウスと貼り付けを受け取る、受け取らない。
+fn reach(on: bool) -> std::io::Result<()> {
+    if on { execute!(stdout(), EnableMouseCapture, EnableBracketedPaste) } else { execute!(stdout(), DisableMouseCapture, DisableBracketedPaste) }
+}
+
+/// 下書きをエディタで直す。そのあいだ、画面はエディタのもの。
+fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Option<String>> {
+    let path = std::env::temp_dir().join(format!("diagwalk-draft-{}.md", std::process::id()));
+    std::fs::write(&path, draft)?;
+    let editor = ["VISUAL", "EDITOR"].into_iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())).unwrap_or("vi".into());
+    reach(false)?;
+    ratatui::restore();
+    // 「code --wait」のような指定も動くように、シェルに渡す。場所は引数で渡し、解釈させない
+    let done = std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "diagwalk"]).arg(&path).status();
+    *term = ratatui::try_init()?;
+    reach(true)?;
+    term.clear()?;
+    let text = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    Ok(if done.is_ok_and(|s| s.success()) { Some(text::clean(&text?)) } else { None })
+}
+
+/// 終わったら、確かめたまとめ（あれば）。
+fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool) -> std::io::Result<Option<String>> {
+    let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
+    let (mut at, mut last) = (0, Instant::now());
+    let mut finish: Option<Finish> = None;
+    loop {
+        execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
+        term.draw(|f| ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut()))?;
+        execute!(stdout(), terminal::EndSynchronizedUpdate)?;
+        // 動いている間は 1 秒に 30 回。止まっていれば、押されるまでほとんど何もしない
+        let busy = match &finish {
+            Some(f) => !f.done,
+            None => views[at].moving() || views.iter().any(|v| v.waiting() > 0),
+        };
+        if event::poll(Duration::from_millis(if busy { 33 } else { 400 }))? {
+            while event::poll(Duration::ZERO)? {
+                match (event::read()?, &mut finish) {
+                    (Event::Key(k), _) if k.kind == KeyEventKind::Release => {}
+                    (Event::Key(k), Some(f)) => match k.code {
+                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                        KeyCode::Enter if f.done => return Ok(Some(f.draft.clone())),
+                        KeyCode::Char('e') if f.done => {
+                            let draft = f.draft.clone();
+                            if let Some(text) = edit(term, &draft)? {
+                                f.draft = text;
+                            }
+                        }
+                        KeyCode::Char('q') => return Ok(None),
+                        KeyCode::Esc => finish = None,
+                        KeyCode::Down | KeyCode::Char('j') => f.scroll += 1,
+                        KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
+                        KeyCode::PageDown | KeyCode::Char(' ') => f.scroll += 10,
+                        KeyCode::PageUp => f.scroll = f.scroll.saturating_sub(10),
+                        _ => {}
+                    },
+                    (Event::Mouse(m), Some(f)) => match m.kind {
+                        MouseEventKind::ScrollUp => f.scroll = f.scroll.saturating_sub(3),
+                        MouseEventKind::ScrollDown => f.scroll += 3,
+                        _ => {}
+                    },
+                    (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => {
+                        if views.iter().any(|v| v.waiting() > 0) {
+                            views[at].say = "答えを待っている。来てから Q でまとめる".into();
+                        } else if views.iter().any(|v| v.talk.iter().any(|t| !t.gone)) {
+                            finish = Some(Finish::start(views));
+                        } else {
+                            views[at].say = "まだ何も聞いていない。q で終わる".into();
+                        }
+                    }
+                    (Event::Key(k), None) if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && views.len() > 1 && views[at].typing.is_none() && views[at].code.is_none() => {
+                        let (id, mode) = (views[at].d.nodes[views[at].at].id.clone(), views[at].mode.clone());
+                        at = (at + if k.code == KeyCode::Tab { 1 } else { views.len() - 1 }) % views.len();
+                        views[at].come_from(&id, &mode);
+                    }
+                    (Event::Key(k), None)
+                        if !views[at].key(k) => {
+                            return Ok(None);
+                        }
+                    (Event::Paste(s), None) => views[at].paste(&s),
+                    (Event::Mouse(m), None) => mouse(&mut views[at], m.kind, Position { x: m.column, y: m.row }),
+                    _ => {}
+                }
+            }
+        }
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f64().min(0.1);
+        last = now;
+        for v in views.iter_mut() {
+            v.listen();
+        }
+        if let Some(f) = &mut finish {
+            f.listen();
+        }
+        views[at].tick(dt);
+        if finish.is_some() {
+            views[at].clock += if views[at].play { 0.0 } else { dt }; // 「まとめています…」を動かす
+        }
+    }
+}
+
+fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
+    let wheel = |up: bool| if up { -3i32 } else { 3 };
+    match kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let by = wheel(kind == MouseEventKind::ScrollUp);
+            if v.seen.panel.contains(p) {
+                // 会話は終わりから数えている
+                let by = if v.items().is_empty() { by } else { -by };
+                v.focus = None;
+                v.scroll = v.scroll.saturating_add_signed(by as isize);
+            } else if let Some(c) = &mut v.code {
+                let most = c.lines.as_ref().map_or(0, |l| l.len().saturating_sub(1));
+                c.top = c.top.saturating_add_signed(by as isize).min(most);
+            } else {
+                v.zoom = (v.zoom * if by < 0 { 1.1 } else { 1.0 / 1.1 }).clamp(0.4, 6.0);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some((r, kx, ky)) = v.seen.mini.filter(|m| m.0.contains(p)) {
+                let b = v.drawn().bounds;
+                let (w, h) = (v.seen.map.width as f64, v.seen.map.height as f64);
+                v.free = true;
+                v.aim = (b.left as f64 + (p.x - r.x) as f64 * kx - w / 2.0, b.top as f64 + (p.y - r.y) as f64 * ky - h / 2.0);
+            } else if let Some(&item) = v.seen.lines.get(&p.y).filter(|_| v.seen.panel.contains(p)) {
+                v.focus = Some(item);
+            } else if let Some(&owner) = v.seen.hits.get(&(p.x, p.y)) {
+                v.select(owner);
+            } else if v.seen.map.contains(p) {
+                v.drag = Some((p.x, p.y));
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let (Some((x, y)), Some(cam)) = (v.drag, &mut v.cam) {
+                cam.0 -= p.x as f64 - x as f64;
+                cam.1 -= p.y as f64 - y as f64;
+                (v.aim, v.free, v.drag) = (*cam, true, Some((p.x, p.y)));
+            }
+        }
+        MouseEventKind::Up(_) => v.drag = None,
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<Args, String> {
+        args(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn arguments() {
+        let a = parse("a.json b.html --repo /r --print 80").unwrap();
+        assert_eq!((a.files.len(), a.repo, a.print), (2, Some("/r".into()), Some(80.0)));
+        assert_eq!(parse("--print a.json").unwrap(), Args { files: vec!["a.json".into()], print: Some(100.0), ..Default::default() });
+        for bad in ["--repo", "a.json --what"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse("a.json a.delivery.json a.talk.json").unwrap().files, [PathBuf::from("a.json")]);
+        assert!(parse("").unwrap().files.is_empty());
+        assert!(parse("--help").unwrap().help);
+    }
+
+    #[test]
+    fn the_mouse_moves_the_diagram_and_the_panel() {
+        let mut v = view::tests::view();
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 140, 40));
+        ui::draw(&mut ui::Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
+        let cam = v.cam.unwrap();
+        let empty = (1..39).flat_map(|y| (0..90).map(move |x| (x, y))).find(|p| !v.seen.hits.contains_key(p)).unwrap();
+        mouse(&mut v, MouseEventKind::Down(MouseButton::Left), empty.into());
+        mouse(&mut v, MouseEventKind::Drag(MouseButton::Left), (empty.0 + 5, empty.1 + 2).into());
+        assert_eq!((v.cam.unwrap(), v.free), ((cam.0 - 5.0, cam.1 - 2.0), true));
+        mouse(&mut v, MouseEventKind::Up(MouseButton::Left), empty.into());
+        mouse(&mut v, MouseEventKind::ScrollUp, (5, 5).into());
+        assert!(v.zoom > 1.0);
+        mouse(&mut v, MouseEventKind::ScrollDown, (139, 5).into());
+        assert_eq!(v.scroll, 3);
+        v.talk.push(view::tests::said(talk::Place::Whole, None, "問", "文。"));
+        ui::draw(&mut ui::Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
+        let y = *v.seen.lines.iter().find(|l| *l.1 == (0, 1)).unwrap().0;
+        mouse(&mut v, MouseEventKind::Down(MouseButton::Left), (120, y).into());
+        assert_eq!(v.focus, Some((0, 1)));
+    }
+
+    #[test]
+    fn what_is_on_the_shelf() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-shelf-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("samples")).unwrap();
+        for f in ["old.json", "new.json", "new.talk.json", "new.delivery.json", "new.html", "new.notes.md", "samples/b.json", "samples/a.json", "samples/a.talk.json"] {
+            std::fs::write(dir.join(f), "{}").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let names: Vec<String> = shelf(&dir).iter().map(|p| p.strip_prefix(&dir).unwrap().display().to_string()).collect();
+        assert_eq!(names, ["new.json", "old.json", "samples/a.json", "samples/b.json"]);
+        assert!(shelf(&dir.join("nowhere")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_repository_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-repo-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("r")).unwrap();
+        let file = dir.join("x.html");
+        std::fs::write(&file, svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"))).unwrap();
+        assert_eq!(load(&file, None).unwrap().repo, None);
+        load(&file, Some(&dir.join("r"))).unwrap();
+        assert_eq!(load(&file, None).unwrap().repo, Some(dir.join("r")));
+        std::fs::remove_dir_all(dir.join("r")).unwrap();
+        assert_eq!(load(&file, None).unwrap().repo, None, "なくなったリポジトリは使わない");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

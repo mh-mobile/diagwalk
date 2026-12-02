@@ -1,0 +1,937 @@
+//! 画面。
+
+use crate::canvas::{Canvas, Cell, Ink, Part};
+use crate::code;
+use crate::graph::{self, Lit, Way};
+use crate::finish::Finish;
+use crate::svg::Owner;
+use crate::talk::{self, Place};
+use crate::text::*;
+use crate::view::{Mode, View};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+
+const KEYS: &[(&str, &str)] = &[
+    ("矢印", "選ぶ"),
+    ("space", "再生"),
+    ("n/b", "1手"),
+    ("?", "質問"),
+    ("t", "会話"),
+    ("]", "次の質問"),
+    ("o", "コード"),
+    ("/", "検索"),
+    ("tab", "次の図"),
+    ("H", "HTML"),
+    ("Q", "まとめて終わる"),
+    ("h", "ほかのキー"),
+];
+const TALK_KEYS: &[(&str, &str)] = &[("↑↓", "文を選ぶ"), ("enter", "その文について聞く"), ("a", "出てきた箱"), ("x", "消す"), ("]", "次の質問"), ("esc", "図へ戻る")];
+const FINISH_KEYS: &[(&str, &str)] = &[("enter", "これで終わる"), ("e", "エディタで直す"), ("↑↓", "動かす"), ("q", "まとめずに終わる"), ("esc", "図へ戻る")];
+const HELP: &[(&str, &str)] = &[
+    ("矢印・クリック", "箱や線を選ぶ（シーケンス図の ↑↓ は 1 手ずつ）"),
+    ("space", "再生、停止"),
+    ("n / b", "次の手、前の手"),
+    ("u / d", "上流、下流をたどる"),
+    ("r", "ここからの経路（矢印かクリックで行き先）"),
+    ("/", "箱や線を探す"),
+    ("v", "見どころ（JSON から開いたとき）"),
+    ("o", "根拠のコードを読む"),
+    ("?", "いま見ている箱や手について聞く（4 つまで同時に）"),
+    ("t", "答えの文を選び、その文について聞く"),
+    ("] / [", "質問のある場所を順に見る"),
+    ("a", "答えに出てきた箱を光らせる"),
+    ("+ / - / 0", "大きさ（ホイールも）"),
+    ("f", "全体を見る"),
+    ("ドラッグ", "図を動かす"),
+    ("PgUp / PgDn", "右の欄を動かす（ホイールも）"),
+    ("tab / shift-tab", "次の図、前の図"),
+    ("H", "いまの状態で HTML を開く"),
+    ("Q", "分かったことをまとめて終わる"),
+    ("q", "まとめずに終わる（問答は残る）"),
+    ("esc", "全体の再生に戻る"),
+];
+const CODE_KEYS: &[(&str, &str)] = &[("↑/↓ space/b", "動かす"), ("g", "その行へ"), ("o", "次の根拠"), ("?", "ここを質問"), ("esc", "図へ戻る")];
+/// 罫線を全角で出す端末では、ASCII にする。
+const PLAIN: &[(char, char)] = &[
+    ('─', '-'), ('╌', '-'), ('┄', '-'), ('━', '='), ('│', '|'), ('╎', '|'), ('┊', ':'), ('┌', '+'), ('┐', '+'), ('└', '+'), ('┘', '+'), ('╭', '+'), ('╮', '+'), ('╰', '+'), ('╯', '+'),
+    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'),
+];
+
+fn rgb(c: Rgb) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
+
+fn style(fg: Rgb, bg: Rgb) -> Style {
+    Style::reset().fg(rgb(fg)).bg(rgb(bg))
+}
+
+pub struct Pen<'a> {
+    pub buf: &'a mut Buffer,
+    pub plain: bool,
+}
+
+impl Pen<'_> {
+    fn put(&mut self, x: u16, y: u16, ch: char, s: Style) {
+        if let Some(c) = self.buf.cell_mut((x, y)) {
+            let ch = if self.plain { PLAIN.iter().find(|p| p.0 == ch).map_or(ch, |p| p.1) } else { ch };
+            c.reset();
+            c.set_char(ch).set_style(s);
+        }
+    }
+
+    /// 書いた桁数。
+    fn write(&mut self, x: u16, y: u16, room: u16, s: &str, st: Style) -> u16 {
+        let mut used = 0;
+        for ch in s.chars() {
+            let w = wide(ch) as u16;
+            if w == 0 {
+                continue;
+            }
+            if used + w > room {
+                break;
+            }
+            self.put(x + used, y, ch, st);
+            if w == 2 {
+                self.put(x + used + 1, y, ' ', st);
+            }
+            used += w;
+        }
+        used
+    }
+
+    fn fill(&mut self, r: Rect, st: Style) {
+        for y in r.top()..r.bottom() {
+            for x in r.left()..r.right() {
+                self.put(x, y, ' ', st);
+            }
+        }
+    }
+}
+
+/// 名前のならび（いま開いている図は 0 から数えて at 番目）と、その図。
+pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: Option<&mut Finish>) {
+    let all = *pen.buf.area();
+    v.seen.hits.clear();
+    v.seen.lines.clear();
+    v.seen.mini = None;
+    if all.width < 50 || all.height < 14 {
+        pen.fill(all, style(TEXT, BG));
+        pen.write(1, 0, all.width.saturating_sub(1), "50x14 以上に広げてください", style(TEXT, BG));
+        return;
+    }
+    pen.fill(all, style(TEXT, BG));
+    let list = match () {
+        _ if finish.is_some() => FINISH_KEYS,
+        _ if v.code.is_some() => CODE_KEYS,
+        _ if v.focus.is_some() => TALK_KEYS,
+        _ => KEYS,
+    };
+    let foot = keys(list, titles.len() > 1, all.width);
+    let body = Rect { x: 0, y: 1, width: all.width, height: all.height - 1 - foot.len() as u16 };
+    head(pen, titles, at, all.width);
+    for (i, line) in foot.iter().enumerate() {
+        let y = body.bottom() + i as u16;
+        pen.fill(Rect { x: 0, y, width: all.width, height: 1 }, style(MUTE, DARK));
+        let mut x = 1;
+        for (key, what) in line {
+            x += pen.write(x, y, all.width - x, key, style(mix(TEXT, MUTE, 0.3), DARK)) + 1;
+            x += pen.write(x, y, all.width.saturating_sub(x), what, style(MUTE, DARK)) + 2;
+        }
+    }
+    if let Some(f) = finish {
+        return finish_pane(pen, body, f, v.clock);
+    }
+    // 横に余裕があれば、説明は右に。なければ下に
+    let side = body.width >= 112;
+    let (map, panel) = if side {
+        let w = (body.width / 4).clamp(38, 58);
+        (Rect { width: body.width - w, ..body }, Rect { x: body.width - w, width: w, ..body })
+    } else {
+        let h = (body.height / 3).clamp(5, 13);
+        (Rect { height: body.height - h, ..body }, Rect { y: body.bottom() - h, height: h, ..body })
+    };
+    v.seen.map = map;
+    v.seen.panel = panel;
+    if v.code.is_some() {
+        code_pane(pen, map, v);
+    } else {
+        // いちばん上の 1 行は、いまの状態
+        let below = if map.height > 3 { Rect { y: map.y + 1, height: map.height - 1, ..map } } else { map };
+        picture(pen, below, v);
+    }
+    let edge = style(mix(LINE, BG, 0.65), BG);
+    let inner = if side {
+        for y in panel.top()..panel.bottom() {
+            pen.put(panel.x, y, '│', edge);
+        }
+        Rect { x: panel.x + 2, width: panel.width - 3, ..panel }
+    } else {
+        for x in panel.left()..panel.right() {
+            pen.put(x, panel.y, '─', edge);
+        }
+        Rect { x: 2, y: panel.y + 1, width: panel.width - 3, height: panel.height - 1 }
+    };
+    side_panel(pen, inner, v);
+    if v.code.is_none() && map.height > 3 {
+        let (what, how) = v.state();
+        let color = if v.mode == Mode::Play && v.play { hue("backend") } else { MARK };
+        let x = map.x + 1 + pen.write(map.x + 1, map.y, map.width - 2, &format!(" {what} "), style(DARK, color).add_modifier(Modifier::BOLD));
+        pen.write(x, map.y, (map.right()).saturating_sub(x), &format!(" {how} "), style(MUTE, BG));
+    }
+    if v.help {
+        help_pane(pen, body);
+    }
+}
+
+fn help_pane(pen: &mut Pen, body: Rect) {
+    let (w, h) = (74.min(body.width), (HELP.len() as u16 + 4).min(body.height));
+    let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
+    let bg = mix(BG, LINE, 0.16);
+    pen.fill(r, style(TEXT, bg));
+    pen.write(r.x + 2, r.y + 1, w - 4, "キー（何か押すと閉じる）", style(MUTE, bg));
+    for (i, (key, what)) in HELP.iter().enumerate().take(h.saturating_sub(3) as usize) {
+        let y = r.y + 3 + i as u16;
+        if y < r.bottom() {
+            pen.write(r.x + 2, y, 16, key, style(MARK, bg).add_modifier(Modifier::BOLD));
+            pen.write(r.x + 19, y, w.saturating_sub(21), what, style(TEXT, bg));
+        }
+    }
+}
+
+fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish, clock: f64) {
+    let w = (r.width as usize - 4).min(100);
+    let x = r.x + (r.width - w as u16) / 2;
+    let dots = ".".repeat((clock * 2.0) as usize % 4);
+    let title = if f.done { "分かったこと（確かめて、enter で終わる）".into() } else { format!("問答をまとめています{dots}") };
+    pen.write(x, r.y + 1, w as u16, &title, style(MARK, BG).add_modifier(Modifier::BOLD));
+    let lines: Vec<(String, bool)> = f.draft.lines().flat_map(|l| wrap(l, w).into_iter().map(move |s| (s, l.starts_with('#')))).collect();
+    let room = r.height.saturating_sub(4) as usize;
+    f.scroll = f.scroll.min(lines.len().saturating_sub(room));
+    for (i, (s, heading)) in lines.iter().skip(f.scroll).take(room).enumerate() {
+        let st = if *heading { style(TEXT, BG).add_modifier(Modifier::BOLD) } else { style(mix(TEXT, BG, 0.08), BG) };
+        pen.write(x, r.y + 3 + i as u16, w as u16, s, st);
+    }
+}
+
+fn head(pen: &mut Pen, titles: &[String], at: usize, w: u16) {
+    pen.fill(Rect { x: 0, y: 0, width: w, height: 1 }, style(MUTE, DARK));
+    // 開いている図の名前は、必ず見せる：入るところまで、前の図から並べる
+    let many = titles.len() > 1;
+    let names: Vec<String> = titles.iter().map(|t| format!(" {} ", trim(t, if many { 30 } else { w as usize }))).collect();
+    let mut first = at;
+    let mut used = width(&names[at]) + 8;
+    while first > 0 && used + width(&names[first - 1]) < w as usize {
+        first -= 1;
+        used += width(&names[first]) + 1;
+    }
+    let mut x = 1;
+    if many {
+        x += pen.write(x, 0, 8, &format!("{}/{} ", at + 1, titles.len()), style(MUTE, DARK));
+    }
+    for (i, name) in names.iter().enumerate().skip(first) {
+        if x >= w {
+            break;
+        }
+        let st = if i == at { style(TEXT, mix(DARK, LINE, 0.3)).add_modifier(Modifier::BOLD) } else { style(MUTE, DARK) };
+        x += pen.write(x, 0, w - x, name, st) + 1;
+    }
+}
+
+fn keys(list: &[(&'static str, &'static str)], many: bool, w: u16) -> Vec<Vec<(&'static str, &'static str)>> {
+    let mut lines = vec![vec![]];
+    let mut used = 1;
+    for &(k, what) in list.iter().filter(|k| many || k.0 != "tab") {
+        let need = width(k) + 1 + width(what) + 2;
+        if used + need > w as usize && used > 1 {
+            lines.push(vec![]);
+            used = 1;
+        }
+        used += need;
+        lines.last_mut().expect("one at least").push((k, what));
+    }
+    lines
+}
+
+// --- 図 ---------------------------------------------------------------------
+
+/// 1 桁と 1 行の長さ。横は、名前がたいてい読める大きさで入るなら全体を入れ、縦は、つぶれない範囲で全体を入れる。
+fn scale(v: &View, map: Rect) -> (f64, f64) {
+    let (fit_w, fit_h) = (v.d.area[2] / (map.width as f64 - 2.0), v.d.area[3] / (map.height as f64 - 1.0));
+    let x = if v.whole || fit_w <= v.readable * 1.9 {
+        fit_w.max(v.readable * 0.65) // 広い窓では、広く使う
+    } else if v.serial {
+        fit_w.min(v.readable * 1.9) // 横は、なるべく全部
+    } else {
+        v.readable * 1.15
+    };
+    // 1 行がこれより長いと、となりの線や箱と重なりはじめる
+    let most = if v.serial { 19.0 } else { 24.0 };
+    let y = if v.whole || fit_h <= most { fit_h.max(1.25 * x).max(8.0) } else { (2.0 * x).clamp(12.0, 20.0) };
+    ((x / v.zoom).clamp(0.8, 400.0), (y / v.zoom).clamp(1.6, 800.0))
+}
+
+fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
+    let per = scale(v, map);
+    v.canvas(per);
+    let (c, b) = (v.drawn(), v.drawn().bounds);
+    let (cw, ch, mw, mh) = (b.right - b.left + 1, b.bottom - b.top + 1, map.width as i32, map.height as i32);
+    // シーケンス図は、下へ進んでも登場者を上に残す
+    let pin = if v.serial && ch > mh { c.spans.iter().map(|s| s.bottom).max().unwrap_or(0) - b.top + 1 } else { 0 };
+    let pin = if pin < mh - 4 { pin } else { 0 };
+    let (focus_x, focus_y) = match v.step().map(|n| &v.d.edges[n].points) {
+        Some(p) if !p.is_empty() => ((c.col(p[0].0) + c.col(p[p.len() - 1].0)) / 2, c.row(p[p.len() - 1].1)),
+        _ if v.mode == Mode::Play => ((b.left + b.right) / 2, (b.top + b.bottom) / 2),
+        _ => {
+            let s = c.spans[v.at];
+            ((s.left + s.right) / 2, (s.top + s.bottom) / 2)
+        }
+    };
+    let place = |lo: i32, size: i32, room: i32, focus: i32| -> f64 {
+        if size <= room { lo as f64 - ((room - size) / 2) as f64 } else { (focus - room / 2).clamp(lo, lo + size - room) as f64 }
+    };
+    let aim = (place(b.left, cw, mw, focus_x), if pin > 0 { (focus_y - (pin + mh) / 2).clamp(b.top, b.top + ch - mh) as f64 } else { place(b.top, ch, mh, focus_y) });
+    if !v.free {
+        v.aim = aim;
+    }
+    let cam = *v.cam.get_or_insert(aim);
+    let (x0, y0) = (cam.0.round() as i32, cam.1.round() as i32);
+    let (lit, glow, spot) = (v.lit(), glow(v), v.step());
+    let mut hits = vec![];
+    let c = v.drawn();
+    for y in 0..mh {
+        let row = if y < pin { b.top + y } else { y0 + y };
+        let mut x = 0;
+        while x < mw {
+            let col = x0 + x;
+            let (sx, sy) = (map.x + x as u16, map.y + y as u16);
+            let Some(cell) = c.get(row, col).copied() else {
+                x += 1;
+                continue;
+            };
+            let (mut fg, bg, bold) = paint(v, &cell, &lit, spot);
+            let mut ch = match cell.ink {
+                Ink::Ch(ch) => ch,
+                Ink::Tail => ' ', // 左端で切れた全角
+            };
+            if wide(ch) == 2 && x + 1 >= mw {
+                ch = ' ';
+            }
+            let mut strong = bold;
+            if let (Some(&g), true) = (glow.get(&(row, col)), matches!(cell.part, Part::Wire | Part::Head | Part::Life | Part::Frame)) {
+                if g >= 1.0 {
+                    ch = '●';
+                }
+                fg = mix(fg, (255, 255, 255), if g >= 1.0 { 0.8 } else { 0.65 * g });
+                strong = true;
+            }
+            let mut st = style(fg, bg);
+            if strong {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            pen.put(sx, sy, ch, st);
+            let w = wide(ch).max(1) as i32;
+            if w == 2 {
+                pen.put(sx + 1, sy, ' ', st);
+            }
+            if cell.owner != Owner::Back {
+                hits.extend((0..w as u16).map(|i| ((sx + i, sy), cell.owner)));
+            }
+            x += w;
+        }
+    }
+    let over = cw > mw || ch > mh;
+    v.seen.hits.extend(hits);
+    marks(pen, map, v, (x0, y0), pin);
+    // シーケンス図は、右の一覧が全体を見せている
+    if over && !v.serial && mw >= 56 && mh >= 14 {
+        mini(pen, map, v, (x0, y0));
+    }
+}
+
+/// 質問した場所の印。箱は右上の角、線は真ん中。
+fn marks(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32), pin: i32) {
+    for place in talk::places(&v.talk) {
+        let c = v.drawn();
+        let (n, waiting) = talk::count(&v.talk, place);
+        let s = if waiting { ["?.  ", "?.. ", "?..."][(v.clock * 3.0) as usize % 3].trim_end().to_string() } else { format!("?{n}") };
+        let (r, col, owner) = match place {
+            Place::Whole => continue,
+            Place::Node(n) => (c.spans[n].top, c.spans[n].right - width(&s) as i32, Owner::Node(n)),
+            Place::Edge(n) => {
+                let Some(&(r, col)) = c.tracks[n].get(c.tracks[n].len() / 2) else { continue };
+                (r, col - width(&s) as i32 / 2, Owner::Edge(n))
+            }
+        };
+        let y = if r - c.bounds.top < pin { r - c.bounds.top } else { r - y0 };
+        if y < 0 || y >= map.height as i32 || pin > 0 && r - c.bounds.top >= pin && y < pin {
+            continue;
+        }
+        let here = v.place() == place;
+        let st = if here { style(DARK, MARK) } else { style(MARK, mix(BG, MARK, 0.2)) }.add_modifier(Modifier::BOLD);
+        for (i, ch) in s.chars().enumerate() {
+            let x = col - x0 + i as i32;
+            if x >= 0 && x < map.width as i32 {
+                let p = (map.x + x as u16, map.y + y as u16);
+                pen.put(p.0, p.1, ch, st);
+                v.seen.hits.insert(p, owner);
+            }
+        }
+    }
+}
+
+/// 右下の小さな全体図。
+fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
+    let c = v.drawn();
+    let b = c.bounds;
+    let (cw, ch) = ((b.right - b.left + 1) as f64, (b.bottom - b.top + 1) as f64);
+    let k = (cw / 24.0).max(ch / 9.0);
+    let (w, h) = (((cw / k).ceil() as u16).clamp(6, 24), ((ch / k).ceil() as u16).clamp(3, 9));
+    let r = Rect { x: map.right() - w - 1, y: map.bottom() - h, width: w, height: h };
+    let (kx, ky) = (cw / w as f64, ch / h as f64);
+    let lit = v.lit();
+    let cells: Vec<(u16, u16, Rgb)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let (cx, cy) = (b.left as f64 + (x as f64 + 0.5) * kx, b.top as f64 + (y as f64 + 0.5) * ky);
+            let inside = cx >= x0 as f64 && cx < (x0 + map.width as i32) as f64 && cy >= y0 as f64 && cy < (y0 + map.height as i32) as f64;
+            let base = if inside { mix(BG, LINE, 0.34) } else { mix(BG, LINE, 0.12) };
+            let (hx, hy) = (kx / 2.0, ky / 2.0);
+            let hit = c.spans.iter().position(|s| cx + hx > s.left as f64 && cx - hx <= s.right as f64 && cy + hy > s.top as f64 && cy - hy <= s.bottom as f64);
+            let color = match hit {
+                Some(n) if n == v.at && v.mode != Mode::Play => mix(hue(&v.d.nodes[n].kind), TEXT, 0.4),
+                Some(n) if lit.as_ref().is_none_or(|l| l.0.contains(&n)) => mix(base, hue(&v.d.nodes[n].kind), 0.6),
+                Some(_) => mix(base, LINE, 0.2),
+                None => base,
+            };
+            (x, y, color)
+        })
+        .collect();
+    for (x, y, color) in cells {
+        pen.put(r.x + x, r.y + y, ' ', style(TEXT, color));
+        v.seen.hits.remove(&(r.x + x, r.y + y));
+    }
+    v.seen.mini = Some((r, kx, ky));
+}
+
+fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb, Rgb, bool) {
+    match cell.owner {
+        Owner::Back => {
+            let fg = match cell.part {
+                Part::Frame => mix(LINE, BG, 0.72),
+                Part::Life => mix(LINE, BG, 0.6),
+                _ => MUTE,
+            };
+            (fg, BG, false)
+        }
+        Owner::Node(n) => {
+            let color = hue(&v.d.nodes[n].kind);
+            let on = lit.as_ref().is_none_or(|l| l.0.contains(&n));
+            let picked = n == v.at && v.mode != Mode::Play;
+            let bar = v.drawn().spans[n].top == v.drawn().spans[n].bottom;
+            let bg = if bar { BG } else { mix(BG, color, if picked { 0.42 } else { 0.16 }) };
+            let line = matches!(cell.part, Part::Border | Part::Bar);
+            let fg = if line { color } else { TEXT };
+            let fg = if picked { mix(fg, (255, 255, 255), 0.4) } else { fg };
+            if on { (fg, bg, !line) } else { (mix(fg, BG, 0.52), mix(bg, BG, 0.6), false) }
+        }
+        Owner::Edge(n) => {
+            let class = &v.d.edges[n].class;
+            let color = if class.contains("emphasis") {
+                hue("backend")
+            } else if class.contains("security") {
+                hue("security")
+            } else if class.contains("dash") {
+                hue("database")
+            } else {
+                LINE
+            };
+            let (fade, strong) = match (v.playing_serial(), spot) {
+                (true, Some(s)) if n > s => (0.5, false),
+                (true, Some(s)) if n == s => (0.0, true),
+                (true, _) => (0.22, false),
+                _ if lit.as_ref().is_none_or(|l| l.1.contains(&n)) => (0.0, lit.is_some()),
+                _ => (0.64, false),
+            };
+            let color = if cell.part == Part::Name { mix(color, TEXT, 0.7) } else { color };
+            let color = if strong { mix(color, (255, 255, 255), 0.25) } else { color };
+            (mix(color, BG, fade), BG, strong)
+        }
+    }
+}
+
+/// 流れている粒の場所と明るさ（1 が粒、それより小さいのは尾）。
+fn glow(v: &View) -> std::collections::HashMap<(i32, i32), f64> {
+    const TAIL: usize = 7;
+    let c: &Canvas = v.drawn();
+    let todo: Vec<(usize, f64)> = if v.playing_serial() {
+        let (n, done) = v.now();
+        // 止めているあいだは、その手をくり返す
+        let done = if v.play { done } else { (v.beat % 1.6) / 1.1 };
+        if done < 1.0 { vec![(n, done)] } else { vec![] }
+    } else {
+        let lit = v.lit();
+        (0..v.d.edges.len())
+            .filter(|n| lit.as_ref().is_none_or(|l| l.1.contains(n)))
+            .enumerate()
+            .map(|(i, n)| {
+                let size = c.tracks[n].len().max(8) as f64;
+                (n, ((v.beat * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
+            })
+            .collect()
+    };
+    let mut out = std::collections::HashMap::new();
+    for (n, done) in todo {
+        let track = &c.tracks[n];
+        let head = (done * track.len() as f64) as usize;
+        for tail in 0..TAIL {
+            if let Some(p) = head.checked_sub(tail).and_then(|i| track.get(i)) {
+                let g: &mut f64 = out.entry(*p).or_insert(0.0);
+                *g = g.max(1.0 - tail as f64 / TAIL as f64);
+            }
+        }
+    }
+    out
+}
+
+// --- 説明の欄 -----------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Plain,
+    Bold,
+    Dim,
+    Mark,
+    /// 会話で選んでいる文
+    Pick,
+}
+
+/// 欄の 1 行。会話なら、その場所。
+struct Row {
+    s: String,
+    look: Look,
+    item: Option<(usize, usize)>,
+}
+
+fn lines(v: &View, w: usize) -> Vec<Row> {
+    let thread = talk::thread(&v.talk, v.place());
+    let name = |n: usize| v.d.nodes[n].label.as_str();
+    let mut out: Vec<(String, Look)> = vec![];
+    let add = |out: &mut Vec<(String, Look)>, s: &str, look: Look| out.extend(wrap(s, w).into_iter().map(|l| (l, look)));
+    let link = |n: usize| {
+        let e = &v.d.edges[n];
+        (format!("{} → {}", name(e.from), name(e.to)), e.label.clone())
+    };
+    match (&v.mode, v.step()) {
+        (_, Some(n)) => {
+            let (who, label) = link(n);
+            out.push((format!("{} / {}", n + 1, v.d.edges.len()), Look::Dim));
+            add(&mut out, &who, Look::Bold);
+            add(&mut out, &label, Look::Plain);
+            if v.serial && thread.is_empty() {
+                out.push((String::new(), Look::Plain));
+                for i in 0..v.d.edges.len() {
+                    let label = if v.d.edges[i].label.is_empty() { link(i).0 } else { v.d.edges[i].label.clone() };
+                    out.push((format!("{} {:>2} {}", if i == n { '►' } else { ' ' }, i + 1, label), if i == n { Look::Mark } else if i < n { Look::Plain } else { Look::Dim }));
+                }
+            }
+        }
+        (Mode::View(n), _) => {
+            let view = &v.d.views[*n];
+            out.push((format!("見どころ {} / {}", n + 1, v.d.views.len()), Look::Dim));
+            add(&mut out, &view.label, Look::Bold);
+            add(&mut out, &view.note, Look::Plain);
+        }
+        (Mode::Route(a, b), _) => {
+            out.push(("経路".into(), Look::Dim));
+            match b {
+                None => {
+                    add(&mut out, &format!("{} →", name(*a)), Look::Bold);
+                    out.push(("矢印かクリックで、行き先を選ぶ".into(), Look::Dim));
+                }
+                Some(b) => {
+                    add(&mut out, &format!("{} → {}", name(*a), name(*b)), Look::Bold);
+                    match graph::route(&v.d, *a, *b) {
+                        None => out.push(("線をたどって行けない".into(), Look::Mark)),
+                        Some((_, edges)) => {
+                            for n in edges {
+                                let (who, label) = link(n);
+                                add(&mut out, &if label.is_empty() { who } else { format!("{who}：{label}") }, Look::Plain);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (mode, _) => {
+            match mode {
+                Mode::Found(list, what) => out.push((format!("{what} {} 個", list.len()), Look::Dim)),
+                Mode::Reach(Way::Up) => out.push(("上流：ここへ来るもの".into(), Look::Dim)),
+                Mode::Reach(Way::Down) => out.push(("下流：ここから行くもの".into(), Look::Dim)),
+                _ => {}
+            }
+            let n = &v.d.nodes[v.at];
+            add(&mut out, &n.label, Look::Bold);
+            add(&mut out, &n.sub, Look::Dim);
+            for (i, e) in v.d.edges.iter().enumerate().filter(|(_, e)| e.from == v.at || e.to == v.at) {
+                let _ = i;
+                let other = if e.from == v.at { format!("→ {}", name(e.to)) } else { format!("← {}", name(e.from)) };
+                add(&mut out, &if e.label.is_empty() { other } else { format!("{other}：{}", e.label) }, Look::Plain);
+            }
+        }
+    }
+    if v.mode != Mode::Play {
+        let list = v.d.sources.get(&v.at);
+        for (i, s) in list.into_iter().flatten().enumerate() {
+            if i == 0 {
+                out.push((String::new(), Look::Plain));
+                out.push(("根拠（o で読む）".into(), Look::Dim));
+            }
+            let file = s.path.rsplit('/').next().unwrap_or(&s.path);
+            let on = v.code.as_ref().is_some_and(|c| c.source == i);
+            add(&mut out, &format!("{} {file}:{}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
+        }
+    }
+    let mut rows: Vec<Row> = out.into_iter().map(|(s, look)| Row { s, look, item: None }).collect();
+    let plain = |rows: &mut Vec<Row>, s: String, look: Look| rows.push(Row { s, look, item: None });
+    for (n, depth) in thread {
+        let t = &v.talk[n];
+        let pad = "  ".repeat(depth.min(4));
+        let room = w.saturating_sub(pad.len()).max(8);
+        let add = |rows: &mut Vec<Row>, s: &str, look: Look, item: Option<(usize, usize)>| {
+            let look = if item.is_some() && v.focus == item { Look::Pick } else { look };
+            rows.extend(wrap(s, room).into_iter().map(|l| Row { s: format!("{pad}{l}"), look, item }));
+        };
+        if depth == 0 {
+            add(&mut rows, "", Look::Plain, None);
+        }
+        if let Some(quote) = t.parent.and_then(|(p, s)| v.talk[p].sentences().get(s).cloned()) {
+            add(&mut rows, &format!("└ {}", trim(&quote, room.saturating_sub(2))), Look::Dim, None);
+        }
+        add(&mut rows, &format!("? {}", t.q), Look::Mark, Some((n, 0)));
+        if let Some(code) = &t.code {
+            add(&mut rows, code, Look::Dim, None);
+        }
+        if t.a.is_empty() && !t.done {
+            add(&mut rows, &format!("考えています{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+        }
+        for (i, s) in t.sentences().iter().enumerate() {
+            add(&mut rows, s, Look::Plain, Some((n, i + 1)));
+        }
+    }
+    let m = v.mentioned();
+    if !m.is_empty() && !matches!(v.mode, Mode::Found(..)) {
+        plain(&mut rows, String::new(), Look::Plain);
+        plain(&mut rows, format!("t 文を選ぶ   a 出てきた箱 {} 個", m.len()), Look::Dim);
+    }
+    let here = v.place();
+    let others: usize = talk::places(&v.talk).into_iter().filter(|&p| p != here).map(|p| talk::count(&v.talk, p).0).sum();
+    if others > 0 {
+        plain(&mut rows, String::new(), Look::Plain);
+        plain(&mut rows, format!("ほかの場所に質問 {others} 件（] で移る）"), Look::Dim);
+    }
+    rows
+}
+
+fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
+    // 打っている欄と知らせは、下に固定
+    let mut under: Vec<(String, Look)> = vec![];
+    if let Some((what, s)) = &v.typing {
+        if let Some(quote) = v.from.and_then(|(n, i)| v.talk[n].sentences().get(i).cloned()) {
+            under.push((format!("└ {}", trim(&quote, (r.width as usize).saturating_sub(2))), Look::Dim));
+        }
+        under.extend(wrap(&format!("{what} {s}▏"), r.width as usize).into_iter().map(|l| (l, Look::Mark)));
+        under.push((if *what == '/' { "enter 探す  esc やめる" } else { "enter 聞く  esc やめる" }.into(), Look::Dim));
+    } else if !v.say.is_empty() {
+        under.extend(wrap(&v.say, r.width as usize).into_iter().map(|l| (l, Look::Mark)));
+    }
+    let keep = under.len().min(r.height as usize);
+    let under = &under[under.len() - keep..];
+    let room = (r.height as usize).saturating_sub(keep);
+    let all = lines(v, r.width as usize);
+    let most = all.len().saturating_sub(room);
+    v.scroll = v.scroll.min(most);
+    // 会話があれば終わりから、なければ先頭から。選んでいる文や、シーケンス図のいまの手は、見えるように
+    let talking = all.iter().any(|l| l.item.is_some());
+    let last = |f: &dyn Fn(&Row) -> bool| all.iter().rposition(f);
+    let picked = last(&|l| l.look == Look::Pick);
+    let now = last(&|l| l.look == Look::Mark && l.s.starts_with('►'));
+    let top = match (picked, now) {
+        (Some(i), _) => {
+            let first = all.iter().position(|l| l.look == Look::Pick).unwrap_or(i);
+            let want = (first + i) / 2;
+            want.saturating_sub(room / 2).min(most)
+        }
+        _ if talking => most - v.scroll,
+        (_, Some(i)) if v.serial && v.code.is_none() && v.scroll == 0 => (i + 1).saturating_sub(room.saturating_sub(2)).min(most),
+        _ => v.scroll,
+    };
+    let paint = |look: Look| match look {
+        Look::Plain => style(mix(TEXT, BG, 0.08), BG),
+        Look::Bold => style(TEXT, BG).add_modifier(Modifier::BOLD),
+        Look::Dim => style(MUTE, BG),
+        Look::Mark => style(MARK, BG).add_modifier(Modifier::BOLD),
+        Look::Pick => style(TEXT, mix(BG, MARK, 0.28)),
+    };
+    for (i, row) in all.iter().skip(top).take(room).enumerate() {
+        let y = r.y + i as u16;
+        if row.look == Look::Pick {
+            pen.fill(Rect { y, height: 1, ..r }, paint(Look::Pick));
+        }
+        pen.write(r.x, y, r.width, &trim(&row.s, r.width as usize), paint(row.look));
+        if let Some(item) = row.item {
+            v.seen.lines.insert(y, item);
+        }
+    }
+    for (i, (s, look)) in under.iter().enumerate() {
+        pen.write(r.x, r.y + (room + i) as u16, r.width, &trim(s, r.width as usize), paint(*look));
+    }
+    if most > 0 && r.height > 3 {
+        let at = r.y + (top * (room - 1) / most) as u16;
+        pen.put(r.right().min(pen.buf.area().right() - 1), at, '▏', style(LINE, BG));
+    }
+}
+
+// --- コード -------------------------------------------------------------------
+
+fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
+    v.seen.code_rows = r.height.saturating_sub(1) as usize;
+    let Some(c) = &v.code else { return };
+    let Some(s) = v.d.sources.get(&v.at).and_then(|l| l.get(c.source)) else { return };
+    let bar = mix(BG, LINE, 0.18);
+    pen.fill(Rect { height: 1, ..r }, style(TEXT, bar));
+    let rev = v.d.rev.as_deref().unwrap_or("");
+    let title = format!(" {}:{}  {}", s.path, s.line, &rev[..rev.len().min(8)]);
+    pen.write(r.x, r.y, r.width, &trim(&title, r.width as usize), style(TEXT, bar).add_modifier(Modifier::BOLD));
+    let lines = match &c.lines {
+        Ok(l) => l,
+        Err(why) => {
+            pen.write(r.x + 1, r.y + 2, r.width - 2, why, style(MARK, BG));
+            return;
+        }
+    };
+    for (i, l) in lines.iter().enumerate().skip(c.top).take(v.seen.code_rows) {
+        let y = r.y + 1 + (i - c.top) as u16;
+        let on = i + 1 == c.line;
+        let bg = if on { mix(BG, MARK, 0.18) } else { BG };
+        pen.fill(Rect { y, height: 1, ..r }, style(TEXT, bg));
+        let number = format!("{:>6} ", i + 1);
+        let mut x = r.x + pen.write(r.x, y, 7, &number, style(if on { MARK } else { mix(MUTE, BG, 0.35) }, bg));
+        for (s, color) in code::colors(l) {
+            let room = r.right().saturating_sub(x);
+            x += pen.write(x, y, room, &s, style(color, bg));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::tests::{press, serial, view};
+    use crate::talk::Talk;
+    use crate::view::{CodeView, tests::said};
+
+    fn screen(v: &mut View, w: u16, h: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["一枚目".into(), "二枚目".into()], 0, v, None);
+        buf
+    }
+
+    fn text(b: &Buffer) -> String {
+        let w = b.area().width as usize;
+        b.content().chunks(w).map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n").collect()
+    }
+
+    /// 全角のあとの升は空けてあり、全角が右端からはみ出さない。
+    fn whole(b: &Buffer) {
+        for row in b.content().chunks(b.area().width as usize) {
+            for (x, c) in row.iter().enumerate() {
+                if c.symbol().chars().next().is_some_and(|ch| wide(ch) == 2) {
+                    assert_eq!(row.get(x + 1).map(|n| n.symbol()), Some(" "), "{}", c.symbol());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_state_is_drawn_at_every_size() {
+        let mut long = view();
+        long.talk.push(said(Place::Node(1), None, &"長い問い".repeat(20), &"長い答え。".repeat(80)));
+        for i in 0..6 {
+            long.talk.push(said(Place::Node(1), Some((i, 0)), "深い枝", "答え。"));
+        }
+        long.talk.push(Talk::new(Place::Edge(0), None, None, "待っている".into()));
+        press(&mut long, "→t");
+        let mut code = view();
+        code.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0 });
+        for mut v in [view(), serial(3), serial(60), long, code] {
+            for k in ["", "t", "↓", "\n", "x", "\x1b", "\x1b", "]", "h", "\x1b", "n", "n", "u", "r", "→", "v", "f", "f", "+", "+", "+", "-", "/", "長", "\x1b", "?", "質", "\x1b", " "] {
+                press(&mut v, k);
+                for (w, h) in [(50, 14), (61, 17), (80, 24), (112, 30), (170, 50), (300, 82), (20, 5), (1, 1)] {
+                    whole(&screen(&mut v, w, h));
+                    v.tick(0.03);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_diagram_is_all_there_with_its_names() {
+        let mut v = view();
+        let s = text(&screen(&mut v, 170, 40));
+        for part in ["待 ち 受 け", "B", "と て も 長 い 名 前 の ", "頼 む", "一 枚 目"] {
+            assert!(s.contains(part), "{part}\n{s}");
+        }
+        assert!(v.seen.mini.is_none());
+    }
+
+    #[test]
+    fn the_open_diagrams_name_is_seen_among_many() {
+        let titles: Vec<String> = (0..12).map(|i| format!("図 number {i} with a long name")).collect();
+        for w in [50, 90, 150] {
+            for at in 0..12 {
+                let mut buf = Buffer::empty(Rect::new(0, 0, w, 30));
+                draw(&mut Pen { buf: &mut buf, plain: false }, &titles, at, &mut view(), None);
+                let top = text(&buf).lines().next().unwrap().to_string();
+                assert!(top.contains(&format!("number {at} with")) && top.contains(&format!("{}/12", at + 1)), "{w} {at} {top}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_state_is_always_on_the_screen() {
+        for mut v in [view(), serial(3), serial(60)] {
+            for k in ["", " ", "→", "u", "n", "r", "\x1b"] {
+                press(&mut v, k);
+                for (w, h) in [(50, 14), (80, 24), (170, 50)] {
+                    let s = text(&screen(&mut v, w, h)).replace(' ', "");
+                    let (what, how) = v.state();
+                    assert!(s.contains(what) && s.contains(&how.replace(' ', "")), "{k} {w} {what}\n{s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn it_moves_and_stops() {
+        let mut v = view();
+        let one = screen(&mut v, 140, 40);
+        v.tick(0.2);
+        assert_ne!(screen(&mut v, 140, 40), one);
+        press(&mut v, " ");
+        let one = screen(&mut v, 140, 40);
+        v.tick(0.2);
+        assert_eq!(screen(&mut v, 140, 40), one);
+    }
+
+    #[test]
+    fn a_tall_sequence_keeps_its_names_and_shows_the_step() {
+        let mut v = serial(60);
+        for _ in 0..50 {
+            press(&mut v, "↓");
+        }
+        screen(&mut v, 150, 30);
+        for _ in 0..100 {
+            v.tick(0.05); // 目の前まで動く
+        }
+        let s = text(&screen(&mut v, 150, 30));
+        assert!(s.contains("AAA") && s.contains("L50") && s.contains("► 51 L50"), "{s}");
+        let mut v = view();
+        press(&mut v, "++++++");
+        screen(&mut v, 150, 30);
+        assert!(v.seen.mini.is_some());
+    }
+
+    #[test]
+    fn a_click_chooses_the_box_there() {
+        let mut v = view();
+        screen(&mut v, 140, 40);
+        let (&_, &owner) = v.seen.hits.iter().find(|(_, o)| **o == Owner::Node(2)).unwrap();
+        v.select(owner);
+        assert_eq!((v.at, v.mode.clone()), (2, Mode::Near));
+        screen(&mut v, 140, 40);
+        assert!(v.seen.hits.values().any(|o| *o == Owner::Edge(1)));
+    }
+
+    #[test]
+    fn a_long_talk_can_be_read_from_its_beginning() {
+        let mut v = view();
+        v.talk.push(said(Place::Whole, None, "問", &(0..60).map(|i| format!("行{i}x\n")).collect::<String>()));
+        let mut seen = String::new();
+        for _ in 0..40 {
+            seen += &text(&screen(&mut v, 120, 30));
+            v.scroll += 3;
+        }
+        for i in 0..60 {
+            assert!(seen.contains(&format!("行 {i}x")), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_place_that_was_asked_about_is_marked_and_shows_its_talk() {
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "なぜ", "それは一つめ。二つめの文。"));
+        v.talk.push(said(Place::Node(0), Some((0, 1)), "枝の問い", "枝の答え。"));
+        v.talk.push(Talk::new(Place::Edge(0), None, None, "待ち".into()));
+        let s = text(&screen(&mut v, 150, 40));
+        assert!(s.contains("?2") && s.contains("?.") && s.contains("ほ か の 場 所 に 質 問  3 件") && !s.contains("な ぜ"), "{s}");
+        press(&mut v, "]");
+        let s = text(&screen(&mut v, 150, 40));
+        assert!(s.contains("? な ぜ") && s.contains("└ 二 つ め の 文 。") && s.contains("  ? 枝 の 問 い"), "{s}");
+        assert!(v.seen.lines.values().any(|&i| i == (0, 2)) && v.seen.lines.values().any(|&i| i == (1, 1)));
+        press(&mut v, "t");
+        let b = screen(&mut v, 150, 40);
+        let y = v.seen.lines.iter().filter(|l| Some(*l.1) == v.focus).map(|l| *l.0).min().unwrap();
+        assert_eq!(b[(148, y)].style().bg, Some(rgb(mix(BG, MARK, 0.28))), "選んでいる文は、行ごと色が付く");
+    }
+
+    #[test]
+    fn the_sentence_chosen_is_always_in_sight() {
+        let mut v = view();
+        v.talk.push(said(Place::Whole, None, "問", &(0..80).map(|i| format!("文{i}です。")).collect::<String>()));
+        press(&mut v, "t");
+        for _ in 0..90 {
+            for (w, h) in [(150, 30), (80, 20)] {
+                screen(&mut v, w, h);
+                assert!(v.seen.lines.values().any(|&i| Some(i) == v.focus), "{:?}", v.focus);
+            }
+            press(&mut v, "↓");
+        }
+    }
+
+    #[test]
+    fn the_draft_is_shown_and_scrolls() {
+        let mut v = view();
+        let mut f = Finish::ready(&(0..90).map(|i| format!("- 行{i}x\n")).collect::<String>());
+        for (w, h) in [(50, 14), (120, 40)] {
+            for at in [0, 30, 900] {
+                f.scroll = at;
+                let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+                draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, Some(&mut f));
+                let s = text(&buf);
+                assert!(s.contains(if at == 0 { "行 0x" } else if at == 30 { "行 30x" } else { "行 89x" }), "{w} {at}\n{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn code_shows_its_line_and_why_there_is_none() {
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0 });
+        let s = text(&screen(&mut v, 120, 30));
+        assert!(s.contains("a/b.rs:3") && s.contains("     3 line3") && s.contains("line8"), "{s}");
+        v.code.as_mut().unwrap().lines = Err("ないものはない".into());
+        assert!(text(&screen(&mut v, 120, 30)).contains("な い も の"));
+    }
+
+    #[test]
+    fn plain_terminals_get_no_box_drawing() {
+        let mut v = view();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 140, 40));
+        draw(&mut Pen { buf: &mut buf, plain: true }, &["x".into()], 0, &mut v, None);
+        let s = text(&buf);
+        assert!(!s.chars().any(|c| PLAIN.iter().any(|p| p.0 == c)), "{s}");
+    }
+}

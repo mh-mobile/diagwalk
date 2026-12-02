@@ -1,0 +1,13 @@
+#!/bin/sh
+# 要るときだけビルドして、diagwalk を開く。
+set -eu
+here=$(cd "$(dirname "$0")" && pwd -P)
+if command -v rustup >/dev/null 2>&1; then
+    cargo="rustup run 1.95.0 cargo"
+else
+    cargo=cargo
+fi
+# 変わっていなければ、すぐ終わる。初めてのときは 1 分ほどかかる
+[ -x "$here/target/release/diagwalk" ] || echo "diagwalk をビルドしています（初めてのときだけ）" >&2
+$cargo build --release --locked --quiet --manifest-path "$here/Cargo.toml"
+exec "$here/target/release/diagwalk" "$@"

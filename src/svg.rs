@@ -1,0 +1,476 @@
+//! archify の HTML から、図の箱・線・文字を、座標と持ち主つきで取り出す。
+
+use crate::text::{clean, flat};
+use html5gum::{DefaultEmitter, Token, Tokenizer};
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Owner {
+    Back,
+    Node(usize),
+    Edge(usize),
+}
+
+pub struct Node {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub sub: String,
+    /// x, y, 幅, 高さ
+    pub rect: [f64; 4],
+}
+
+pub struct Edge {
+    pub key: String,
+    pub from: usize,
+    pub to: usize,
+    pub label: String,
+    pub class: String,
+    pub points: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Anchor {
+    Start,
+    Middle,
+    End,
+}
+
+#[derive(Clone, Debug)]
+pub struct Text {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub anchor: Anchor,
+    pub owner: Owner,
+    pub label: bool,
+    pub s: String,
+}
+
+#[derive(Clone)]
+pub struct Source {
+    pub path: String,
+    pub line: usize,
+    pub label: String,
+}
+
+pub struct View {
+    pub label: String,
+    pub note: String,
+    pub focus: Vec<usize>,
+}
+
+#[derive(Default)]
+pub struct Diagram {
+    pub title: String,
+    /// x, y, 幅, 高さ
+    pub area: [f64; 4],
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub texts: Vec<Text>,
+    pub frames: Vec<[f64; 4]>,
+    pub lines: Vec<[f64; 4]>,
+    pub rev: Option<String>,
+    pub sources: HashMap<usize, Vec<Source>>,
+    pub views: Vec<View>,
+}
+
+/// まだ両端の箱が番号になっていない線。
+#[derive(Default)]
+struct Wire {
+    key: String,
+    from: String,
+    to: String,
+    label: String,
+    class: String,
+    points: Vec<(f64, f64)>,
+}
+
+#[derive(Clone)]
+struct Level {
+    tag: String,
+    dx: f64,
+    dy: f64,
+    owner: Owner,
+    skip: bool,
+}
+
+fn number(s: &str) -> Option<f64> {
+    s.trim().trim_end_matches("px").parse().ok()
+}
+
+/// 「M 1 2 L 3 4」のような文字列の中の数。
+fn numbers(s: &str) -> Vec<f64> {
+    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// 名前のない、まっすぐな 1 本の線。
+fn straight(d: &str) -> Option<[f64; 4]> {
+    let letters: String = d.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    let n = numbers(d);
+    match (letters.as_str(), n.as_slice()) {
+        ("ML", &[x1, y1, x2, y2]) => Some([x1, y1, x2, y2]),
+        ("MH", &[x1, y1, x2]) => Some([x1, y1, x2, y1]),
+        ("MV", &[x1, y1, y2]) => Some([x1, y1, x1, y2]),
+        _ => None,
+    }
+}
+
+pub fn read(page: &str) -> Result<Diagram, String> {
+    let mut d = Diagram::default();
+    let mut stack: Vec<Level> = Vec::new();
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut boxes: Vec<Option<[f64; 4]>> = Vec::new();
+    // 線は、両端の箱が出そろってから番号にする
+    let mut wires: Vec<Wire> = Vec::new();
+    let mut wire_ids: HashMap<String, usize> = HashMap::new();
+    let mut text: Option<Text> = None;
+    let mut depth = 0usize; // 図の svg の中にいる深さ
+    let mut heading: Option<String> = None;
+    let mut proof: Option<String> = None;
+    let mut evidence = String::new(); // 図より前に書かれていることもあるので、最後に読む
+
+    let mut emitter = DefaultEmitter::default();
+    emitter.naively_switch_states(true);
+    for token in Tokenizer::new_with_emitter(page, emitter) {
+        let Ok(token) = token;
+        match token {
+            Token::StartTag(tag) => {
+                let name = String::from_utf8_lossy(&tag.name).to_string();
+                let at: HashMap<String, String> =
+                    tag.attributes.iter().map(|(k, v)| (String::from_utf8_lossy(k).to_string(), String::from_utf8_lossy(v).to_string())).collect();
+                let get = |k: &str| at.get(k).map(String::as_str).unwrap_or("");
+                if depth == 0 {
+                    if name == "h1" && d.title.is_empty() {
+                        heading = Some(String::new());
+                    } else if name == "script" && get("id") == "archify-source-evidence-data" {
+                        proof = Some(String::new());
+                    } else if name == "svg" && d.nodes.is_empty() {
+                        let v = numbers(get("viewbox"));
+                        if v.len() == 4 && v[2] > 200.0 {
+                            d.area = [v[0], v[1], v[2], v[3]];
+                            depth = 1;
+                            stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false }];
+                        }
+                    }
+                    continue;
+                }
+                let mut now = stack.last().cloned().unwrap_or(Level { tag: String::new(), dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false });
+                now.tag = name.clone();
+                let transform = get("transform");
+                if let Some(rest) = transform.strip_prefix("translate(") {
+                    let v = numbers(rest.split(')').next().unwrap_or(""));
+                    now.dx += v.first().copied().unwrap_or(0.0);
+                    now.dy += v.get(1).copied().unwrap_or(0.0);
+                }
+                if transform.contains("scale(")
+                    || matches!(name.as_str(), "defs" | "style" | "script" | "title" | "desc" | "marker" | "pattern" | "symbol")
+                    || at.contains_key("data-legend")
+                    || at.contains_key("data-semantic-sigil")
+                {
+                    now.skip = true;
+                }
+                let id = get("data-node-id");
+                if !id.is_empty() && !now.skip {
+                    let n = *ids.entry(id.into()).or_insert_with(|| {
+                        let label = flat(get("data-node-label"));
+                        d.nodes.push(Node {
+                            id: id.into(),
+                            label: if label.is_empty() { flat(id) } else { label },
+                            kind: get("data-node-kind").into(),
+                            sub: flat(get("data-node-sublabel")),
+                            rect: [0.0; 4],
+                        });
+                        boxes.push(None);
+                        d.nodes.len() - 1
+                    });
+                    now.owner = Owner::Node(n);
+                }
+                let from = get("data-edge-from");
+                if !from.is_empty() && !now.skip {
+                    let to = get("data-edge-to");
+                    let key = [get("data-edge-id"), get("data-edge-key")].into_iter().find(|k| !k.is_empty()).map(String::from).unwrap_or(format!("{from}>{to}"));
+                    let n = *wire_ids.entry(key.clone()).or_insert_with(|| {
+                        wires.push(Wire { key, from: from.into(), to: to.into(), ..Default::default() });
+                        wires.len() - 1
+                    });
+                    if wires[n].label.is_empty() {
+                        wires[n].label = flat(get("data-edge-label"));
+                    }
+                    now.owner = Owner::Edge(n);
+                }
+                let num = |k: &str| number(get(k)).unwrap_or(0.0);
+                if name == "tspan"
+                    && let Some(t) = &mut text {
+                        if t.s.trim().is_empty() {
+                            if let Some(x) = number(get("x")) {
+                                t.x = x + now.dx;
+                            }
+                            if let Some(y) = number(get("y")) {
+                                t.y = y + now.dy;
+                            }
+                        } else if at.contains_key("dy") || at.contains_key("y") {
+                            let mut next = t.clone();
+                            next.s.clear();
+                            let dy = get("dy");
+                            next.y = match number(get("y")) {
+                                Some(y) => y + now.dy,
+                                None => t.y + numbers(dy).first().copied().unwrap_or(0.0) * if dy.contains("em") { t.size } else { 1.0 },
+                            };
+                            keep(&mut d.texts, std::mem::replace(t, next));
+                        }
+                    }
+                if !now.skip {
+                    let class = get("class");
+                    match (name.as_str(), now.owner) {
+                        ("rect", owner) if !get("width").contains('%') && !get("height").contains('%') => {
+                            let r = [num("x") + now.dx, num("y") + now.dy, num("width"), num("height")];
+                            match owner {
+                                Owner::Node(n) if !class.contains("mask") && !class.contains("stack")
+                                    && boxes[n].is_none_or(|b| r[2] * r[3] > b[2] * b[3]) => {
+                                        boxes[n] = Some(r);
+                                    }
+                                Owner::Back if !class.contains("mask") && r[2] > 60.0 && r[3] > 24.0 && r[2] * r[3] < 0.95 * d.area[2] * d.area[3] => d.frames.push(r),
+                                _ => {}
+                            }
+                        }
+                        ("path", Owner::Edge(n)) => {
+                            let pts = get("data-composition-points");
+                            if !pts.is_empty() && wires[n].points.is_empty() {
+                                wires[n].points = pts
+                                    .split(';')
+                                    .filter_map(|p| p.split_once(','))
+                                    .filter_map(|(x, y)| Some((number(x)? + now.dx, number(y)? + now.dy)))
+                                    .collect();
+                                wires[n].class = class.into();
+                            }
+                        }
+                        ("path", Owner::Back) => {
+                            if let Some([a, b, c, e]) = straight(get("d")) {
+                                d.lines.push([a + now.dx, b + now.dy, c + now.dx, e + now.dy]);
+                            }
+                        }
+                        ("line", Owner::Back) => d.lines.push([num("x1") + now.dx, num("y1") + now.dy, num("x2") + now.dx, num("y2") + now.dy]),
+                        ("text", owner) => {
+                            text = Some(Text {
+                                x: num("x") + now.dx,
+                                y: num("y") + now.dy,
+                                size: number(get("font-size")).unwrap_or(11.0),
+                                anchor: match get("text-anchor") {
+                                    "middle" => Anchor::Middle,
+                                    "end" => Anchor::End,
+                                    _ => Anchor::Start,
+                                },
+                                owner,
+                                label: at.contains_key("data-node-label"),
+                                s: String::new(),
+                            })
+                        }
+                        _ => {}
+                    }
+                }
+                if !tag.self_closing && !matches!(name.as_str(), "br" | "img" | "input" | "meta" | "link" | "hr") {
+                    if name == "svg" {
+                        depth += 1;
+                    }
+                    stack.push(now);
+                }
+            }
+            Token::String(s) => {
+                let s = String::from_utf8_lossy(&s);
+                if let Some(h) = &mut heading {
+                    h.push_str(&s);
+                } else if let Some(p) = &mut proof {
+                    p.push_str(&s);
+                } else if depth > 0
+                    && let (Some(t), Some(top)) = (&mut text, stack.last())
+                        && (top.tag == "text" || top.tag == "tspan") {
+                            t.s.push_str(&s);
+                        }
+            }
+            Token::EndTag(tag) => {
+                let name = String::from_utf8_lossy(&tag.name).to_string();
+                if name == "h1"
+                    && let Some(h) = heading.take() {
+                        d.title = flat(&h);
+                    }
+                if name == "script"
+                    && let Some(p) = proof.take() {
+                        evidence = p;
+                    }
+                if depth == 0 {
+                    continue;
+                }
+                if name == "text"
+                    && let Some(t) = text.take() {
+                        keep(&mut d.texts, t);
+                    }
+                if stack.iter().any(|l| l.tag == name) {
+                    while let Some(l) = stack.pop() {
+                        if l.tag == name {
+                            break;
+                        }
+                    }
+                    if name == "svg" {
+                        depth -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if d.nodes.is_empty() || boxes.iter().any(Option::is_none) {
+        return Err("archify の図として読めません（data-node-id の箱がない）".into());
+    }
+    for (node, rect) in d.nodes.iter_mut().zip(&boxes) {
+        node.rect = rect.unwrap_or_default();
+    }
+    let mut kept: HashMap<usize, usize> = HashMap::new();
+    for (n, Wire { key, from, to, label, class, points }) in wires.into_iter().enumerate() {
+        if let (Some(&from), Some(&to)) = (ids.get(&from), ids.get(&to)) {
+            kept.insert(n, d.edges.len());
+            d.edges.push(Edge { key, from, to, label, class, points });
+        }
+    }
+    for t in &mut d.texts {
+        if let Owner::Edge(n) = t.owner {
+            t.owner = kept.get(&n).map_or(Owner::Back, |&n| Owner::Edge(n));
+        }
+    }
+    read_evidence(&evidence, &mut d, &ids);
+    if d.title.is_empty() {
+        d.title = "archify".into();
+    }
+    Ok(d)
+}
+
+fn keep(texts: &mut Vec<Text>, mut t: Text) {
+    t.s = flat(&t.s);
+    if !t.s.is_empty() {
+        texts.push(t);
+    }
+}
+
+fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return };
+    let Some(nodes) = v["nodes"].as_object() else { return };
+    d.rev = v["repository"]["revision"].as_str().map(String::from);
+    for (id, list) in nodes {
+        let Some(&n) = ids.get(id) else { continue };
+        let list = list.as_array().into_iter().flatten();
+        let sources: Vec<Source> = list
+            .filter_map(|s| {
+                Some(Source { path: s["path"].as_str()?.into(), line: s["line"].as_u64().unwrap_or(1) as usize, label: flat(s["label"].as_str().unwrap_or("")) })
+            })
+            .collect();
+        if !sources.is_empty() {
+            d.sources.insert(n, sources);
+        }
+    }
+}
+
+/// 見どころは HTML にない。JSON から足す。
+pub fn add_views(d: &mut Diagram, data: &Value) {
+    for v in data["meta"]["views"].as_array().into_iter().flatten() {
+        let focus = v["focus"].as_array().into_iter().flatten().filter_map(|f| d.nodes.iter().position(|n| Some(n.id.as_str()) == f.as_str())).collect();
+        d.views.push(View { label: flat(v["label"].as_str().unwrap_or("")), note: clean(v["note"].as_str().unwrap_or("")), focus });
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn boxed(id: &str, x: i32, y: i32, label: &str) -> String {
+        format!(
+            r#"<g data-node-id="{id}" data-node-label="{label}" data-node-kind="backend"><rect x="{x}" y="{y}" width="160" height="60" class="c-mask"/><rect x="{x}" y="{y}" width="160" height="60" class="c-backend"/><text data-node-label="" x="{}" y="{}" text-anchor="middle">{label}</text></g>"#,
+            x + 80,
+            y + 30
+        )
+    }
+
+    pub fn wire(id: &str, from: &str, to: &str, points: &str, label: &str) -> String {
+        format!(
+            r#"<g data-edge-from="{from}" data-edge-to="{to}" data-edge-id="{id}" data-edge-label="{label}"><path data-composition-points="{points}" d="M 0 0" class="a-default"/></g>"#
+        )
+    }
+
+    pub fn page(w: i32, h: i32, body: &str) -> String {
+        format!(
+            r#"<h1>題 &amp; <b>名</b></h1><svg viewBox="0 0 16 16"><rect/></svg><svg viewBox="0 0 {w} {h}"><defs><rect x="0" y="0" width="300" height="300"/></defs><rect x="0" y="0" width="{w}" height="{h}"/>{body}</svg>"#
+        )
+    }
+
+    pub fn three() -> Diagram {
+        read(&page(
+            900,
+            400,
+            &[
+                wire("ab", "a", "b", "200,70;400,70", "頼む"),
+                wire("bc", "b", "c", "560,70;700,70;700,200", "書く"),
+                wire("ba", "b", "a", "480,100;480,160;120,160;120,100", "返す"),
+                boxed("a", 40, 40, "待ち受け"),
+                boxed("b", 400, 40, "B"),
+                boxed("c", 620, 200, "とても長い名前の、箱に入らない箱"),
+            ]
+            .concat(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn boxes_lines_and_the_title_are_read() {
+        let d = three();
+        assert_eq!(d.title, "題 & 名");
+        assert_eq!(d.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(d.edges.iter().map(|e| (e.from, e.to, e.label.as_str())).collect::<Vec<_>>(), [(0, 1, "頼む"), (1, 2, "書く"), (1, 0, "返す")]);
+        assert!(d.frames.is_empty(), "地の四角や defs の中を枠にしない");
+        assert_eq!(d.nodes[0].rect, [40.0, 40.0, 160.0, 60.0]);
+    }
+
+    #[test]
+    fn a_line_to_a_box_that_isnt_there_is_left_out() {
+        let d = read(&page(900, 400, &(wire("x", "a", "nobody", "0,0;9,9", "") + &wire("y", "a", "a", "0,0;9,9", "自") + &boxed("a", 1, 1, "A")))).unwrap();
+        assert_eq!(d.edges.len(), 1);
+        assert_eq!(d.edges[0].key, "y");
+    }
+
+    #[test]
+    fn lines_of_a_text_are_apart_and_a_late_place_counts() {
+        let d = read(&page(900, 400, &boxed("a", 1, 1, "L").replace(">L</text>", r#">上<tspan x="1" dy="12">下</tspan></text>"#))).unwrap();
+        assert_eq!(d.texts.iter().map(|t| t.s.as_str()).collect::<Vec<_>>(), ["上", "下"]);
+        assert_eq!(d.texts[1].y, d.texts[0].y + 12.0);
+        let d = read(&page(900, 400, r#"<g data-node-id="a"><rect x="300" y="90" width="200" height="14"/><text x="20"><tspan x="30" y="101">名前</tspan></text></g>"#)).unwrap();
+        assert_eq!((d.texts[0].x, d.texts[0].y), (30.0, 101.0));
+        assert_eq!(d.nodes[0].label, "a");
+    }
+
+    #[test]
+    fn evidence_comes_before_the_diagram_or_after_it() {
+        let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"repository":{"revision":"abc"},"nodes":{"a":[{"path":"f.rs","line":3,"label":"根拠 <b>"}]}}</script>"#;
+        let body = page(900, 400, &boxed("a", 1, 1, "A"));
+        for p in [format!("{proof}{body}"), format!("{body}{proof}")] {
+            let d = read(&p).unwrap();
+            assert_eq!(d.rev.as_deref(), Some("abc"));
+            assert_eq!((d.sources[&0][0].path.as_str(), d.sources[&0][0].line, d.sources[&0][0].label.as_str()), ("f.rs", 3, "根拠 <b>"));
+            assert!(d.views.is_empty());
+        }
+        let none = read(&body).unwrap();
+        assert!(none.rev.is_none() && none.sources.is_empty() && none.views.is_empty());
+    }
+
+    #[test]
+    fn views_come_from_the_json() {
+        let mut d = three();
+        add_views(&mut d, &serde_json::json!({"meta": {"views": [{"label": "見", "note": "n", "focus": ["a", "c", "none"]}]}}));
+        assert_eq!((d.views[0].label.as_str(), d.views[0].focus.as_slice()), ("見", [0usize, 2].as_slice()));
+    }
+
+    #[test]
+    fn what_isnt_a_diagram_is_refused() {
+        for p in ["", "<p>mine</p>", "<svg viewBox='0 0 900 400'></svg>", "<svg viewBox='0 0 900 400'><g data-node-id='a'></g></svg>"] {
+            assert!(read(p).is_err(), "{p}");
+        }
+    }
+}
