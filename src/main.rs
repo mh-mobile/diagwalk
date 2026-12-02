@@ -52,7 +52,7 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
             "-h" | "--help" => a.help = true,
             "--repo" => a.repo = Some(list.next().ok_or("--repo の後に、リポジトリの場所が要る")?.into()),
             // 置き換わらなかった ${CLAUDE_SESSION_ID} などは、黙って捨てる（なくても開ける）
-            "--session" => a.session = list.next().filter(|s| s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')),
+            "--session" => a.session = list.next().filter(|s| is_id(s)),
             "--print" => {
                 let cols = list.peek().and_then(|n| n.parse::<f64>().ok());
                 if cols.is_some() {
@@ -67,6 +67,11 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
     // *.json で一緒に渡される、archify の控えと、前の問答
     a.files.retain(|f| is_diagram(f));
     Ok(a)
+}
+
+/// claude の会話の id（36 字の 16 進とハイフン）。
+fn is_id(s: &str) -> bool {
+    s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 fn is_diagram(f: &Path) -> bool {
@@ -126,7 +131,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     if let Some(s) = session {
         let _ = std::fs::write(&memo, s);
     }
-    v.session = session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()));
+    v.session = session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()).filter(|s| is_id(s)));
     if let Some(w) = doubt {
         eprintln!("{}：{w}", file.display());
         v.say = w;
@@ -440,6 +445,12 @@ mod tests {
         assert_eq!(load(&file, None, None).unwrap().repo, Some(dir.join("r")));
         std::fs::remove_dir_all(dir.join("r")).unwrap();
         assert_eq!(load(&file, None, None).unwrap().repo, None, "なくなったリポジトリは使わない");
+        let id = "3001a980-f25f-4182-beda-e82d8010abd5";
+        assert_eq!(load(&file, None, None).unwrap().session, None);
+        load(&file, None, Some(id)).unwrap();
+        assert_eq!(load(&file, None, None).unwrap().session.as_deref(), Some(id));
+        std::fs::write(file.with_extension("session"), "--x").unwrap();
+        assert_eq!(load(&file, None, None).unwrap().session, None, "壊れた控えは使わない");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

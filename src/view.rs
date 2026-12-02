@@ -585,10 +585,11 @@ impl View {
         let quote = from.and_then(|(n, s)| self.talk[n].sentences().get(s).cloned()).unwrap_or_default();
         let how = if deep {
             let rev = self.d.rev.as_deref().map_or(String::new(), |r| format!("図は版 {} のコードをもとにしている。作業中のファイルは、それと違うことがある。", &r[..r.len().min(8)]));
+            // --repo がなければ、道具は渡していない
+            let read = if self.repo.is_some() { format!("渡した資料に加えて、Read、Grep、Glob でこの場所のコードを読み、確かめてから、{rev}") } else { "これまでの会話と渡した資料をもとに、".into() };
             format!(
                 "これまでの会話があれば、それは図を作るために調べた記録。いまは、図を見ている人の質問に答える。\
-                 渡した資料に加えて、Read、Grep、Glob でこの場所のコードを読み、確かめてから、日本語で 6 文以内で答える。{rev}\
-                 コードに触れるときは path:行 を添える。読んでも分からないことは、分からないと言う。"
+                 {read}日本語で 6 文以内で答える。コードに触れるときは path:行 を添える。分からないことは、分からないと言う。"
             )
         } else {
             "あなたは、図を見ている人の質問に答える。渡した資料だけを根拠に、日本語で 4 文以内で答える。コードに触れるときは、見出しの path:行 を添える。\
@@ -616,7 +617,7 @@ impl View {
         let place = if self.code.is_some() && from.is_none() { Place::Node(self.at) } else { place };
         let mut t = Talk::new(place, from, code, q);
         // 深く聞くなら、リポジトリを読ませ、図を作った会話を写す
-        let deep = deep.then(|| Deep { dir: self.repo.clone().unwrap_or(std::env::temp_dir()), session: self.session.clone().filter(|s| crate::ask::known(s)) });
+        let deep = deep.then(|| Deep { dir: self.repo.clone(), session: self.session.clone().filter(|s| crate::ask::known(s)) });
         t.deep = deep.is_some();
         t.asking = Some(ask(prompt, deep));
         self.talk.push(t);
@@ -727,6 +728,9 @@ pub mod tests {
         press(&mut v, "\x1b/\t");
         assert_eq!(v.typing.as_ref().unwrap().0, '/');
         v.d.rev = Some("0123456789abcdef".into());
+        let no_repo = v.prompt("x", None, true);
+        assert!(!no_repo.contains("Grep") && no_repo.contains("これまでの会話と渡した資料"), "{no_repo}");
+        v.repo = Some("/r".into());
         let (quick, deep) = (v.prompt("x", None, false), v.prompt("x", None, true));
         assert!(deep.contains("Read、Grep、Glob") && deep.contains("版 01234567") && !deep.contains("渡した資料だけ"), "{deep}");
         assert!(quick.contains("渡した資料だけ") && !quick.contains("Grep"));

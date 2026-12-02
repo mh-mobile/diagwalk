@@ -48,9 +48,9 @@ fn piece(line: &str) -> Option<Piece> {
     }
 }
 
-/// 深く聞くとき：読んでよい場所と、写す会話。
+/// 深く聞くとき：読んでよい場所（なければ、何も読ませない）と、写す会話。
 pub struct Deep {
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
     pub session: Option<String>,
 }
 
@@ -66,15 +66,19 @@ pub fn ask(prompt: String, deep: Option<Deep>) -> Asking {
     let model = std::env::var("DIAGWALK_MODEL").unwrap_or("sonnet".into());
     let mut cmd = Command::new(program);
     cmd.arg("-p");
-    match &deep {
+    if let Some(d) = &deep {
+        cmd.args(["--effort", "low"]);
+        if let Some(s) = &d.session {
+            cmd.args(["--resume", s, "--fork-session"]);
+        }
+    }
+    match deep.and_then(|d| d.dir) {
+        // 作業の場所がなければ、道具は渡さない（一時フォルダーを読ませない）
         None => cmd.args(["--tools", ""]).current_dir(std::env::temp_dir()),
-        Some(d) => {
-            if let Some(s) = &d.session {
-                cmd.args(["--resume", s, "--fork-session"]);
-            }
-            // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
-            let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk", "--effort", "low"];
-            cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(&d.dir)
+        // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
+        Some(dir) => {
+            let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk"];
+            cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(dir)
         }
     };
     let child = cmd
