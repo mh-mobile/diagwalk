@@ -219,6 +219,9 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                                 None => t.y + numbers(dy).first().copied().unwrap_or(0.0) * if dy.contains("em") { t.size } else { 1.0 },
                             };
                             keep(&mut d.texts, std::mem::replace(t, next));
+                        } else if number(get("dx")).is_some_and(|dx| dx > 0.0) && !t.s.ends_with(' ') {
+                            // 横に空けて続ける文字（waterfall の「Wall-clock 1,200 ms」と「0 → 1,200 ms」）
+                            t.s.push(' ');
                         }
                     }
                 if !now.skip {
@@ -480,6 +483,8 @@ pub mod tests {
         let d = read(&page(900, 400, r#"<g data-node-id="a"><rect x="300" y="90" width="200" height="14"/><text x="20"><tspan x="30" y="101">名前</tspan></text></g>"#)).unwrap();
         assert_eq!((d.texts[0].x, d.texts[0].y), (30.0, 101.0));
         assert_eq!(d.nodes[0].label, "a");
+        let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + r#"<text x="20" y="300">1,200 ms<tspan dx="10">0 → 1,200 ms</tspan></text>"#))).unwrap();
+        assert!(d.texts.iter().any(|t| t.s == "1,200 ms 0 → 1,200 ms"), "{:?}", d.texts.iter().map(|t| &t.s).collect::<Vec<_>>());
     }
 
     #[test]
