@@ -69,7 +69,8 @@ pub fn trim(s: &str, room: usize) -> String {
     if width(s) <= room {
         s.into()
     } else if room < 2 {
-        cut(s, room)
+        // 1 字だけ残すと別の言葉に読める（「denied」が「d」）。あることだけ示す
+        "…"[..room * "…".len()].into()
     } else {
         cut(s, room - 1) + "…"
     }
@@ -118,6 +119,7 @@ mod tests {
         assert_eq!(cut("ログa", 3), "ロ");
         assert_eq!(trim("待ち受け", 5), "待ち…");
         assert_eq!(trim("待ち受け", 8), "待ち受け");
+        assert_eq!((trim("denied", 1).as_str(), trim("denied", 0).as_str()), ("…", ""));
     }
 
     #[test]

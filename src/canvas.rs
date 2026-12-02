@@ -317,7 +317,10 @@ impl Canvas {
                         ch = '┼';
                     }
                 }
-                self.set(y, x, ch, owner, Part::Wire);
+                // 枠の名前や注記の字は消さない（「Agent Runtime」が「Agent Runti│e」になっていた）。粒は通る
+                if !matches!(self.get(y, x), Some(Cell { part: Part::Note, .. })) {
+                    self.set(y, x, ch, owner, Part::Wire);
+                }
                 if track.last() != Some(&(y, x)) {
                     track.push((y, x));
                 }
@@ -388,9 +391,9 @@ impl Canvas {
             for (i, (r, c)) in spots.into_iter().enumerate() {
                 let cells = || (0..width(&s) as i32).map(|k| self.get(r, c + k));
                 // ほかの名前とくっつけない（「approved」「tool error」が「approvedtool error」に読めた）
-                let apart = [c - 1, c + width(&s) as i32].iter().all(|&k| self.get(r, k).is_none_or(|x| x.part != Part::Name));
+                let apart = [c - 1, c + width(&s) as i32].iter().all(|&k| self.get(r, k).is_none_or(|x| !matches!(x.part, Part::Name | Part::Note)));
                 let empty = apart && cells().all(|x| x.is_none_or(|x| matches!(x.part, Part::Life | Part::Frame)));
-                let over = must && i == last && cells().all(|x| x.is_none_or(|x| !matches!(x.owner, Owner::Node(_)) && x.part != Part::Name));
+                let over = must && i == last && width(&s) > 1 && cells().all(|x| x.is_none_or(|x| !matches!(x.owner, Owner::Node(_)) && x.part != Part::Name));
                 if !s.is_empty() && r >= 0 && c >= 0 && (empty || over) {
                     return self.write(r, c, &s, owner, Part::Name);
                 }
@@ -514,6 +517,14 @@ mod tests {
             + &boxed("a", 20, 400, "A") + &boxed("b", 300, 400, "B");
         let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
         assert!(all.contains("abcd") && all.contains("wxyz") && !all.contains("abcdwxyz"), "{all}");
+    }
+
+    #[test]
+    fn a_line_doesnt_erase_a_title_it_crosses() {
+        let body = r#"<text x="20" y="200">Agent Runtime</text>"#.to_string() + &wire("e", "a", "b", "80,100;80,300", "") + &boxed("a", 1, 1, "A") + &boxed("b", 300, 400, "B");
+        let c = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0));
+        assert!(c.text().join("\n").contains("Agent Runtime"), "{}", c.text().join("\n"));
+        assert!(c.tracks[0].len() > 8, "粒は、字の上も通る：{}", c.tracks[0].len());
     }
 
     #[test]
