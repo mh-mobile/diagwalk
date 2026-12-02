@@ -67,7 +67,7 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
 
 fn is_diagram(f: &Path) -> bool {
     let name = f.file_name().unwrap_or_default().to_string_lossy();
-    !name.ends_with(".delivery.json") && !name.ends_with(".talk.json")
+    ![".delivery.json", ".delivery-pending.json", ".talk.json"].iter().any(|s| name.ends_with(s))
 }
 
 /// ~/.diagwalk と、その下の samples にある図。新しいものから、見本は最後に。
@@ -112,7 +112,15 @@ fn load(file: &Path, repo: Option<&Path>) -> Result<View, String> {
     if let Some(data) = &data {
         svg::add_views(&mut d, data);
     }
+    let doubt = data.as_ref().and_then(|data| svg::doubt(&d, data)).map(|what| {
+        let version = page::version().map(|v| format!(" {v}")).unwrap_or_default();
+        format!("archify{version} の HTML の形が変わったかもしれない（{what}）")
+    });
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
+    if let Some(w) = doubt {
+        eprintln!("{}：{w}", file.display());
+        v.say = w;
+    }
     // 前に聞いたこと
     if let Some(saved) = std::fs::read_to_string(v.page.with_extension("talk.json")).ok().and_then(|s| serde_json::from_str(&s).ok()) {
         v.talk = talk::load(&v.d, &saved);
@@ -152,10 +160,6 @@ fn start() -> Result<(), String> {
     // 1 つがだめでも、ほかは開く
     if views.is_empty() {
         return Err(bad.join("\n"));
-    }
-    if let Some(w) = page::warning() {
-        eprintln!("{w}");
-        views[0].say = w;
     }
     if !bad.is_empty() {
         eprintln!("{}", bad.join("\n"));
@@ -369,7 +373,7 @@ mod tests {
         for bad in ["--repo", "a.json --what"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(parse("a.json a.delivery.json a.talk.json").unwrap().files, [PathBuf::from("a.json")]);
+        assert_eq!(parse("a.json a.delivery.json a.delivery-pending.json a.talk.json").unwrap().files, [PathBuf::from("a.json")]);
         assert!(parse("").unwrap().files.is_empty());
         assert!(parse("--help").unwrap().help);
     }

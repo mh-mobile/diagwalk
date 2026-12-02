@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// 試した archify の版。HTML の属性に頼っているので、版が変わると崩れうる。
-const TRIED: &str = "3.3.";
 const MISSING: &str = "archify が見つからない（JSON を HTML にするのに使う）。入れるには：
   npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
 ほかの場所にあるなら、ARCHIFY に bin/archify.mjs の場所を入れる。";
@@ -18,9 +16,9 @@ fn archify() -> Result<PathBuf, String> {
     ARCHIFY.get_or_init(find).clone().map(|(script, _)| script)
 }
 
-/// archify を使ったときだけ、版の知らせ。
-pub fn warning() -> Option<String> {
-    ARCHIFY.get()?.as_ref().ok()?.1.clone()
+/// 入っている archify の版。図が崩れたときの手がかりに添える。
+pub fn version() -> Option<String> {
+    ARCHIFY.get_or_init(find).as_ref().ok()?.1.clone()
 }
 
 fn find() -> Result<(PathBuf, Option<String>), String> {
@@ -32,16 +30,7 @@ fn find() -> Result<(PathBuf, Option<String>), String> {
     .ok_or(MISSING)?;
     let release = script.parent().and_then(Path::parent).map(|d| d.join("skill-release.json"));
     let version = release.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["version"].as_str().map(String::from));
-    Ok((script, heed(version.as_deref())))
-}
-
-fn heed(version: Option<&str>) -> Option<String> {
-    let tried = TRIED.trim_end_matches('.');
-    match version {
-        Some(v) if v.starts_with(TRIED) => None,
-        Some(v) => Some(format!("archify {v} では試していない（試したのは {tried}）。図が崩れていたら、そのせいかもしれない")),
-        None => Some(format!("archify の版が分からない（試したのは {tried}）。図が崩れていたら、そのせいかもしれない")),
-    }
+    Ok((script, version))
 }
 
 /// JSON を archify で HTML にする。検査も、根拠の行があるかの確認も、archify がする。
@@ -96,14 +85,6 @@ pub fn open(page: &Path, mark: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_untried_archify_is_told() {
-        assert_eq!(heed(Some("3.3.3")), None);
-        assert!(heed(Some("3.4.0")).unwrap().contains("3.4.0"));
-        assert!(heed(Some("33.0.0")).is_some());
-        assert!(heed(None).unwrap().contains("分からない"));
-    }
 
     #[test]
     fn the_page_goes_to_the_same_state() {

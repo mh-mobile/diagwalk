@@ -370,6 +370,33 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     }
 }
 
+/// JSON に書いてあるのに、HTML から読めない。archify の HTML の形が変わったしるし。
+/// 図の種類で線の描き方が違う（waterfall や timeline には、読める線がない）ので、JSON と比べる。
+pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
+    // 線は、from と to を持つもの（connections、messages、transitions など。種類で名前が違う）
+    fn lines(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => (m.get("from").is_some_and(Value::is_string) && m.get("to").is_some_and(Value::is_string)) || m.values().any(lines),
+            Value::Array(a) => a.iter().any(lines),
+            _ => false,
+        }
+    }
+    fn cited(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => m.iter().any(|(k, v)| (k == "sources" && v.as_array().is_some_and(|a| !a.is_empty())) || cited(v)),
+            Value::Array(a) => a.iter().any(cited),
+            _ => false,
+        }
+    }
+    if lines(data) && !d.edges.iter().any(|e| !e.points.is_empty()) {
+        return Some("線が読めない");
+    }
+    if cited(data) && d.sources.is_empty() {
+        return Some("根拠のコードが読めない");
+    }
+    None
+}
+
 /// 見どころは HTML にない。JSON から足す。
 pub fn add_views(d: &mut Diagram, data: &Value) {
     for v in data["meta"]["views"].as_array().into_iter().flatten() {
@@ -465,6 +492,22 @@ pub mod tests {
         let mut d = three();
         add_views(&mut d, &serde_json::json!({"meta": {"views": [{"label": "見", "note": "n", "focus": ["a", "c", "none"]}]}}));
         assert_eq!((d.views[0].label.as_str(), d.views[0].focus.as_slice()), ("見", [0usize, 2].as_slice()));
+    }
+
+    #[test]
+    fn a_changed_archify_page_is_doubted() {
+        let ok = page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B") + &wire("w", "a", "b", "0,0;9,9", "")));
+        let joined = serde_json::json!({"connections": [{"from": "a", "to": "b"}]});
+        assert_eq!(doubt(&read(&ok).unwrap(), &joined), None);
+        for broken in [ok.replace("data-edge-to", "data-edge-target"), ok.replace("data-composition-points", "data-points")] {
+            assert_eq!(doubt(&read(&broken).unwrap(), &joined), Some("線が読めない"), "{broken}");
+        }
+        // 線を持たない種類（timeline、waterfall）では、線がなくても疑わない
+        let alone = page(900, 400, &boxed("a", 1, 1, "A"));
+        assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"events": [{"lane": "a"}]})), None);
+        let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs", "line": 1}]}]});
+        assert_eq!(doubt(&read(&alone).unwrap(), &cited), Some("根拠のコードが読めない"));
+        assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"nodes": [{"sources": []}]})), None);
     }
 
     #[test]
