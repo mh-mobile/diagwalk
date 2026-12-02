@@ -309,6 +309,8 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     }
     let cam = *v.cam.get_or_insert(aim);
     let (x0, y0) = (cam.0.round() as i32, cam.1.round() as i32);
+    // 登場者を上に残すなら、図の上端より上は見せない（見せると、残した登場者の下に本物がもう一度出る）
+    let y0 = if pin > 0 { y0.max(b.top) } else { y0 };
     let (lit, glow, spot) = (v.lit(), glow(v), v.step());
     let mut hits = vec![];
     let c = v.drawn();
@@ -773,6 +775,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_kept_participants_are_not_shown_twice() {
+        let mut v = serial(60);
+        // 図の中だけを数える（右の欄にも名前が出る）
+        let names = |b: &Buffer, m: Rect| b.content().chunks(120).map(|r| r[..m.right() as usize].iter().map(|c| c.symbol()).collect::<String>()).filter(|r| r.contains("AAA")).count();
+        let b = screen(&mut v, 120, 30);
+        assert_eq!(names(&b, v.seen.map), 1);
+        // 引っぱったり大きくしたりして、図の上端より上へ行っても
+        let cam = v.cam.unwrap();
+        (v.free, v.cam) = (true, Some((cam.0, cam.1 - 20.0)));
+        v.aim = v.cam.unwrap();
+        let b = screen(&mut v, 120, 30);
+        assert_eq!(names(&b, v.seen.map), 1);
     }
 
     #[test]
