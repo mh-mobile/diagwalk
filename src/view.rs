@@ -367,9 +367,16 @@ impl View {
     }
 
     /// 選べるところを、出ている順に。
+    /// An answer's sentences once it is done: while it comes, they can change under a question about one.
     pub fn items(&self) -> Vec<(usize, usize)> {
         let all = talk::thread(&self.talk, self.place());
-        all.iter().flat_map(|&(i, _)| (0..=self.talk[i].sentences().len()).map(move |s| (i, s))).collect()
+        all.iter().flat_map(|&(i, _)| (0..=self.picks(i)).map(move |s| (i, s))).collect()
+    }
+
+    /// How many sentences of an answer can be picked.
+    pub fn picks(&self, n: usize) -> usize {
+        let t = &self.talk[n];
+        if t.done { t.sentences().len() } else { 0 }
     }
 
     /// 光らせる候補：選んでいる問答、なければ、この場所でいちばん新しい答えに、名前の出てくる箱。
@@ -457,8 +464,9 @@ impl View {
     }
 
     pub fn paste(&mut self, s: &str) {
+        // On one line, but as pasted: spaces at its ends join it to what is typed around it
         if let Some((_, typed)) = &mut self.typing {
-            typed.push_str(&flat(s));
+            typed.push_str(&crate::text::clean(&s.replace(['\n', '\t', '\r'], " ")));
         }
     }
 
@@ -861,12 +869,16 @@ impl View {
     /// 打った質問が付く所：元の文、場所、開いているコードの所。
     fn asked_at(&mut self) -> (Option<(usize, usize)>, Place, Option<String>) {
         let from = self.from.take();
-        let code = self.code.as_ref().filter(|c| c.lines.is_ok()).and_then(|c| {
+        (from, self.asked(from), self.code_at())
+    }
+
+    /// Where in the open code the question was asked.
+    fn code_at(&self) -> Option<String> {
+        self.code.as_ref().filter(|c| c.lines.is_ok()).and_then(|c| {
             let s = self.d.sources.get(&self.at)?.get(c.source)?;
             let file = s.path.rsplit('/').next().unwrap_or(&s.path);
             Some(if ja() { format!("{file}:{} あたり", c.top + 1) } else { format!("around {file}:{}", c.top + 1) })
-        });
-        (from, self.asked(from), code)
+        })
     }
 
     fn added(&mut self, t: Talk) -> usize {
@@ -892,10 +904,18 @@ impl View {
 
     /// 隣の会話そのものに送る。答えは、会話のエージェントが MCP の answer で付ける（それまで待つ印を出す）。
     fn tell(&mut self, q: String) {
+        // chat.rs sends at most this many characters (its MOST) and cuts the rest: refuse instead, keeping what was typed
+        const MOST: usize = 6000;
         let Some(route) = self.route.clone() else { return };
-        let (from, place, code) = self.asked_at();
         let id = chat::id();
-        let text = self.message(&q, &id, place, from, code.as_deref());
+        let text = self.message(&q, &id, self.asked(self.from), self.from, self.code_at().as_deref());
+        let over = crate::text::clean(&text).chars().count().saturating_sub(MOST);
+        if over > 0 {
+            self.say = if ja() { format!("会話に送るには {over} 字長い。短くして enter") } else { format!("{over} characters too long to send to the conversation. Shorten it and press enter") };
+            self.typing = Some((chat(), q));
+            return;
+        }
+        let (from, place, code) = self.asked_at();
         let n = self.added(Talk { chat: true, sent: Some(id), ..Talk::new(place, from, code, q) });
         // 覚えていた口が、いまも同じ会話のものか、口が確かめる
         self.sends.push((n, chat::send(route, self.conversation.clone().unwrap_or_default(), text)));
@@ -1162,6 +1182,51 @@ pub mod tests {
         v.listen();
         assert_eq!((v.focus.map(|f| f.0), v.from, v.latest), (Some(0), None, None));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_message_too_long_for_the_conversation_isnt_sent_and_stays_typed() {
+        let mut v = view();
+        v.conversation = Some("s1".into());
+        let long = format!("{} 最後に大事なこと", "長い貼り付け ".repeat(1000));
+        (v.typing, v.route) = (Some((chat(), long.clone())), Some(PathBuf::from("/nonexistent/x.sock")));
+        press(&mut v, "\n");
+        assert!(v.talk.is_empty() && v.sends.is_empty(), "nothing sent");
+        assert_eq!(v.typing, Some((chat(), long)));
+        assert!(v.say.contains("字長い"), "{}", v.say);
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 120, 40));
+        crate::ui::draw(&mut crate::ui::Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
+        let x = v.seen.panel.x as usize + 1;
+        let s: String = buf.content().chunks(120).map(|row| row[x..].iter().map(|c| c.symbol()).collect::<String>()).collect::<String>().replace(' ', "");
+        assert!(s.contains("字長い。短くしてenter"), "the reason is on the screen while typing\n{s}");
+    }
+
+    #[test]
+    fn a_paste_keeps_its_spaces() {
+        let mut v = view();
+        press(&mut v, "?foo");
+        v.paste(" bar ");
+        v.paste("baz");
+        assert_eq!(v.typing.unwrap().1, "foo bar baz");
+    }
+
+    #[test]
+    fn a_sentence_is_picked_once_its_answer_is_done() {
+        use crate::ask::{Piece::*, given};
+        let mut v = view();
+        press(&mut v, "→");
+        let mut t = Talk::new(Place::Node(1), None, None, "q".into());
+        t.asking = Some(given(vec![Text("まず前置き。読みます。".into())]));
+        v.talk.push(t);
+        v.listen();
+        // While it comes, "読みます。" can be taken back (a deep answer starts over when it reads)
+        assert_eq!(v.items(), [(0, 0)]);
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 140, 40));
+        crate::ui::draw(&mut crate::ui::Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
+        assert!(v.seen.lines.values().all(|&i| i == (0, 0)), "no sentence row to click");
+        v.talk[0].asking = Some(given(vec![Reading("Read a.rs".into()), Text("本当の答え。別の文。".into()), Done]));
+        v.listen();
+        assert_eq!(v.items(), [(0, 0), (0, 1), (0, 2)]);
     }
 
     #[test]

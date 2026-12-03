@@ -702,7 +702,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
-            add(&mut rows, s, Look::Plain, Some((n, i + 1)));
+            add(&mut rows, s, Look::Plain, Some((n, i + 1)).filter(|_| i < v.picks(n)));
         }
     }
     let m = v.mentioned();
@@ -734,7 +734,9 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
             c if c == crate::view::chat() => tr!("enter 隣の会話に送る（会話の中で答え、ここにも付く）  tab ふつうに  esc やめる", "enter send to the conversation (it answers there, and here too)  tab quick  esc cancel"),
             _ => tr!("enter 聞く  tab 深く聞く  esc やめる", "enter ask  tab ask deep  esc cancel"),
         };
-        under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, Look::Dim)));
+        // What was just said (why it wasn't sent) shows in place of the hint until the next key
+        let (hint, look) = if v.say.is_empty() { (hint, Look::Dim) } else { (v.say.as_str(), Look::Mark) };
+        under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, look)));
     } else {
         // エージェントが指している。コードを開いていると上に状態の行がないので、ここにも出す
         if let Some((_, note)) = &v.pointed {
