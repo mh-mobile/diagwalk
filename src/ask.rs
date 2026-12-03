@@ -42,9 +42,8 @@ impl Agent {
 
     /// その会話の記録が、どちらにあるか。なければ写せない。
     pub fn of(session: &str) -> Option<Agent> {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let codex = std::env::var_os("CODEX_HOME").map_or(home.join(".codex"), PathBuf::from);
-        Agent::found(&home.join(".claude"), &codex, session)
+        let (claude, codex) = homes(&env);
+        Agent::found(&claude, &codex, session)
     }
 
     /// Claude は projects/<場所>/<id>.jsonl、Codex は sessions/<年>/<月>/<日>/rollout-<時刻>-<id>.jsonl。
@@ -76,6 +75,19 @@ fn has(dir: &Path, end: &str) -> bool {
         let p = e.path();
         if p.is_dir() { has(&p, end) } else { p.to_string_lossy().ends_with(end) }
     })
+}
+
+/// An environment variable; empty counts as unset.
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// Where Claude Code (CLAUDE_CONFIG_DIR) and Codex (CODEX_HOME) keep their conversations.
+fn homes(var: &dyn Fn(&str) -> Option<String>) -> (PathBuf, PathBuf) {
+    let home = PathBuf::from(var("HOME").unwrap_or_default());
+    let claude = var("CLAUDE_CONFIG_DIR").map_or(home.join(".claude"), PathBuf::from);
+    let codex = var("CODEX_HOME").map_or(home.join(".codex"), PathBuf::from);
+    (claude, codex)
 }
 
 fn on_path(program: &str) -> bool {
@@ -162,10 +174,12 @@ const CODEX: &[&str] = &[
     "-c", "web_search=\"disabled\"", "-c", "sandbox_mode=\"read-only\"", "-c", "model_reasoning_effort=\"low\"",
 ];
 
-fn command(agent: Agent, deep: Option<Deep>) -> Command {
+fn command(agent: Agent, deep: Option<Deep>, var: &dyn Fn(&str) -> Option<String>) -> Command {
+    // DIAGWALK_CLAUDE_MODEL or DIAGWALK_CODEX_MODEL, else DIAGWALK_MODEL for either
+    let model = var(&format!("DIAGWALK_{}_MODEL", agent.name().to_uppercase())).or_else(|| var("DIAGWALK_MODEL"));
     match agent {
         Agent::Claude => {
-            let mut cmd = Command::new(std::env::var("DIAGWALK_CLAUDE").unwrap_or("claude".into()));
+            let mut cmd = Command::new(var("DIAGWALK_CLAUDE").unwrap_or("claude".into()));
             cmd.arg("-p");
             if let Some(d) = &deep {
                 // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
@@ -176,27 +190,30 @@ fn command(agent: Agent, deep: Option<Deep>) -> Command {
             }
             match deep.and_then(|d| d.dir) {
                 // 作業の場所がなければ、道具は渡さない（一時フォルダーを読ませない）
-                None => cmd.args(["--tools", ""]).current_dir(std::env::temp_dir()),
+                // --tools "" leaves MCP tools in (claude's own connectors), so those are refused by name
+                None => cmd.args(["--tools", "", "--disallowedTools", "mcp__*"]).current_dir(std::env::temp_dir()),
                 // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
+                // The setting also blocks reads outside it explicitly (Claude Code 2.1.257+; older ones rely on dontAsk)
                 Some(dir) => {
                     let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk"];
-                    cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(dir)
+                    let settings = r#"{"disableAllHooks": true, "permissions": {"blockReadsOutsideWorkingDirectories": true}}"#;
+                    cmd.args(tools).args(["--settings", settings]).current_dir(dir)
                 }
             };
-            let model = std::env::var("DIAGWALK_MODEL").unwrap_or("sonnet".into());
+            let model = model.unwrap_or("sonnet".into());
             cmd.args(["--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
                 .args(["--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", &model]);
             cmd
         }
         Agent::Codex => {
-            let mut cmd = Command::new(std::env::var("DIAGWALK_CODEX").unwrap_or("codex".into()));
+            let mut cmd = Command::new(var("DIAGWALK_CODEX").unwrap_or("codex".into()));
             cmd.arg("exec");
             if let Some(s) = deep.as_ref().and_then(|d| d.session.as_ref()) {
                 cmd.args(["fork", s]);
             }
             cmd.arg("-").args(CODEX);
             // 既定は Codex の既定のモデル（本人の設定は読まない）
-            if let Ok(m) = std::env::var("DIAGWALK_MODEL") {
+            if let Some(m) = model {
                 cmd.args(["-m", &m]);
             }
             cmd.current_dir(deep.and_then(|d| d.dir).unwrap_or(std::env::temp_dir()));
@@ -206,7 +223,7 @@ fn command(agent: Agent, deep: Option<Deep>) -> Command {
 }
 
 pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
-    start(command(agent, deep), prompt, agent)
+    start(command(agent, deep, &env), prompt, agent)
 }
 
 fn start(mut cmd: Command, prompt: String, agent: Agent) -> Asking {
@@ -296,6 +313,48 @@ mod tests {
         assert_eq!(Agent::found(&claude, &codex, "ccc"), None);
         assert_eq!(Agent::found(&claude, &codex, "b"), None, "id の終わりだけでは合わない");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string())
+    }
+
+    fn args(c: &Command) -> String {
+        c.get_args().map(|a| format!("<{}>", a.to_string_lossy())).collect()
+    }
+
+    #[test]
+    fn claude_conversations_are_looked_for_in_claude_config_dir() {
+        assert_eq!(homes(&vars(&[("HOME", "/h")])), ("/h/.claude".into(), "/h/.codex".into()));
+        assert_eq!(homes(&vars(&[("HOME", "/h"), ("CLAUDE_CONFIG_DIR", "/c"), ("CODEX_HOME", "/x")])), ("/c".into(), "/x".into()));
+    }
+
+    #[test]
+    fn each_agent_has_its_own_model_setting() {
+        let model = |agent, v: &'static [(&'static str, &'static str)]| {
+            let a = args(&command(agent, None, &vars(v)));
+            a.split_once(if agent == Agent::Claude { "<--model><" } else { "<-m><" }).map(|m| m.1.split('>').next().unwrap().to_string())
+        };
+        assert_eq!(model(Agent::Claude, &[]).as_deref(), Some("sonnet"));
+        assert_eq!(model(Agent::Codex, &[]), None);
+        let both: &[_] = &[("DIAGWALK_MODEL", "opus"), ("DIAGWALK_CODEX_MODEL", "gpt-5")];
+        assert_eq!((model(Agent::Claude, both).as_deref(), model(Agent::Codex, both).as_deref()), (Some("opus"), Some("gpt-5")));
+        let claude: &[_] = &[("DIAGWALK_MODEL", "opus"), ("DIAGWALK_CLAUDE_MODEL", "haiku")];
+        assert_eq!((model(Agent::Claude, claude).as_deref(), model(Agent::Codex, claude).as_deref()), (Some("haiku"), Some("opus")));
+    }
+
+    #[test]
+    fn claude_gets_no_mcp_tools_and_cant_read_outside_the_repo() {
+        let plain = args(&command(Agent::Claude, None, &vars(&[])));
+        let deep = args(&command(Agent::Claude, Some(Deep { dir: Some(std::env::temp_dir()), session: Some("s".into()) }), &vars(&[])));
+        for lock in ["<--strict-mcp-config>", "<--setting-sources><>", "<--disable-slash-commands>", "<--no-session-persistence>", "<--disallowedTools><mcp__*>"] {
+            assert!(plain.contains(lock) && deep.contains(lock), "{lock}\n{plain}\n{deep}");
+        }
+        assert!(plain.contains("<--tools><>"), "{plain}");
+        assert!(deep.contains("<--tools><Read,Grep,Glob>") && deep.contains("<--permission-mode><dontAsk>"), "{deep}");
+        let settings: Value = serde_json::from_str(deep.split_once("<--settings><").unwrap().1.split('>').next().unwrap()).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
+        assert_eq!(settings["permissions"]["blockReadsOutsideWorkingDirectories"], true);
     }
 
     fn sh(script: &str) -> Asking {
