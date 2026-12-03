@@ -237,6 +237,11 @@ mod tests {
         keep(&v).unwrap();
         assert!(std::fs::read_to_string(&file).unwrap().contains("答"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temp file left");
+        // A write that fails leaves the old file whole (it goes through a temp file)
+        let tmp = dir.join(format!("a.talk.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(put(&file, "half").is_err());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("答"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
