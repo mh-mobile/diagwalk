@@ -505,13 +505,19 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         let dt = (now - last).as_secs_f64().min(0.1);
         last = now;
         catch_up(views);
-        if let Some(f) = &mut finish {
+        pass(&mut views[at], finish.as_mut(), dt);
+    }
+}
+
+/// Time passes for what is on the screen: the summary being drafted, else the diagram
+/// (under the summary, a sequence keeps its step).
+fn pass(v: &mut View, finish: Option<&mut Finish>, dt: f64) {
+    match finish {
+        Some(f) => {
             f.listen();
+            f.clock += dt;
         }
-        views[at].tick(dt);
-        if finish.is_some() {
-            views[at].clock += if views[at].play { 0.0 } else { dt }; // 「まとめています…」を動かす
-        }
+        None => v.tick(dt),
     }
 }
 
@@ -712,6 +718,16 @@ mod tests {
         catch_up(&mut views);
         assert!(!dir.join("a.talk.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sequence_under_the_summary_keeps_its_step() {
+        let mut v = view::tests::serial(3);
+        let mut f = Finish::ready("x");
+        pass(&mut v, Some(&mut f), 5.0);
+        assert_eq!((v.clock, f.clock), (0.0, 5.0));
+        pass(&mut v, None, 0.5);
+        assert_eq!(v.clock, 0.5);
     }
 
     #[test]

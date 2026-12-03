@@ -186,7 +186,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
         }
     }
     if let Some(f) = finish {
-        return finish_pane(pen, body, f, v.clock);
+        return finish_pane(pen, body, f);
     }
     // 横に余裕があれば、説明は右に。なければ下に
     let side = body.width >= 112;
@@ -246,10 +246,10 @@ fn help_pane(pen: &mut Pen, body: Rect) {
     }
 }
 
-fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish, clock: f64) {
+fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish) {
     let w = (r.width as usize - 4).min(100);
     let x = r.x + (r.width - w as u16) / 2;
-    let dots = ".".repeat((clock * 2.0) as usize % 4);
+    let dots = ".".repeat((f.clock * 2.0) as usize % 4);
     let title = match f.done {
         true => tr!("分かったこと（確かめて、enter で終わる）", "What you learned (check it, then enter to finish)").into(),
         false => format!("{}{dots}", tr!("問答をまとめています", "Summing up the questions")),

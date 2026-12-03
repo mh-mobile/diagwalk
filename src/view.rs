@@ -110,6 +110,8 @@ pub struct View {
     sure: Option<usize>,
     /// What the last x x deleted: esc as the very next key brings it back
     undo: Vec<usize>,
+    /// The step last shown (n and b go on from it after looking at a box)
+    shown: usize,
     pub help: bool,
     pub say: String,
     pub serial: bool,
@@ -189,6 +191,7 @@ impl View {
             latest: None,
             sure: None,
             undo: vec![],
+            shown: 0,
             help: false,
             say: String::new(),
             serial,
@@ -278,7 +281,8 @@ impl View {
         if self.play || self.serial {
             self.beat += dt;
         }
-        if self.play {
+        // A sequence waits at its step while a box is looked at
+        if self.play && (!self.serial || self.mode == Mode::Play) {
             self.clock += dt;
             if self.playing_serial() && self.clock > BEAT * self.d.edges.len() as f64 + 2.5 {
                 self.clock = 0.0;
@@ -476,6 +480,7 @@ impl View {
     }
 
     fn go(&mut self, n: usize) {
+        self.shown = n;
         if self.serial {
             // シーケンス図は、動画のように、その手へ送って止める。見え方は再生と同じ
             (self.mode, self.clock, self.play) = (Mode::Play, BEAT * (n as f64 + 1e-6), false); // 割り戻したとき、前の手にならないように
@@ -665,7 +670,7 @@ impl View {
             Mode::Play if self.serial => self.now().0.saturating_sub(1),
             // 箱を見ていたなら、止めていた手に戻る
             _ if self.serial => self.now().0,
-            _ => 0,
+            _ => self.shown,
         };
         self.free = false;
         self.go(n.min(last));
@@ -1486,6 +1491,25 @@ pub mod tests {
         assert!(!v.whole);
         v.point(Target::Node(1), &"長いメモ ".repeat(800)).unwrap();
         assert!(crate::text::width(&v.pointed.as_ref().unwrap().1) <= 200);
+    }
+
+    #[test]
+    fn a_sequence_waits_at_its_step_and_n_goes_on_from_the_last_step() {
+        // Looking at a box while it plays
+        let mut v = serial(6);
+        v.tick(BEAT + 0.1);
+        v.select(Owner::Node(1));
+        for _ in 0..40 {
+            v.tick(0.1);
+        }
+        press(&mut v, "↓");
+        assert_eq!(v.step(), Some(1));
+        // Not a sequence: n and b go on from the step last shown
+        let mut v = view();
+        press(&mut v, "nnn→n");
+        assert_eq!(v.mode, Mode::Step(2));
+        press(&mut v, "b→b");
+        assert_eq!(v.mode, Mode::Step(1));
     }
 
     #[test]

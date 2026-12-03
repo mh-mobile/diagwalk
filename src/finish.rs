@@ -11,6 +11,8 @@ pub struct Finish {
     pub draft: String,
     pub done: bool,
     pub scroll: usize,
+    /// Moves the dots while it is drafted (the diagram under it waits)
+    pub clock: f64,
     asking: Option<Asking>,
     /// The person changed the draft in the editor
     pub edited: bool,
@@ -84,12 +86,12 @@ pub fn resume(views: &[View], parked: Option<Finish>) -> Result<Finish, Option<S
 
 impl Finish {
     pub fn start(views: &[View], earlier: Option<&str>) -> Finish {
-        Finish { draft: String::new(), done: false, scroll: 0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, stamp: stamp(views) }
+        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, stamp: stamp(views) }
     }
 
     #[cfg(test)]
     pub fn ready(draft: &str) -> Finish {
-        Finish { draft: draft.into(), done: true, scroll: 0, asking: None, edited: false, stamp: vec![] }
+        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, stamp: vec![] }
     }
 
     pub fn listen(&mut self) {
