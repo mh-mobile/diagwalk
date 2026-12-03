@@ -765,6 +765,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(keep(&v, true).is_ok()).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(asked(&back).is_empty(), "past a second it still waits");
         drop(held);
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
         assert_eq!(asked(&back), ["x1"]);
