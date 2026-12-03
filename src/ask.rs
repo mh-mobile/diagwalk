@@ -9,6 +9,7 @@
 use crate::tr;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -41,9 +42,8 @@ impl Agent {
 
     /// その会話の記録が、どちらにあるか。なければ写せない。
     pub fn of(session: &str) -> Option<Agent> {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let codex = std::env::var_os("CODEX_HOME").map_or(home.join(".codex"), PathBuf::from);
-        Agent::found(&home.join(".claude"), &codex, session)
+        let (claude, codex) = homes(&env);
+        Agent::found(&claude, &codex, session)
     }
 
     /// Claude は projects/<場所>/<id>.jsonl、Codex は sessions/<年>/<月>/<日>/rollout-<時刻>-<id>.jsonl。
@@ -77,6 +77,19 @@ fn has(dir: &Path, end: &str) -> bool {
     })
 }
 
+/// An environment variable; empty counts as unset.
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// Where Claude Code (CLAUDE_CONFIG_DIR) and Codex (CODEX_HOME) keep their conversations.
+fn homes(var: &dyn Fn(&str) -> Option<String>) -> (PathBuf, PathBuf) {
+    let home = PathBuf::from(var("HOME").unwrap_or_default());
+    let claude = var("CLAUDE_CONFIG_DIR").map_or(home.join(".claude"), PathBuf::from);
+    let codex = var("CODEX_HOME").map_or(home.join(".codex"), PathBuf::from);
+    (claude, codex)
+}
+
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
@@ -86,10 +99,16 @@ pub struct Asking {
     child: Option<Arc<Mutex<Child>>>,
 }
 
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 impl Drop for Asking {
-    /// 待っている間に閉じられたら、エージェントも止める。
+    /// If closed while waiting, stop the agent and everything it started (its tools and shells share its process group).
     fn drop(&mut self) {
         if let Some(Ok(mut c)) = self.child.as_ref().map(|c| c.lock()) {
+            // The pid can't be reused before wait(), so this group is still the agent's. 9 = SIGKILL.
+            unsafe { kill(-(c.id() as i32), 9) };
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -155,10 +174,12 @@ const CODEX: &[&str] = &[
     "-c", "web_search=\"disabled\"", "-c", "sandbox_mode=\"read-only\"", "-c", "model_reasoning_effort=\"low\"",
 ];
 
-fn command(agent: Agent, deep: Option<Deep>) -> Command {
+fn command(agent: Agent, deep: Option<Deep>, var: &dyn Fn(&str) -> Option<String>) -> Command {
+    // DIAGWALK_CLAUDE_MODEL or DIAGWALK_CODEX_MODEL, else DIAGWALK_MODEL for either
+    let model = var(&format!("DIAGWALK_{}_MODEL", agent.name().to_uppercase())).or_else(|| var("DIAGWALK_MODEL"));
     match agent {
         Agent::Claude => {
-            let mut cmd = Command::new(std::env::var("DIAGWALK_CLAUDE").unwrap_or("claude".into()));
+            let mut cmd = Command::new(var("DIAGWALK_CLAUDE").unwrap_or("claude".into()));
             cmd.arg("-p");
             if let Some(d) = &deep {
                 // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
@@ -169,27 +190,30 @@ fn command(agent: Agent, deep: Option<Deep>) -> Command {
             }
             match deep.and_then(|d| d.dir) {
                 // 作業の場所がなければ、道具は渡さない（一時フォルダーを読ませない）
-                None => cmd.args(["--tools", ""]).current_dir(std::env::temp_dir()),
+                // --tools "" leaves MCP tools in (claude's own connectors), so those are refused by name
+                None => cmd.args(["--tools", "", "--disallowedTools", "mcp__*"]).current_dir(std::env::temp_dir()),
                 // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
+                // The setting also blocks reads outside it explicitly (Claude Code 2.1.257+; older ones rely on dontAsk)
                 Some(dir) => {
                     let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk"];
-                    cmd.args(tools).args(["--settings", r#"{"disableAllHooks": true}"#]).current_dir(dir)
+                    let settings = r#"{"disableAllHooks": true, "permissions": {"blockReadsOutsideWorkingDirectories": true}}"#;
+                    cmd.args(tools).args(["--settings", settings]).current_dir(dir)
                 }
             };
-            let model = std::env::var("DIAGWALK_MODEL").unwrap_or("sonnet".into());
+            let model = model.unwrap_or("sonnet".into());
             cmd.args(["--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
                 .args(["--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", &model]);
             cmd
         }
         Agent::Codex => {
-            let mut cmd = Command::new(std::env::var("DIAGWALK_CODEX").unwrap_or("codex".into()));
+            let mut cmd = Command::new(var("DIAGWALK_CODEX").unwrap_or("codex".into()));
             cmd.arg("exec");
             if let Some(s) = deep.as_ref().and_then(|d| d.session.as_ref()) {
                 cmd.args(["fork", s]);
             }
             cmd.arg("-").args(CODEX);
             // 既定は Codex の既定のモデル（本人の設定は読まない）
-            if let Ok(m) = std::env::var("DIAGWALK_MODEL") {
+            if let Some(m) = model {
                 cmd.args(["-m", &m]);
             }
             cmd.current_dir(deep.and_then(|d| d.dir).unwrap_or(std::env::temp_dir()));
@@ -199,8 +223,12 @@ fn command(agent: Agent, deep: Option<Deep>) -> Command {
 }
 
 pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
+    start(command(agent, deep, &env), prompt, agent)
+}
+
+fn start(mut cmd: Command, prompt: String, agent: Agent) -> Asking {
     let (tx, rx) = channel();
-    let child = command(agent, deep).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = cmd.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -209,6 +237,17 @@ pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
         }
     };
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    // Drain stderr all along, or an agent that writes a lot there blocks on the full pipe. Keep the end for the error.
+    let tail = std::thread::spawn(move || {
+        let (mut last, mut buf) = (Vec::new(), [0; 4096]);
+        if let Some(mut e) = stderr {
+            while let Ok(n @ 1..) = e.read(&mut buf) {
+                last.extend_from_slice(&buf[..n]);
+                last.drain(..last.len().saturating_sub(2000));
+            }
+        }
+        String::from_utf8_lossy(&last).trim().to_string()
+    });
     std::thread::spawn(move || {
         if let Some(mut s) = stdin {
             let _ = s.write_all(prompt.as_bytes());
@@ -223,9 +262,8 @@ pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
             }
         }
         if !over {
-            let mut why = String::new();
-            let _ = stderr.into_iter().next().expect("piped").take(2000).read_to_string(&mut why);
-            let _ = tx.send(Piece::Failed(format!("{}{}", tr!("答えを得られませんでした。", "No answer came. "), why.trim())));
+            let why = tail.join().unwrap_or_default();
+            let _ = tx.send(Piece::Failed(format!("{}{why}", tr!("答えを得られませんでした。", "No answer came. "))));
         }
     });
     Asking { rx, child: Some(Arc::new(Mutex::new(child))) }
@@ -275,6 +313,91 @@ mod tests {
         assert_eq!(Agent::found(&claude, &codex, "ccc"), None);
         assert_eq!(Agent::found(&claude, &codex, "b"), None, "id の終わりだけでは合わない");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string())
+    }
+
+    fn args(c: &Command) -> String {
+        c.get_args().map(|a| format!("<{}>", a.to_string_lossy())).collect()
+    }
+
+    #[test]
+    fn claude_conversations_are_looked_for_in_claude_config_dir() {
+        assert_eq!(homes(&vars(&[("HOME", "/h")])), ("/h/.claude".into(), "/h/.codex".into()));
+        assert_eq!(homes(&vars(&[("HOME", "/h"), ("CLAUDE_CONFIG_DIR", "/c"), ("CODEX_HOME", "/x")])), ("/c".into(), "/x".into()));
+    }
+
+    #[test]
+    fn each_agent_has_its_own_model_setting() {
+        let model = |agent, v: &'static [(&'static str, &'static str)]| {
+            let a = args(&command(agent, None, &vars(v)));
+            a.split_once(if agent == Agent::Claude { "<--model><" } else { "<-m><" }).map(|m| m.1.split('>').next().unwrap().to_string())
+        };
+        assert_eq!(model(Agent::Claude, &[]).as_deref(), Some("sonnet"));
+        assert_eq!(model(Agent::Codex, &[]), None);
+        let both: &[_] = &[("DIAGWALK_MODEL", "opus"), ("DIAGWALK_CODEX_MODEL", "gpt-5")];
+        assert_eq!((model(Agent::Claude, both).as_deref(), model(Agent::Codex, both).as_deref()), (Some("opus"), Some("gpt-5")));
+        let claude: &[_] = &[("DIAGWALK_MODEL", "opus"), ("DIAGWALK_CLAUDE_MODEL", "haiku")];
+        assert_eq!((model(Agent::Claude, claude).as_deref(), model(Agent::Codex, claude).as_deref()), (Some("haiku"), Some("opus")));
+    }
+
+    #[test]
+    fn claude_gets_no_mcp_tools_and_cant_read_outside_the_repo() {
+        let plain = args(&command(Agent::Claude, None, &vars(&[])));
+        let deep = args(&command(Agent::Claude, Some(Deep { dir: Some(std::env::temp_dir()), session: Some("s".into()) }), &vars(&[])));
+        for lock in ["<--strict-mcp-config>", "<--setting-sources><>", "<--disable-slash-commands>", "<--no-session-persistence>", "<--disallowedTools><mcp__*>"] {
+            assert!(plain.contains(lock) && deep.contains(lock), "{lock}\n{plain}\n{deep}");
+        }
+        assert!(plain.contains("<--tools><>"), "{plain}");
+        assert!(deep.contains("<--tools><Read,Grep,Glob>") && deep.contains("<--permission-mode><dontAsk>"), "{deep}");
+        let settings: Value = serde_json::from_str(deep.split_once("<--settings><").unwrap().1.split('>').next().unwrap()).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
+        assert_eq!(settings["permissions"]["blockReadsOutsideWorkingDirectories"], true);
+    }
+
+    fn sh(script: &str) -> Asking {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        start(cmd, "question".into(), Agent::Claude)
+    }
+
+    #[test]
+    fn an_agent_that_writes_a_lot_to_stderr_still_answers() {
+        let a = sh(r#"cat >/dev/null; head -c 300000 /dev/zero | tr '\0' x >&2; echo '{"type":"result","is_error":false}'"#);
+        assert!(matches!(a.rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Piece::Done)));
+    }
+
+    #[test]
+    fn a_failure_shows_the_end_of_stderr() {
+        let a = sh("cat >/dev/null; i=0; while [ $i -lt 200 ]; do echo noise noise noise >&2; i=$((i+1)); done; echo 'the real error' >&2; exit 1");
+        assert!(matches!(a.rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Piece::Failed(t)) if t.ends_with("the real error")));
+    }
+
+    #[test]
+    fn closing_a_waiting_question_stops_what_the_agent_started() {
+        let file = std::env::temp_dir().join(format!("diagwalk-group-{}", std::process::id()));
+        let a = sh(&format!("cat >/dev/null; sleep 30 & echo $! > '{}'; wait", file.display()));
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                break p;
+            }
+            assert!(started.elapsed().as_secs() < 10, "the agent didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(a);
+        let _ = std::fs::remove_file(&file);
+        // The orphan is reaped by init a moment later
+        let gone = (0..150).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            unsafe { kill(pid, 0) != 0 }
+        });
+        if !gone {
+            unsafe { kill(pid, 9) };
+        }
+        assert!(gone, "the agent's child {pid} is still running");
     }
 
     /// 実際に codex exec --json が出した行（2026-12-02、codex-cli 0.167.0）。

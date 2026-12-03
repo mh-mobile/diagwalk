@@ -4,17 +4,31 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
-# 新しい窓はシェルの設定を読まないことがある（Ghostty、Rex）。cargo を見つけられる、この PATH を渡す
-line="env PATH=$(q "$PATH") $(q "$here/run")"
-for a; do line="$line $(q "$a")"; done
+# The new pane starts with the terminal's environment, not ours: pass on PATH (to find cargo; Ghostty and Rex
+# don't read shell profiles) and what diagwalk and the agents read. --pane keeps the pane open if it fails.
+set -- "$here/run" --pane "$@"
+for name in $(env | sed -nE 's/^(DIAGWALK_[A-Za-z0-9_]*|ARCHIFY[A-Za-z0-9_]*|CODEX_HOME|CLAUDE_CONFIG_DIR|LANG|LC_ALL|LC_MESSAGES)=.*/\1/p' | sort -u); do
+    value=$(printenv "$name") || continue  # a line of a multi-line value, not a variable
+    set -- "$name=$value" "$@"
+done
+set -- env "PATH=$PATH" "$@"
 
 if [ -n "${TMUX:-}" ]; then
-    exec tmux split-window -h "$line"
+    # Several arguments run directly, without the pane's shell (which may be fish). An argument ending in ";"
+    # would end the tmux command, so that ";" gets a backslash, which tmux removes.
+    for a; do
+        case "$a" in *";") a="${a%;}\\;" ;; esac
+        set -- "$@" "$a"
+        shift
+    done
+    exec tmux split-window -h -- "$@"
 fi
 if [ -n "${REX_BLOCK:-}" ] && command -v rex >/dev/null 2>&1; then
-    exec rex split -b "$REX_BLOCK" --split=right -- env PATH="$PATH" "$here/run" "$@"
+    exec rex split -b "$REX_BLOCK" --split=right -- "$@"
 fi
 if [ "${TERM_PROGRAM:-}" = ghostty ] && command -v osascript >/dev/null 2>&1; then
+    line=""
+    for a; do line="$line $(q "$a")"; done
     # エージェントの窓は、端末（tty）を持つ一番近い親で分かる
     p=$$
     while [ "$p" -gt 1 ]; do

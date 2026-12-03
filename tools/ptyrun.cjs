@@ -6,12 +6,14 @@ const [out, term, cols, rows, keysJson, total, dashes, ...cmd] = process.argv.sl
 if (dashes !== '--' || !cmd.length) { console.error('usage: ptyrun.cjs out.json TERM cols rows keys secs -- cmd...'); process.exit(2); }
 const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 // node の pipe はソケットで script が受けつけないので、cat で本物の pipe にする
+// When the program exits, cat would keep sh waiting until the time is up: kill the group (sh, cat) then
 const inner = `stty cols ${+cols} rows ${+rows}; sleep .2; exec ${cmd.map(q).join(' ')}`;
-const p = spawn('sh', ['-c', `cat | script -q /dev/null sh -c ${q(inner)}`], {
+const p = spawn('sh', ['-c', `cat | { script -q /dev/null sh -c ${q(inner)}; kill 0; }`], {
   env: { ...process.env, TERM: term, LANG: process.env.LANG || 'ja_JP.UTF-8', COLORTERM: 'truecolor' }, // LANG を渡せば、その言葉で
   stdio: ['pipe', 'pipe', 'inherit'],
   detached: true, // 終わるとき、script と中身もまとめて止める
 });
+p.stdin.on('error', () => {}); // keys sent after the program exited
 const t0 = Date.now(), log = [];
 const now = () => Math.round(Date.now() - t0) / 1000;
 p.stdout.on('data', (d) => {
