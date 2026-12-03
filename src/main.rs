@@ -499,12 +499,13 @@ unsafe extern "C" {
     fn _exit(code: i32) -> !;
 }
 
-/// Ends diagwalk when the terminal `fd` stays hung up for 3 s while the screen loop has it. crossterm can be caught
+/// Ends diagwalk when the terminal `fd` stays hung up for `wait` (10 s) while the screen loop has it. crossterm can be caught
 /// reading a closed pane for good (half an escape sequence, a cursor query not answered yet), at full CPU, never back
 /// to look at STOP or hung_up. What was answered is saved already (catch_up saves each change).
-/// The 3 s are more than a save in the loop waits for the folder lock (1 s, finish::lock).
+/// 10 s: longer than the loop's own slow steps after a hangup (a save waiting 1 s for the folder lock, git grep in
+/// a big repository for a question's prompt), so it doesn't cut short what would end by itself.
 /// ponytail: agents still answering are left running (their groups aren't kept in one place); keep them in a list to kill them here
-fn watch(fd: i32) {
+fn watch(fd: i32, wait: Duration) {
     std::thread::spawn(move || {
         let mut since = None;
         loop {
@@ -512,7 +513,7 @@ fn watch(fd: i32) {
             // Not hung_up(fd, long): unread input wakes poll at once
             if !LOOP.load(Ordering::Relaxed) || !hung_up(fd, 0) {
                 since = None;
-            } else if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+            } else if since.get_or_insert_with(Instant::now).elapsed() >= wait {
                 // SAFETY: ends the process without running anything more (the main thread may be stuck anywhere)
                 unsafe { _exit(1) };
             }
@@ -530,7 +531,7 @@ fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Resul
     }));
     catch_stop();
     LOOP.store(true, Ordering::Relaxed);
-    watch(0);
+    watch(0, Duration::from_secs(10));
     enter()?;
     // Never dropped: dropping says with eprintln! when it can't show the cursor, which panics once the pane is closed.
     // restore() shows the cursor
@@ -1100,15 +1101,15 @@ mod tests {
         let t = Instant::now();
         if let Some(out) = alone("tests::a_closed_pane_ends_it_when_the_loop_is_stuck_but_not_while_the_loop_has_let_go") {
             assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
-            // 3.5 s let go (it must not end then), then 3 s and a little stuck
-            assert!(t.elapsed() > Duration::from_millis(6500), "ended while the loop had let go: {:?}", t.elapsed());
+            // 1.5 s let go (it must not end then), then 1 s and a little stuck
+            assert!(t.elapsed() > Duration::from_millis(2500), "ended while the loop had let go: {:?}", t.elapsed());
             return;
         }
         let (master, slave) = pty();
-        watch(slave.as_raw_fd());
+        watch(slave.as_raw_fd(), Duration::from_secs(1));
         drop(master);
         // The editor has the terminal, or the saves run
-        std::thread::sleep(Duration::from_millis(3500));
+        std::thread::sleep(Duration::from_millis(1500));
         LOOP.store(true, Ordering::Relaxed);
         let t = Instant::now();
         // Stuck: only watch ends it
