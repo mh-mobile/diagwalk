@@ -108,12 +108,6 @@ pub fn hello(views: &[View]) -> Value {
 
 /// 本体で答える。at は見ている図、summing は Q のまとめを開いているか。
 pub fn answer(views: &mut [View], at: usize, summing: bool, req: &Value) -> Value {
-    // Codex の会話から頼まれた：その会話で開いた図からは、? の tab で会話へ質問を送れる
-    if let Some(thread) = req["thread"].as_str() {
-        for v in views.iter_mut().filter(|v| v.conversation.as_deref() == Some(thread)) {
-            v.heard = true;
-        }
-    }
     let args = &req["args"];
     match req["tool"].as_str().unwrap_or("") {
         "look" => ok(look(views, at, summing)),
@@ -398,7 +392,7 @@ pub mod tests {
             let run = run.clone();
             std::thread::spawn(move || {
                 let mut out = vec![];
-                crate::mcp::run(input.as_bytes(), &mut out, &run, &[]).unwrap();
+                crate::mcp::run(input.as_bytes(), &mut out, &run, &[], None, "codex").unwrap();
                 String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>()
             })
         };
@@ -567,10 +561,17 @@ pub mod tests {
     }
 
     #[test]
-    fn a_codex_conversation_is_asked_only_after_it_has_called_this_window() {
+    fn a_codex_conversation_is_asked_only_while_its_diagwalk_mcp_is_running() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("codex");
+        // codex の代わり：渡された引数を書き足す
+        let (codex, args) = (dir.join("codex"), dir.join("codex.args"));
+        std::fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.args\"\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut views = [view(), view()];
-        views[0].conversation = Some("t1".into());
-        views[1].conversation = Some("t2".into());
+        for (v, id) in views.iter_mut().zip(["t1", "t2"]) {
+            (v.conversation, v.relays) = (Some(id.into()), dir.join("run/relay"));
+        }
         let tab = |v: &mut View| {
             press(v, "?\t\t");
             let mark = v.typing.as_ref().unwrap().0;
@@ -578,17 +579,28 @@ pub mod tests {
             mark
         };
         assert_eq!(tab(&mut views[0]), '?');
-        // ほかの会話からの頼み、id のない頼み（Claude Code）では、まだ送らない
-        answer(&mut views, 0, false, &json!({"tool": "look", "args": {}, "thread": "t9"}));
-        answer(&mut views, 0, false, &json!({"tool": "look", "args": {}, "thread": null}));
+        // その会話から頼みが来ただけでは、会は出ない（閉じた会話に入れると、次に開いたときに動いてしまう）
+        answer(&mut views, 0, false, &json!({"tool": "look", "args": {}, "thread": "t1"}));
         assert_eq!(tab(&mut views[0]), '?');
-        answer(&mut views, 1, false, &json!({"tool": "look", "args": {}, "thread": "t1"}));
-        assert_eq!((tab(&mut views[0]), tab(&mut views[1])), (crate::view::chat(), '?'), "その会話で開いた図だけ");
-        assert_eq!(views[0].route, Some(crate::chat::Route::Codex("t1".into())));
+        // その会話の diagwalk mcp が中継の口を開いている間だけ。その会話で開いた図だけ
+        let relay = crate::chat::relay(&dir.join("run"), "t1".into(), crate::chat::To::Codex(codex.display().to_string())).unwrap();
+        assert_eq!((tab(&mut views[0]), tab(&mut views[1])), (crate::view::chat(), '?'));
         press(&mut views[0], "?\tなに");
         assert!(look(&views, 0, false).contains("typing: a deep question"));
         press(&mut views[0], "\t");
         assert!(look(&views, 0, false).contains("typing: a question about the selected place, to send to this conversation: \"なに\""));
+        press(&mut views[0], "\n");
+        settle(&mut views[0], |_| std::fs::read_to_string(&args).is_ok_and(|s| s.ends_with("なに\n")));
+        assert!(std::fs::read_to_string(&args).unwrap().starts_with(&format!("queue\n--thread\nt1\n--message\n{MARK} ")));
+        // 打っている間に会話が閉じたら、送らずに、送れなかったと言う
+        press(&mut views[0], "?\t\t閉じたあと");
+        drop(relay);
+        press(&mut views[0], "\n");
+        settle(&mut views[0], |v| v.talk.last().is_some_and(|t| t.gone));
+        assert!(views[0].say.contains("「閉じたあと」を会話に送れなかった：会話が閉じている"), "{}", views[0].say);
+        assert!(!std::fs::read_to_string(&args).unwrap().contains("閉じたあと"), "閉じた会話には入れない");
+        assert_eq!(tab(&mut views[0]), '?');
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

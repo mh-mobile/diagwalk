@@ -2,7 +2,7 @@
 
 use crate::ask::{Agent, Deep, ask, how};
 use crate::canvas::Canvas;
-use crate::chat::{self, MARK, Route};
+use crate::chat::{self, MARK};
 use crate::code;
 use crate::graph::{self, Lit, Way};
 use crate::page;
@@ -117,12 +117,10 @@ pub struct View {
     pub conversation: Option<String>,
     /// エージェントが指している：指す前に見ていた所と、添えた言葉
     pub pointed: Option<(Spot, String)>,
-    /// Claude Code の会話の中継の口がある場所（~/.diagwalk/run/relay）。空なら探さない
+    /// 会話（Claude Code か Codex）の中継の口がある場所（~/.diagwalk/run/relay）。空なら探さない
     pub relays: PathBuf,
-    /// この図を開いた会話（Codex）から、MCP の頼みが来た。その会話へ送れる
-    pub heard: bool,
-    /// 打ちはじめたときに見つけた、隣の会話への送り先
-    pub route: Option<Route>,
+    /// 打ちはじめたときに見つけた、隣の会話の中継の口
+    pub route: Option<PathBuf>,
     /// 隣の会話へ送っているもの：(問答, 結果)
     sends: Vec<(usize, Receiver<Result<(), String>>)>,
 }
@@ -194,7 +192,6 @@ impl View {
             conversation: None,
             pointed: None,
             relays: PathBuf::new(),
-            heard: false,
             route: None,
             sends: vec![],
         }
@@ -305,10 +302,9 @@ impl View {
         });
     }
 
-    /// 隣の会話へ送れるか。Claude Code は中継の口があるとき、Codex はその会話から MCP の頼みが来たあと。
-    fn reach(&self) -> Option<Route> {
-        let id = self.conversation.as_deref()?;
-        chat::find(&self.relays, id).map(Route::Relay).or_else(|| self.heard.then(|| Route::Codex(id.into())))
+    /// 隣の会話へ送れるか。その会話の diagwalk mcp が中継の口を開いている間（Claude Code は起動したとき、Codex は道具を一度呼んだとき）。
+    fn reach(&self) -> Option<PathBuf> {
+        chat::find(&self.relays, self.conversation.as_deref()?)
     }
 
     pub fn waiting(&self) -> usize {

@@ -101,7 +101,7 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// claude の会話の id（36 字の 16 進とハイフン）。
+/// 会話の id（claude も codex も、36 字の 16 進とハイフン）。
 fn is_id(s: &str) -> bool {
     s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }

@@ -112,7 +112,9 @@ To ask the conversation itself, press `Tab` twice after `?` (`@`): the agent ans
 in the conversation and attaches the answer with `answer`. In Claude Code the message
 goes through Claude Code's inbox from the diagwalk MCP server, so it is delivered even
 in bypass-permissions mode, where Claude Code holds messages from outside processes.
-In Codex it is sent with `codex queue`, once the agent has called a diagwalk tool.
+In Codex the diagwalk MCP server sends it with `codex queue`, once the agent has called a
+diagwalk tool, and `@` is offered only while that conversation is open (Codex would run a
+message queued to a closed conversation the next time it is opened).
 
 ## What leaves your machine
 

@@ -2,7 +2,8 @@
 //! 道具の頼みは、開いている diagwalk の窓（~/.diagwalk/run/<pid>.sock）へ渡す。
 //! 標準出力には JSON-RPC のほかは何も出さない。すぐ立ち上がる（Codex は 10 秒しか待たない）。
 
-use crate::link;
+use crate::chat::{self, To};
+use crate::link::{self, Link};
 use crate::text::ja;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -22,21 +23,30 @@ pub fn serve() -> std::io::Result<()> {
     let var = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
     let env: Vec<String> = ENV.iter().filter_map(|k| var(k)).collect();
     // Claude Code の会話なら、diagwalk の画面で打った質問を、この会話へ中継する口。標準入力が閉じたら消える
-    let _relay = match (var("CLAUDE_CODE_MESSAGING_SOCKET"), var("CLAUDE_CODE_SESSION_ID")) {
-        (Some(inbox), Some(session)) => crate::chat::relay(&link::dir(), session, inbox.into(), var("CLAUDE_CODE_MESSAGING_TOKEN")).ok(),
+    let relay = match (var("CLAUDE_CODE_MESSAGING_SOCKET"), var("CLAUDE_CODE_SESSION_ID")) {
+        (Some(inbox), Some(session)) => chat::relay(&link::dir(), session, To::Inbox(inbox.into(), var("CLAUDE_CODE_MESSAGING_TOKEN"))).ok(),
         _ => None,
     };
-    run(std::io::stdin().lock(), &mut std::io::stdout().lock(), &link::dir(), &env)
+    let codex = var("DIAGWALK_CODEX").unwrap_or("codex".into());
+    run(std::io::stdin().lock(), &mut std::io::stdout().lock(), &link::dir(), &env, relay, &codex)
 }
 
-pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String]) -> std::io::Result<()> {
+/// relay は Claude Code の会話の中継の口（あれば）。なければ、頼みで Codex の会話の id を知ったときに、
+/// その会話へ codex queue で入れる口を開く。どちらも、標準入力が閉じて（会話が閉じて）ここを出るときに消える。
+pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String], mut relay: Option<Link>, codex: &str) -> std::io::Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let back = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => reply(&msg, dir, env),
+            Ok(msg) => {
+                // ponytail: 最初に知った会話だけ。Codex は会話ごとに MCP サーバーを起こすので、ほかの id は来ないはず（来ても、その窓に会が出ないだけ）
+                if let (None, Some(t)) = (&relay, thread(&msg)) {
+                    relay = chat::relay(dir, t.into(), To::Codex(codex.into())).ok();
+                }
+                reply(&msg, dir, env)
+            }
             Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
         };
         if let Some(b) = back {
@@ -70,10 +80,9 @@ pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => match p["name"].as_str().filter(|n| TOOLS.contains(n)) {
             Some(name) => {
-                // 会話の id の候補。Codex は頼みの _meta に入れてくる（環境変数には入れない）。Claude Code は環境変数に
-                let thread = p["_meta"]["x-codex-turn-metadata"]["thread_id"].as_str();
-                let known: Vec<&str> = thread.into_iter().chain(env.iter().map(String::as_str)).collect();
-                call(dir, name, &p["arguments"], &known, thread)
+                // 会話の id の候補。Codex は頼みの _meta に入れてくる。Claude Code は環境変数に
+                let known: Vec<&str> = thread(msg).into_iter().chain(env.iter().map(String::as_str)).collect();
+                call(dir, name, &p["arguments"], &known)
             }
             None => return Some(error(id, -32602, format!("unknown tool: {}", p["name"]))),
         },
@@ -131,10 +140,14 @@ fn tools() -> Value {
     ])
 }
 
-/// thread は Codex の会話の id（頼みの _meta から）。窓はこれを見て、その会話へ質問を送れると知る。
-fn call(dir: &Path, name: &str, args: &Value, known: &[&str], thread: Option<&str>) -> Value {
+/// Codex の会話の id。頼みの _meta に入っている（環境変数には入れない）。codex に渡すので、id の形のものだけ。
+fn thread(msg: &Value) -> Option<&str> {
+    msg["params"]["_meta"]["x-codex-turn-metadata"]["thread_id"].as_str().filter(|t| crate::is_id(t))
+}
+
+fn call(dir: &Path, name: &str, args: &Value, known: &[&str]) -> Value {
     let given = bare(args["session"].as_str().unwrap_or(""));
-    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), known).and_then(|sock| send(&sock, &json!({"tool": name, "args": args, "thread": thread}), Duration::from_secs(10)).map_err(|e| format!("diagwalk didn't answer: {e}")));
+    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), known).and_then(|sock| send(&sock, &json!({"tool": name, "args": args}), Duration::from_secs(10)).map_err(|e| format!("diagwalk didn't answer: {e}")));
     let (ok, text) = match done {
         Ok(r) => (r["ok"] == true, r["text"].as_str().unwrap_or_default().to_string()),
         Err(why) => (false, why),
@@ -232,9 +245,12 @@ mod tests {
     use super::*;
     use crate::link::{listen, tests::tmp};
 
+    /// Codex の会話の id の形。
+    const T: &str = "01a23ad6-8c5e-7281-a2ed-07b4244e5003";
+
     fn rpc(input: &str, dir: &Path, env: &[String]) -> Vec<Value> {
         let mut out = vec![];
-        run(input.as_bytes(), &mut out, dir, env).unwrap();
+        run(input.as_bytes(), &mut out, dir, env, None, "codex").unwrap();
         String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
@@ -252,12 +268,14 @@ mod tests {
 {"jsonrpc":"2.0","id":6,"method":"ping"}
 not json
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm","arguments":{}}}
-{"jsonrpc":"2.0","id":8,"result":{}}"#,
+{"jsonrpc":"2.0","id":8,"result":{}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"look","arguments":{},"_meta":{"x-codex-turn-metadata":{"thread_id":"--help"}}}}"#,
             &dir,
             &[],
         );
         let ids: Vec<&Value> = out.iter().map(|r| &r["id"]).collect();
-        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7)], "知らせと返事には返さない");
+        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7), &json!(9)], "知らせと返事には返さない");
+        assert!(!dir.join("relay").exists(), "Codex の会話の id（の形のもの）を知るまでは、中継の口を開かない");
         assert!(out.iter().all(|r| r["jsonrpc"] == "2.0"));
         let init = &out[0]["result"];
         assert_eq!((init["protocolVersion"].as_str(), &init["capabilities"], init["serverInfo"]["name"].as_str()), (Some("2025-06-18"), &json!({"tools": {}}), Some("diagwalk")));
@@ -281,7 +299,7 @@ not json
     fn the_window_of_this_conversation_is_chosen() {
         let dir = tmp("choose");
         let window = |name: &str, pid: u32, session: Option<&str>| listen(dir.join(name), json!({"pid": pid, "diagrams": [{"title": format!("図{pid}"), "session": session}]})).unwrap();
-        let one = window("1.sock", 11, Some("s1"));
+        let one = window("1.sock", 11, Some(T));
         let two = window("2.sock", 22, None);
         // 会話の中継の口（relay/ の中）は、窓ではない
         std::fs::create_dir_all(dir.join("relay")).unwrap();
@@ -296,24 +314,27 @@ not json
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(dir.join("3.sock").exists());
-        assert_eq!(choose(&dir, Some("s1"), &[]), Ok(dir.join("1.sock")));
+        assert_eq!(choose(&dir, Some(T), &[]), Ok(dir.join("1.sock")));
         assert!(!dir.join("3.sock").exists(), "応えないソケットは消す");
-        assert_eq!(choose(&dir, None, &["nobody", "s1"]), Ok(dir.join("1.sock")), "環境変数の id");
+        assert_eq!(choose(&dir, None, &["nobody", T]), Ok(dir.join("1.sock")), "環境変数の id");
         assert_eq!(choose(&dir, Some("22"), &[]), Ok(dir.join("2.sock")), "窓の pid でも選べる");
         let many = choose(&dir, Some("nobody"), &[]).unwrap_err();
-        assert!(many.contains("2 つ開いている") && many.contains("- pid 11: \"図11\" (session: s1)") && many.contains("- pid 22: \"図22\" (session: none)"), "{many}");
+        assert!(many.contains("2 つ開いている") && many.contains(&format!("- pid 11: \"図11\" (session: {T})")) && many.contains("- pid 22: \"図22\" (session: none)"), "{many}");
         // 置き換わらなかった ${...} は除いてから選ぶ
         assert_eq!((bare("s1${CODEX_THREAD_ID}"), bare("${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"), bare("a${b")), ("s1".into(), String::new(), "a${b".into()));
         let agent = {
             let dir = dir.clone();
-            std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"},"_meta":{"x-codex-turn-metadata":{"thread_id":"s1"}}}}"#, &dir, &[]))
+            std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"},"_meta":{"x-codex-turn-metadata":{"thread_id":"01a23ad6-8c5e-7281-a2ed-07b4244e5003"}}}}"#, &dir, &[]))
         };
         let ask = one.rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(ask.req["thread"], "s1", "Codex の会話の id を窓へ渡す");
+        // Codex の会話の id を知ったので、その会話への中継の口が開いている。窓へは id を渡さない
+        let mine = dir.join(format!("relay/{}.sock", std::process::id()));
+        assert_eq!((chat::find(&dir.join("relay"), T), ask.req.get("thread")), (Some(mine.clone()), None));
         ask.reply.send(json!({"ok": true, "text": "一の窓"})).unwrap();
         assert_eq!(agent.join().unwrap()[0]["result"]["content"][0]["text"], "一の窓");
+        assert!(!mine.exists(), "MCP サーバーが終わったら（Codex の会話が閉じたら）、口も消える");
         drop(one);
-        assert_eq!(choose(&dir, Some("s1"), &[]), Ok(dir.join("2.sock")), "1 つなら、それ");
+        assert_eq!(choose(&dir, Some(T), &[]), Ok(dir.join("2.sock")), "1 つなら、それ");
         drop(two);
         assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
         assert!(choose(&dir.join("nowhere"), None, &[]).is_err());

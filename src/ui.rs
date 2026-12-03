@@ -1105,7 +1105,7 @@ mod tests {
         let mut v = view();
         v.typing = Some((crate::view::deep(), String::new()));
         assert!(text(&screen(&mut v, 120, 36)).replace(' ', "").contains("tabふつうに"));
-        v.route = Some(crate::chat::Route::Codex("t".into()));
+        v.route = Some("relay.sock".into());
         let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
         assert!(s.contains("tab隣の会話"), "{s}");
         v.typing = Some((crate::view::chat(), "なに".into()));
