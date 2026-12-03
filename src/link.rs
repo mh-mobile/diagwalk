@@ -78,7 +78,7 @@ pub fn open(run: &Path, hello: Value) -> std::io::Result<Link> {
     listen(sock_in(run)?, hello, None)
 }
 
-/// Like open, and every request (hello too) must carry the key ("key"). The key is written first, to <pid>.key (0600)
+/// Like open, and every request (hello too) must carry the key ("key"). The key is written to <pid>.key (0600)
 /// beside the socket, where only the owner (the window) can read it.
 pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
     let sock = sock_in(run)?;
@@ -86,11 +86,13 @@ pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let _ = std::fs::remove_file(&path); // left by an earlier process with the same pid
+    // The key goes after the socket is bound: a window clearing away the dead socket of an earlier process with
+    // the same pid removes its key too, which would be this one's if written before (mcp::windows checks only the socket)
+    let link = listen(sock, hello, Some(key.clone()))?;
+    let _ = std::fs::remove_file(&path); // left by that earlier process
+    // On failure the link is dropped, which removes the socket and the key
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(key.as_bytes())?;
-    listen(sock, hello, Some(key)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&path); // no socket, no key left behind
-    })
+    Ok(link)
 }
 
 /// The key a keyed socket wants (from its .key file), if it has one.
@@ -283,10 +285,13 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     v.latest = Some(n);
     let name = talk::name(&v.d, place);
     v.say = if ja() { format!("会話からの答えが付いた：{name}") } else { format!("An answer from the conversation was added: {name}") };
-    // Saved at once, so a crash doesn't lose it
+    // Saved at once, so a crash doesn't lose it. If that fails, the main loop tries again (dirty)
     let saved = match finish::keep(v) {
         Ok(()) => String::new(),
-        Err(e) => format!(" It couldn't be saved yet ({e}); diagwalk tries again when it closes."),
+        Err(e) => {
+            v.dirty = true;
+            format!(" It couldn't be saved yet ({e}); diagwalk tries again shortly, and when it closes.")
+        }
     };
     let at = match place {
         Place::Whole => "the whole diagram".into(),
@@ -381,6 +386,8 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
             }
             let tag = if t.chat { " (from the conversation)" } else if t.deep { " (deep: read the code)" } else { "" };
             let a = match (&t.sent, t.done) {
+                // No answer came: a says why, which isn't an answer
+                _ if t.failed => format!("(failed: {})", t.a.replace('\n', " ")),
                 (_, true) => t.a.replace('\n', " "),
                 (Some(id), false) => format!("(sent to this conversation as {MARK} {id}; waiting for your answer)"),
                 (None, false) => "(waiting for the answer)".into(),
@@ -532,6 +539,28 @@ pub mod tests {
         assert!(!dir.join("1.sock").exists());
         dead(&dir.join("2.sock"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_keyed_link_writes_its_key_once_its_socket_is_new() {
+        let run = tmp("key").join("relay");
+        std::fs::create_dir_all(&run).unwrap();
+        // Left by an earlier process with this pid: a dead socket and its key
+        let sock = run.join(format!("{}.sock", std::process::id()));
+        drop(UnixListener::bind(&sock).unwrap());
+        std::fs::write(sock.with_extension("key"), "old").unwrap();
+        let link = open_keyed(&run, json!({"session": "s1"})).unwrap();
+        // A window that saw the dead socket removes it and its key only while the socket is still the dead one.
+        // A key written before the new socket could be removed that way, leaving the relay without one
+        let time = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert!(time(&sock.with_extension("key")) >= time(&sock), "the key is written after the socket is bound");
+        let key = key_of(&sock).unwrap();
+        assert_eq!((key.len(), std::fs::metadata(sock.with_extension("key")).unwrap().permissions().mode() & 0o777), (32, 0o600));
+        let hello = crate::mcp::send(&sock, &json!({"tool": "hello", "key": key}), Duration::from_secs(5)).unwrap();
+        assert_eq!(hello["session"], "s1");
+        drop(link);
+        assert!(!sock.exists() && !sock.with_extension("key").exists());
+        std::fs::remove_dir_all(run.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -709,6 +738,27 @@ pub mod tests {
             assert!(r["text"].as_str().unwrap().contains("deleted"), "{r}");
         }
         assert_eq!((views[0].talk.len(), views[1].talk.len(), views[0].talk[1].done), (2, 0, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_question_says_so_and_a_late_answer_still_fills_it() {
+        let dir = tmp("failed");
+        let mut views = [view()];
+        // No folder there, so saving fails
+        views[0].page = dir.join("gone/a.html");
+        // As reopened from the talk file: failed to send, why as its answer, and the id it was sent with
+        let why = "会話に送れなかった：会話が閉じている";
+        views[0].talk.push(Talk { done: true, failed: true, chat: true, sent: Some("0badf00d".into()), a: why.into(), ..Talk::new(Place::Node(1), None, None, "届いた？".into()) });
+        press(&mut views[0], "→");
+        let s = look(&views, 0, false);
+        assert!(s.contains(&format!("  Q (from the conversation): 届いた？\n  A: (failed: {why})\n")), "not shown as its answer\n{s}");
+        let (ok, said) = call(&mut views, "answer", json!({"question": "届いた？", "answer": "届いていた。", "id": "0badf00d"}));
+        assert!(ok && said.contains("couldn't be saved yet"), "{said}");
+        assert!(views[0].dirty, "the main loop tries to save it again");
+        let t = &views[0].talk;
+        assert_eq!((t.len(), t[0].a.as_str(), t[0].done, t[0].failed), (1, "届いていた。", true, false));
+        assert!(look(&views, 0, false).contains("  A: 届いていた。\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
