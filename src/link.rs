@@ -26,12 +26,17 @@ pub struct Ask {
 }
 
 /// 本体の返事を待つ長さ。
-const WAIT: Duration = Duration::from_secs(3);
+pub const WAIT: Duration = Duration::from_secs(3);
 
 impl Ask {
+    /// 糸が「手を離せない」と返す（その 0.5 秒前）までに、残っている時間。
+    pub fn left(&self) -> Duration {
+        (WAIT - Duration::from_millis(500)).saturating_sub(self.at.elapsed())
+    }
+
     /// 糸がもう「手を離せない」と返した（返しかけている）頼み。遅れて効かせると、エージェントのやり直しと二重になる
     pub fn late(&self) -> bool {
-        self.at.elapsed() > WAIT - Duration::from_millis(500)
+        self.left().is_zero()
     }
 }
 
@@ -63,10 +68,11 @@ pub fn listen(sock: PathBuf, hello: Value) -> std::io::Result<Link> {
     let _ = std::fs::remove_file(&sock); // 同じ pid で前に落ちた窓のもの
     let listener = UnixListener::bind(&sock)?;
     let (tx, rx) = channel();
-    // ponytail: つなぎは 1 本ずつ順に。どの頼みもすぐ終わる
+    // つなぎごとに糸を立てる。返事を待っている頼みがあっても、hello はすぐ返す
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
-            let _ = serve(s, &hello, &tx);
+            let (hello, tx) = (hello.clone(), tx.clone());
+            std::thread::spawn(move || serve(s, &hello, &tx));
         }
     });
     Ok(Link { sock, rx })
@@ -366,6 +372,18 @@ pub mod tests {
         d
     }
 
+    /// 落ちた口（ファイルだけ残っている）が、つなぐと断るようになるまで待つ。
+    /// ほかのテストが子を起こすと、exec までの間、子が口を持っていることがある。
+    pub fn dead(sock: &Path) {
+        for _ in 0..100 {
+            if UnixStream::connect(sock).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{} still accepts", sock.display());
+    }
+
     fn call(views: &mut [View], tool: &str, args: Value) -> (bool, String) {
         let r = answer(views, 0, false, &json!({"tool": tool, "args": args}));
         (r["ok"] == true, r["text"].as_str().unwrap().to_string())
@@ -490,6 +508,14 @@ pub mod tests {
         relay.rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
+    /// ? のあと tab 2 回で、会（隣の会話へ送る）になったのを確かめてから打つ。
+    /// なっていないまま Enter を押すと、ふつうの ? になって、本物のエージェントを起こしてしまう。
+    fn ask_chat(v: &mut View, keys: &str) {
+        press(v, "?\t\t");
+        assert_eq!(v.typing.as_ref().map(|t| t.0), Some(chat()), "{}", v.say);
+        press(v, keys);
+    }
+
     /// 送った結果を受け取るまで、listen を回す。
     fn settle(v: &mut View, until: impl Fn(&View) -> bool) {
         for _ in 0..500 {
@@ -511,7 +537,8 @@ pub mod tests {
         views[0].page = dir.join("a.html");
         (views[0].conversation, views[0].relays) = (Some("s1".into()), relays.clone());
         let relay = listen(relays.join("1.sock"), json!({"session": "s1"})).unwrap();
-        press(&mut views[0], "→?\t\tなぜ？\n");
+        press(&mut views[0], "→");
+        ask_chat(&mut views[0], "なぜ？\n");
         assert!(views[0].typing.is_none() && views[0].say.contains("隣の会話に送った"), "{}", views[0].say);
         let ask = told(&relay);
         let text = ask.req["text"].as_str().unwrap().to_string();
@@ -540,7 +567,7 @@ pub mod tests {
         assert_eq!((views[0].talk.len(), views[0].talk[0].a.as_str()), (1, "B が待つから。直した。"));
         views[0].talk[0].a = "B が待つから。".into();
         // id がなくても、同じ場所の同じ問いなら入れる。どちらでもなければ、新しく付ける
-        press(&mut views[0], "?\t\tどこ？\n");
+        ask_chat(&mut views[0], "どこ？\n");
         told(&relay).reply.send(json!({"ok": true})).unwrap();
         assert!(call(&mut views, "answer", json!({"question": "どこ？", "answer": "b.rs です。", "box": "b"})).0);
         assert!(call(&mut views, "answer", json!({"question": "どこ？", "answer": "二度目。", "box": "b", "id": "nobody"})).0);
@@ -549,7 +576,7 @@ pub mod tests {
         let saved = talk::load(&views[0].d, &serde_json::from_str(&std::fs::read_to_string(dir.join("a.talk.json")).unwrap()).unwrap());
         assert_eq!(saved.iter().map(|t| (t.place, t.q.as_str(), t.a.as_str(), t.chat)).collect::<Vec<_>>(), [(Place::Node(1), "なぜ？", "B が待つから。", true), (Place::Node(1), "どこ？", "b.rs です。", true), (Place::Node(1), "どこ？", "二度目。", true)]);
         // 送れなかったら、待つ印を消して、わけを言う
-        press(&mut views[0], "?\t\t届かない\n");
+        ask_chat(&mut views[0], "届かない\n");
         told(&relay).reply.send(json!({"ok": false, "text": "受信箱がない"})).unwrap();
         settle(&mut views[0], |v| v.talk[3].gone);
         assert!(views[0].say.contains("「届かない」を会話に送れなかった：受信箱がない"), "{}", views[0].say);
@@ -591,15 +618,39 @@ pub mod tests {
         assert!(look(&views, 0, false).contains("typing: a question about the selected place, to send to this conversation: \"なに\""));
         press(&mut views[0], "\n");
         settle(&mut views[0], |_| std::fs::read_to_string(&args).is_ok_and(|s| s.ends_with("なに\n")));
-        assert!(std::fs::read_to_string(&args).unwrap().starts_with(&format!("queue\n--thread\nt1\n--message\n{MARK} ")));
+        assert!(std::fs::read_to_string(&args).unwrap().starts_with(&format!("queue\n--thread=t1\n--message\n{MARK} ")));
         // 打っている間に会話が閉じたら、送らずに、送れなかったと言う
-        press(&mut views[0], "?\t\t閉じたあと");
+        ask_chat(&mut views[0], "閉じたあと");
         drop(relay);
         press(&mut views[0], "\n");
         settle(&mut views[0], |v| v.talk.last().is_some_and(|t| t.gone));
         assert!(views[0].say.contains("「閉じたあと」を会話に送れなかった：会話が閉じている"), "{}", views[0].say);
         assert!(!std::fs::read_to_string(&args).unwrap().contains("閉じたあと"), "閉じた会話には入れない");
         assert_eq!(tab(&mut views[0]), '?');
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_that_may_not_have_arrived_keeps_waiting_for_its_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("maybe");
+        // 終わらない codex
+        let codex = dir.join("codex");
+        std::fs::write(&codex, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut views = [view()];
+        views[0].page = dir.join("a.html");
+        (views[0].conversation, views[0].relays) = (Some("t1".into()), dir.join("run/relay"));
+        let _relay = crate::chat::relay(&dir.join("run"), "t1".into(), crate::chat::To::Codex(codex.display().to_string())).unwrap();
+        ask_chat(&mut views[0], "届いた？\n");
+        settle(&mut views[0], |v| !v.say.contains("隣の会話に送った"));
+        assert!(views[0].say.contains("「届いた？」が会話に届いたか分からない：codex queue が間に合わなかった"), "{}", views[0].say);
+        // 届いていれば答えが来るので、待つ印は残す（消してから届くと、やり直しと二重になる）
+        let t = &views[0].talk[0];
+        assert_eq!((t.gone, t.done, t.chat), (false, false, true));
+        let id = t.sent.clone().unwrap();
+        assert!(call(&mut views, "answer", json!({"question": "届いた？", "answer": "届いた。", "id": id})).0);
+        assert_eq!((views[0].talk.len(), views[0].talk[0].done), (1, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

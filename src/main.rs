@@ -101,9 +101,9 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// 会話の id（claude も codex も、36 字の 16 進とハイフン）。
+/// 会話の id（claude も codex も UUID の形：8-4-4-4-12 字の 16 進をハイフンでつなぐ）。codex の引数にもなるので、ほかの形は取らない。
 fn is_id(s: &str) -> bool {
-    s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    s.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && s.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
 }
 
 /// 図か。*.json で一緒に渡される、archify の控えとロック（.archify-delivery-lock.json などの隠しファイルも）、前の問答は外す。
@@ -484,6 +484,11 @@ mod tests {
         assert_eq!(parse(&format!("a.json --session {id}")).unwrap().session.as_deref(), Some(id));
         for bad in ["--session ${CLAUDE_SESSION_ID}", "--session", "--session ../../x"] {
             assert_eq!(parse(bad).unwrap().session, None, "{bad}");
+        }
+        // 36 字の 16 進とハイフンでも、UUID の形でなければ取らない（codex の引数になる）
+        assert!(is_id("01a23ad6-8c5e-7281-a2ed-07b4244e5003") && is_id(id));
+        for bad in ["-1a23ad6-8c5e-7281-a2ed-07b4244e5003", "------------------------------------", "01a23ad68-c5e-7281-a2ed-07b4244e5003", "01a23ad6-8c5e-7281-a2ed-07b4244e500g", "01a23ad6-8c5e-7281-a2ed-07b4244e5003-"] {
+            assert!(!is_id(bad), "{bad}");
         }
     }
 

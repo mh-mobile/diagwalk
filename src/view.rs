@@ -2,7 +2,7 @@
 
 use crate::ask::{Agent, Deep, ask, how};
 use crate::canvas::Canvas;
-use crate::chat::{self, MARK};
+use crate::chat::{self, MARK, Sent};
 use crate::code;
 use crate::graph::{self, Lit, Way};
 use crate::page;
@@ -122,7 +122,7 @@ pub struct View {
     /// 打ちはじめたときに見つけた、隣の会話の中継の口
     pub route: Option<PathBuf>,
     /// 隣の会話へ送っているもの：(問答, 結果)
-    sends: Vec<(usize, Receiver<Result<(), String>>)>,
+    sends: Vec<(usize, Receiver<Sent>)>,
 }
 
 /// 見ている所。エージェントが指す前のものを覚え、esc でそこへ戻す
@@ -289,15 +289,23 @@ impl View {
         for t in &mut self.talk {
             t.listen();
         }
-        // 隣の会話へ送れなかったら、待っている問いを消して、そう言う
+        // 隣の会話へ送れなかったら、待っている問いを消して、そう言う。届いたか分からなければ、待つ印は残す（届いていれば答えが付く）
         let (all, say) = (&mut self.talk, &mut self.say);
         self.sends.retain(|&(n, ref rx)| match rx.try_recv() {
-            Ok(Err(why)) => {
+            Ok(Sent::No(why)) => {
                 *say = if ja() { format!("「{}」を会話に送れなかった：{}", all[n].q, flat(&why)) } else { format!("Couldn't send \"{}\" to the conversation: {}", all[n].q, flat(&why)) };
                 talk::remove(all, n);
                 false
             }
-            Ok(Ok(())) | Err(TryRecvError::Disconnected) => false,
+            Ok(Sent::Maybe(why)) => {
+                *say = if ja() {
+                    format!("「{}」が会話に届いたか分からない：{}。届いていれば、答えがここに付く", all[n].q, flat(&why))
+                } else {
+                    format!("\"{}\" may not have arrived in the conversation: {}. If it did, the answer will show here", all[n].q, flat(&why))
+                };
+                false
+            }
+            Ok(Sent::Yes) | Err(TryRecvError::Disconnected) => false,
             Err(TryRecvError::Empty) => true,
         });
     }
@@ -783,7 +791,8 @@ impl View {
         let id = chat::id();
         let text = self.message(&q, &id, place, from, code.as_deref());
         let n = self.added(Talk { chat: true, sent: Some(id), ..Talk::new(place, from, code, q) });
-        self.sends.push((n, chat::send(route, text)));
+        // 覚えていた口が、いまも同じ会話のものか、口が確かめる
+        self.sends.push((n, chat::send(route, self.conversation.clone().unwrap_or_default(), text)));
         self.say = tr!("隣の会話に送った。答えは、ここにも付く", "Sent to the conversation. The answer will show here too").into();
     }
 

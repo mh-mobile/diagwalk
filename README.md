@@ -114,7 +114,18 @@ goes through Claude Code's inbox from the diagwalk MCP server, so it is delivere
 in bypass-permissions mode, where Claude Code holds messages from outside processes.
 In Codex the diagwalk MCP server sends it with `codex queue`, once the agent has called a
 diagwalk tool, and `@` is offered only while that conversation is open (Codex would run a
-message queued to a closed conversation the next time it is opened).
+message queued to a closed conversation the next time it is opened). If sending takes too
+long, diagwalk says the question may not have arrived and keeps waiting for its answer
+instead of dropping it.
+
+Codex starts MCP servers with only a few environment variables (`HOME`, `PATH`, `USER`,
+`SHELL`, `TMPDIR` and the like). If you run Codex with `CODEX_HOME`, or point diagwalk at
+another codex with `DIAGWALK_CODEX`, pass them when you register the server, or `codex
+queue` looks in `~/.codex`:
+
+```sh
+codex mcp add diagwalk --env CODEX_HOME="$CODEX_HOME" -- ~/diagwalk/target/release/diagwalk mcp
+```
 
 ## What leaves your machine
 

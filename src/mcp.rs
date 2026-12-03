@@ -7,6 +7,7 @@ use crate::link::{self, Link};
 use crate::text::ja;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,6 +35,10 @@ pub fn serve() -> std::io::Result<()> {
 /// relay は Claude Code の会話の中継の口（あれば）。なければ、頼みで Codex の会話の id を知ったときに、
 /// その会話へ codex queue で入れる口を開く。どちらも、標準入力が閉じて（会話が閉じて）ここを出るときに消える。
 pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String], mut relay: Option<Link>, codex: &str) -> std::io::Result<()> {
+    // Claude Code の口があれば、Codex の口は開かない（同じ名前なので、Claude Code の口を取ってしまう）
+    let claude = relay.is_some();
+    // 最初に知った Codex の会話の id
+    let mut first: Option<String> = None;
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -41,9 +46,17 @@ pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String]
         }
         let back = match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                // ponytail: 最初に知った会話だけ。Codex は会話ごとに MCP サーバーを起こすので、ほかの id は来ないはず（来ても、その窓に会が出ないだけ）
-                if let (None, Some(t)) = (&relay, thread(&msg)) {
-                    relay = chat::relay(dir, t.into(), To::Codex(codex.into())).ok();
+                if let Some(t) = thread(&msg).filter(|_| !claude) {
+                    match &first {
+                        None => {
+                            relay = chat::relay(dir, t.into(), To::Codex(codex.into())).ok();
+                            first = Some(t.into());
+                        }
+                        // ponytail: 別の会話の id も来た（1 つの MCP サーバーを会話どうしで分けている）。どれが開いているか分からないので、
+                        // 口を閉じて、もう開かない（閉じた会話へ会を出し続けないように）。会話ごとの口が要るなら、id ごとに開く
+                        Some(f) if f != t => drop(relay.take()),
+                        Some(_) => {}
+                    }
                 }
                 reply(&msg, dir, env)
             }
@@ -178,21 +191,29 @@ pub fn send(sock: &Path, req: &Value, wait: Duration) -> std::io::Result<Value> 
 /// 開いている窓と、その hello。新しいものから。応えないソケット（窓が落ちた）は消す。
 /// 見るのは dir の中の *.sock だけ（中継の口は relay/ の中なので、窓とは数えない）。
 pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
-    let mut socks: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+    // 名前のほかに、いつ作られたどのファイルか（同じ名前で開き直された口と分けるため）
+    let mut socks: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "sock"))
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            Some((m.modified().ok()?, m.ino(), p))
+        })
         .collect();
     socks.sort();
     let mut out = vec![];
-    for (_, p) in socks.into_iter().rev() {
+    for (at, ino, p) in socks.into_iter().rev() {
         match send(&p, &json!({"tool": "hello"}), wait) {
             Ok(hello) => out.push((p, hello)),
+            // 応えないのに、同じ名前で開き直されていたら（pid が使い回された）、それは消さない
+            // ponytail: 確かめてから消すまでの間に開き直されたものは、まだ消しうる（まれ）
             Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
-                let _ = std::fs::remove_file(&p);
+                if std::fs::metadata(&p).is_ok_and(|m| m.ino() == ino && m.modified().ok() == Some(at)) {
+                    let _ = std::fs::remove_file(&p);
+                }
             }
             Err(_) => {} // 忙しいだけかもしれない
         }
@@ -243,10 +264,13 @@ pub fn choose(dir: &Path, given: Option<&str>, known: &[&str]) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{listen, tests::tmp};
+    use crate::link::{listen, tests::{dead, tmp}};
 
     /// Codex の会話の id の形。
     const T: &str = "01a23ad6-8c5e-7281-a2ed-07b4244e5003";
+    /// もう 1 つの Codex の会話と、Claude Code の会話の id。
+    const U: &str = "01a23ad6-8c5e-7281-a2ed-07b4244e5004";
+    const C: &str = "3001a980-f25f-4182-beda-e82d8010abd5";
 
     fn rpc(input: &str, dir: &Path, env: &[String]) -> Vec<Value> {
         let mut out = vec![];
@@ -306,13 +330,7 @@ not json
         let _relay = listen(dir.join("relay/99.sock"), json!({"session": "s1"})).unwrap();
         // 落ちた窓のソケット：ファイルだけ残っている
         drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
-        // ほかのテストが git を起こすと、exec までの間、子が口を持っていることがある。閉じるまで待つ
-        for _ in 0..100 {
-            if UnixStream::connect(dir.join("3.sock")).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        dead(&dir.join("3.sock"));
         assert!(dir.join("3.sock").exists());
         assert_eq!(choose(&dir, Some(T), &[]), Ok(dir.join("1.sock")));
         assert!(!dir.join("3.sock").exists(), "応えないソケットは消す");
@@ -338,6 +356,46 @@ not json
         drop(two);
         assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
         assert!(choose(&dir.join("nowhere"), None, &[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// エージェントの頼み（Codex の会話の id 付き）を、窓の代わりで 1 つずつ受ける。受けたときに口が開いている会話を返す。
+    fn open_while_asked(dir: &Path, threads: &[&str], claude: Option<Link>) -> Vec<Vec<&'static str>> {
+        let window = listen(dir.join("1.sock"), json!({"pid": 11, "diagrams": []})).unwrap();
+        let input: Vec<String> = threads
+            .iter()
+            .map(|t| format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"look","arguments":{{}},"_meta":{{"x-codex-turn-metadata":{{"thread_id":"{t}"}}}}}}}}"#))
+            .collect();
+        let agent = {
+            let (dir, input) = (dir.to_path_buf(), input.join("\n"));
+            std::thread::spawn(move || run(input.as_bytes(), &mut Vec::new(), &dir, &[], claude, "codex").unwrap())
+        };
+        let seen = threads
+            .iter()
+            .map(|_| {
+                let ask = window.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let open = [C, T, U].into_iter().filter(|s| chat::find(&dir.join("relay"), s).is_some()).collect();
+                ask.reply.send(json!({"ok": true, "text": ""})).unwrap();
+                open
+            })
+            .collect();
+        agent.join().unwrap();
+        seen
+    }
+
+    #[test]
+    fn a_shared_mcp_server_closes_the_relay_once_another_codex_thread_shows_up() {
+        let dir = tmp("threads");
+        // どちらの会話が開いているか分からないので、閉じて、もう開かない（閉じた会話へ会を出し続けない）
+        assert_eq!(open_while_asked(&dir, &[T, T, U, T], None), [vec![T], vec![T], vec![], vec![]]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_codex_thread_doesnt_take_the_place_of_the_claude_code_relay() {
+        let dir = tmp("claude");
+        let claude = chat::relay(&dir, C.into(), To::Inbox(dir.join("inbox.sock"), None)).unwrap();
+        assert_eq!(open_while_asked(&dir, &[T, U], Some(claude)), [vec![C], vec![C]]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
