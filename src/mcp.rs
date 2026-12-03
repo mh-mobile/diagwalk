@@ -85,9 +85,9 @@ fn error(id: &Value, code: i32, message: String) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// Whether a message gets no reply: a notification (a method and no id) or a reply to us (no method).
+/// Whether a message gets no reply: a notification (a method and no id) or a reply to us (a result or an error).
 fn silent(msg: &Value) -> bool {
-    msg.is_object() && (msg["method"].is_null() || (msg["method"].is_string() && msg.get("id").is_none()))
+    msg.is_object() && (msg["method"].is_string() && msg.get("id").is_none() || msg.get("result").is_some() || msg.get("error").is_some())
 }
 
 /// The reply to one request. Notifications and replies to us get none.
@@ -515,18 +515,20 @@ not json
         let dir = tmp("bytes");
         let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"\xff\"}\n[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]\n5\n\"ping\"\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n";
         // A method that isn't a string (with an id, or without), a batch of only a notification and a reply (no reply
-        // at all), an empty batch
+        // at all), an empty batch, an id with no method or a null one
         let more = br#"{"jsonrpc":"2.0","id":4,"method":5}
 {"jsonrpc":"2.0","method":{}}
 [{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":9,"result":{}}]
 []
+{"jsonrpc":"2.0","id":5}
+{"jsonrpc":"2.0","id":6,"method":null}
 "#;
         let mut out = vec![];
         run(&[&input[..], more].concat()[..], &mut out, &dir, &[], None, "codex").unwrap();
         let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let got: Vec<(&Value, &Value)> = out.iter().map(|r| (&r["id"], &r["error"]["code"])).collect();
         let invalid = (&Value::Null, &json!(-32600));
-        assert_eq!(got, [(&Value::Null, &json!(-32700)), invalid, invalid, invalid, (&json!(3), &Value::Null), (&json!(4), &json!(-32600)), invalid, invalid]);
+        assert_eq!(got, [(&Value::Null, &json!(-32700)), invalid, invalid, invalid, (&json!(3), &Value::Null), (&json!(4), &json!(-32600)), invalid, invalid, (&json!(5), &json!(-32600)), (&json!(6), &json!(-32600))]);
         assert!(out[1]["error"]["message"].as_str().unwrap().contains("batch"));
         assert!(out[5]["error"]["message"].as_str().unwrap().contains("method"));
         std::fs::remove_dir_all(&dir).unwrap();
