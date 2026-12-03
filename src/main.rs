@@ -98,7 +98,7 @@ fn args(list: impl Iterator<Item = OsString>) -> Result<Args, String> {
             Some("--repo") => a.repo = Some(list.next_if(not_flag).ok_or(tr!("--repo の後に、リポジトリの場所が要る", "--repo needs the repository's path after it"))?.into()),
             Some("--session") => match list.next_if(not_flag) {
                 Some(id) if id.to_str().is_some_and(is_id) => a.session = id.into_string().ok(),
-                // 置き換わらなかった ${CLAUDE_SESSION_ID} などは捨てる（なくても開ける）。そう言う
+                // An unexpanded ${CLAUDE_SESSION_ID} and the like is dropped (it opens without one), and it says so
                 given => a.dropped.push(match given {
                     Some(v) if ja() => format!("--session の {} は会話の id ではないので、使わない", v.to_string_lossy()),
                     Some(v) => format!("--session {} isn't a conversation id, so it isn't used", v.to_string_lossy()),
