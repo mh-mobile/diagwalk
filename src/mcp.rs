@@ -121,7 +121,8 @@ pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
 }
 
 fn tools() -> Value {
-    let session = json!({"type": "string", "description": "This conversation's id (the --session diagwalk was opened with). Picks the window when several are open."});
+    let session = json!({"type": "string", "description": "This conversation's id (the --session diagwalk was opened with). Picks the window this conversation opened; a window opened by another conversation isn't used."});
+    let window = json!({"type": "string", "description": "The diagwalk window's process id (pid), e.g. \"12345\"; a [diagwalk] message gives it as window. Picks exactly that window, before session."});
     let read = json!({"readOnlyHint": true, "openWorldHint": false});
     let moves = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
     json!([
@@ -129,13 +130,13 @@ fn tools() -> Value {
             "name": "look",
             "description": "What the user is looking at right now in the diagwalk window beside this conversation: the diagram, the selected box or line, the mode (playing, upstream, route, view...), highlighted boxes, the code on screen with line numbers, whether they are typing a question, and the Q&A at that place. \
                             Call it when the user says \"this\", \"here\", or otherwise refers to what they see. Ids in the result work with show and answer.",
-            "inputSchema": {"type": "object", "properties": {"session": session}},
+            "inputSchema": {"type": "object", "properties": {"session": session, "window": window}},
             "annotations": read,
         },
         {
             "name": "diagram",
             "description": "Every box, line and view of the diagram open in diagwalk, and the code each box cites (path:line), with the ids that show and answer take.",
-            "inputSchema": {"type": "object", "properties": {"session": session}},
+            "inputSchema": {"type": "object", "properties": {"session": session, "window": window}},
             "annotations": read,
         },
         {
@@ -149,6 +150,7 @@ fn tools() -> Value {
                 "source": {"type": "integer", "minimum": 1, "description": "With box: open the code the box cites, at this source number"},
                 "note": {"type": "string", "description": "One short sentence shown with it, e.g. what to look at"},
                 "session": session,
+                "window": window,
             }},
             "annotations": moves,
         },
@@ -163,6 +165,7 @@ fn tools() -> Value {
                 "line": {"type": "string", "description": "Line id"},
                 "id": {"type": "string", "description": "When answering a [diagwalk] message: the id it gives. The answer then fills the question the user is waiting on."},
                 "session": session,
+                "window": window,
             }, "required": ["question", "answer"]},
             "annotations": moves,
         },
@@ -176,7 +179,14 @@ fn thread(msg: &Value) -> Option<&str> {
 
 fn call(dir: &Path, name: &str, args: &Value, known: &[&str]) -> Value {
     let given = bare(args["session"].as_str().unwrap_or(""));
-    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), known).and_then(|sock| send(&sock, &json!({"tool": name, "args": args}), Duration::from_secs(10)).map_err(|e| format!("diagwalk didn't answer: {e}")));
+    // The window's pid, as a string (what the [diagwalk] message gives) or a number
+    let window = match &args["window"] {
+        Value::Null => Ok(None),
+        w => w.as_u64().or_else(|| w.as_str().and_then(|s| s.trim().parse().ok())).map(Some).ok_or(format!("window is the diagwalk window's process id (a number), not {w}.")),
+    };
+    let done = window
+        .and_then(|window| choose(dir, window, Some(given.as_str()).filter(|s| !s.is_empty()), known))
+        .and_then(|sock| send(&sock, &json!({"tool": name, "args": args}), Duration::from_secs(10)).map_err(|e| format!("diagwalk didn't answer: {e}")));
     let (ok, text) = match done {
         Ok(r) => (r["ok"] == true, r["text"].as_str().unwrap_or_default().to_string()),
         Err(why) => (false, why),
@@ -281,18 +291,38 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
     out
 }
 
-/// 頼む窓。渡された session、なければ分かっている id（known）と同じ会話で開いた窓（窓の pid でもよい）。
-/// 合うものがなく、窓が 1 つならそれ。いくつもあれば、選び方を返す。
-pub fn choose(dir: &Path, given: Option<&str>, known: &[&str]) -> Result<PathBuf, String> {
+/// The window to ask. With window (its pid), exactly that one. Otherwise the window opened by the given session, or else
+/// by one of the known ids (a window's pid works as an id too). A given session that matches nothing never falls back
+/// to another window; when only known ids miss and one window is open, that one. Otherwise, how to pick.
+pub fn choose(dir: &Path, window: Option<u64>, given: Option<&str>, known: &[&str]) -> Result<PathBuf, String> {
     let all = windows(dir, HELLO);
+    let list = || -> String {
+        all.iter()
+            .map(|(_, w)| {
+                let list = w["diagrams"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let titles: Vec<String> = list.iter().map(|d| format!("\"{}\"", d["title"].as_str().unwrap_or(""))).collect();
+                let mut ids: Vec<&str> = list.iter().filter_map(|d| d["session"].as_str()).collect();
+                ids.dedup();
+                format!("- pid {}: {} (session: {})\n", w["pid"], titles.join(", "), if ids.is_empty() { "none".into() } else { ids.join(", ") })
+            })
+            .collect()
+    };
+    if let Some(pid) = window {
+        let sock = dir.join(format!("{pid}.sock"));
+        return match all.iter().find(|(p, _)| *p == sock) {
+            Some((p, _)) => Ok(p.clone()),
+            None if ja() => Err(format!("pid {pid} の diagwalk の窓は、もう開いていない。開いている窓：\n{}", list())),
+            None => Err(format!("The diagwalk window with pid {pid} isn't open any more. Open windows:\n{}", list())),
+        };
+    }
     let mine = |w: &Value, id: &str| w["pid"] == id.parse::<u64>().unwrap_or(0) || w["diagrams"].as_array().is_some_and(|d| d.iter().any(|d| d["session"] == id));
     for id in given.into_iter().chain(known.iter().copied()) {
         if let Some((p, _)) = all.iter().find(|(_, w)| mine(w, id)) {
             return Ok(p.clone());
         }
     }
-    match all.as_slice() {
-        [] => {
+    match (all.as_slice(), given) {
+        ([], _) => {
             let exe = std::env::current_exe().map_or("diagwalk".into(), |p| p.display().to_string());
             Err(if ja() {
                 format!("diagwalk が開いていない。/diagwalk で図を作って開くか、端末で {exe} <図.json> --session <この会話の id> と打つ")
@@ -300,24 +330,12 @@ pub fn choose(dir: &Path, given: Option<&str>, known: &[&str]) -> Result<PathBuf
                 format!("diagwalk isn't open. Make and open a diagram with /diagwalk, or run {exe} <diagram.json> --session <this conversation's id> in a terminal")
             })
         }
-        [(p, _)] => Ok(p.clone()),
-        _ => {
-            let list: String = all
-                .iter()
-                .map(|(_, w)| {
-                    let list = w["diagrams"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    let titles: Vec<String> = list.iter().map(|d| format!("\"{}\"", d["title"].as_str().unwrap_or(""))).collect();
-                    let mut ids: Vec<&str> = list.iter().filter_map(|d| d["session"].as_str()).collect();
-                    ids.dedup();
-                    format!("- pid {}: {} (session: {})\n", w["pid"], titles.join(", "), if ids.is_empty() { "none".into() } else { ids.join(", ") })
-                })
-                .collect();
-            Err(if ja() {
-                format!("diagwalk の窓が {} つ開いている。session に、この会話の id（なければ窓の pid）を渡して選ぶ：\n{list}", all.len())
-            } else {
-                format!("{} diagwalk windows are open. Pass session (this conversation's id, or the window's pid) to pick one:\n{list}", all.len())
-            })
-        }
+        // The one window open belongs to another conversation (or none): not used for this one
+        (_, Some(id)) if ja() => Err(format!("session「{id}」で開いた diagwalk の窓はない。開いている窓（使うなら window に pid を渡す）：\n{}", list())),
+        (_, Some(id)) => Err(format!("No diagwalk window was opened for session \"{id}\". Open windows (pass window = its pid to use one):\n{}", list())),
+        ([(p, _)], None) => Ok(p.clone()),
+        _ if ja() => Err(format!("diagwalk の窓が {} つ開いている。window に窓の pid（または session にこの会話の id）を渡して選ぶ：\n{}", all.len(), list())),
+        _ => Err(format!("{} diagwalk windows are open. Pass window (the window's pid) or session (this conversation's id) to pick one:\n{}", all.len(), list())),
     }
 }
 
@@ -368,6 +386,7 @@ not json
         assert_eq!(names, TOOLS);
         assert!(init["instructions"].as_str().unwrap().contains("[diagwalk]") && init["instructions"].as_str().unwrap().contains("Never use SendMessage"));
         assert_eq!(out[1]["result"]["tools"][3]["inputSchema"]["properties"]["id"]["type"], "string");
+        assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["properties"]["window"]["type"] == "string"));
         assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object" && t["description"].as_str().unwrap().len() > 40));
         assert_eq!(out[2]["error"]["code"], -32601);
         // 道具の失敗は、プロトコルの失敗ではなく isError
@@ -392,11 +411,18 @@ not json
         drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
         dead(&dir.join("3.sock"));
         assert!(dir.join("3.sock").exists());
-        assert_eq!(choose(&dir, Some(T), &[]), Ok(dir.join("1.sock")));
+        assert_eq!(choose(&dir, None, Some(T), &[]), Ok(dir.join("1.sock")));
         assert!(!dir.join("3.sock").exists(), "応えないソケットは消す");
-        assert_eq!(choose(&dir, None, &["nobody", T]), Ok(dir.join("1.sock")), "環境変数の id");
-        assert_eq!(choose(&dir, Some("22"), &[]), Ok(dir.join("2.sock")), "窓の pid でも選べる");
-        let many = choose(&dir, Some("nobody"), &[]).unwrap_err();
+        assert_eq!(choose(&dir, None, None, &["nobody", T]), Ok(dir.join("1.sock")), "環境変数の id");
+        assert_eq!(choose(&dir, None, Some("22"), &[]), Ok(dir.join("2.sock")), "窓の pid でも選べる");
+        // window (the pid in the socket's name) picks exactly that window, before session
+        assert_eq!(choose(&dir, Some(2), Some(T), &[]), Ok(dir.join("2.sock")));
+        let gone = choose(&dir, Some(3), Some(T), &[]).unwrap_err();
+        assert!(gone.contains("pid 3 の diagwalk の窓は、もう開いていない") && gone.contains("- pid 11:"), "{gone}");
+        // a session that matches no window doesn't take some other window
+        let other = choose(&dir, None, Some("nobody"), &[]).unwrap_err();
+        assert!(other.contains("session「nobody」で開いた diagwalk の窓はない") && other.contains("- pid 22:"), "{other}");
+        let many = choose(&dir, None, None, &[]).unwrap_err();
         assert!(many.contains("2 つ開いている") && many.contains(&format!("- pid 11: \"図11\" (session: {T})")) && many.contains("- pid 22: \"図22\" (session: none)"), "{many}");
         // 置き換わらなかった ${...} は除いてから選ぶ
         assert_eq!((bare("s1${CODEX_THREAD_ID}"), bare("${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"), bare("a${b")), ("s1".into(), String::new(), "a${b".into()));
@@ -411,11 +437,23 @@ not json
         ask.reply.send(json!({"ok": true, "text": "一の窓"})).unwrap();
         assert_eq!(agent.join().unwrap()[0]["result"]["content"][0]["text"], "一の窓");
         assert!(!mine.exists(), "MCP サーバーが終わったら（Codex の会話が閉じたら）、口も消える");
+        // window given as a string (as the [diagwalk] message puts it) wins over a session that names another window
+        let agent = {
+            let dir = dir.clone();
+            std::thread::spawn(move || rpc(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"answer","arguments":{{"window":" 2 ","session":"{T}"}}}}}}"#), &dir, &[]))
+        };
+        let ask = two.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        ask.reply.send(json!({"ok": true, "text": "二の窓"})).unwrap();
+        assert_eq!(agent.join().unwrap()[0]["result"]["content"][0]["text"], "二の窓");
+        let bad = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"window":"../1"}}}"#, &dir, &[]);
+        assert!(bad[0]["result"]["isError"] == true && bad[0]["result"]["content"][0]["text"].as_str().unwrap().contains("process id"), "{bad:?}");
         drop(one);
-        assert_eq!(choose(&dir, Some(T), &[]), Ok(dir.join("2.sock")), "1 つなら、それ");
+        // the one window left was opened by another conversation: not used when session is given, used when only known ids miss
+        assert!(choose(&dir, None, Some(T), &[]).is_err());
+        assert_eq!(choose(&dir, None, None, &[T]), Ok(dir.join("2.sock")), "1 つなら、それ");
         drop(two);
-        assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
-        assert!(choose(&dir.join("nowhere"), None, &[]).is_err());
+        assert!(choose(&dir, None, None, &[]).unwrap_err().contains("開いていない"));
+        assert!(choose(&dir.join("nowhere"), None, None, &[]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
