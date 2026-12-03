@@ -6,11 +6,11 @@ use crate::chat::{self, To};
 use crate::link::{self, Link};
 use crate::text::ja;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 話せる版。新しいものから。
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -180,12 +180,41 @@ fn bare(s: &str) -> String {
 
 /// 1 行送って、1 行受け取る。返事は wait まで待つ。
 pub fn send(sock: &Path, req: &Value, wait: Duration) -> std::io::Result<Value> {
-    let s = UnixStream::connect(sock)?;
-    s.set_read_timeout(Some(wait))?;
-    writeln!(&s, "{req}")?;
-    let mut line = String::new();
-    BufReader::new(&s).read_line(&mut line)?;
-    serde_json::from_str(&line).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+    exchange(&UnixStream::connect(sock)?, req, wait)
+}
+
+/// The longest reply taken from a window or a relay.
+const REPLY_MAX: usize = 1 << 20;
+
+/// Writes one line and reads one line back, within wait in all (a peer that drips bytes can't hold us)
+/// and at most REPLY_MAX bytes. A peer that closes first is UnexpectedEof.
+pub fn exchange(s: &UnixStream, req: &Value, wait: Duration) -> std::io::Result<Value> {
+    let end = Instant::now() + wait;
+    let mut w = s;
+    w.set_write_timeout(Some(wait))?;
+    writeln!(w, "{req}")?;
+    let (mut buf, mut chunk) = (Vec::new(), [0; 8192]);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        w.set_read_timeout(Some(left))?;
+        let n = match w.read(&mut chunk) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let start = buf.len();
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(i) = chunk[..n].iter().position(|&b| b == b'\n') {
+            return serde_json::from_slice(&buf[..start + i]).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e));
+        }
+        if buf.len() > REPLY_MAX {
+            return Err(std::io::Error::new(ErrorKind::InvalidData, "reply too long"));
+        }
+    }
 }
 
 /// 開いている窓と、その hello。新しいものから。応えないソケット（窓が落ちた）は消す。
@@ -356,6 +385,27 @@ not json
         drop(two);
         assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
         assert!(choose(&dir.join("nowhere"), None, &[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_drips_or_never_ends_is_cut_off() {
+        let dir = tmp("drip");
+        // drip: a byte every 20 ms (each read is quick, the reply never ends); flood: no newline at all
+        for (name, chunk, pause, kinds) in [("drip", 1, 20, [ErrorKind::TimedOut, ErrorKind::WouldBlock]), ("flood", 1 << 16, 0, [ErrorKind::InvalidData; 2])] {
+            let sock = dir.join(format!("{name}.sock"));
+            let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                while s.write_all(&vec![b'a'; chunk]).is_ok() {
+                    std::thread::sleep(Duration::from_millis(pause));
+                }
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(send(&sock, &json!({"tool": "hello"}), Duration::from_millis(500)).map_err(|e| e.kind())));
+            let got = rx.recv_timeout(Duration::from_secs(3)).expect("the read is bounded");
+            assert!(got.is_err_and(|k| kinds.contains(&k)), "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

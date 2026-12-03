@@ -80,17 +80,15 @@ fn post(sock: &Path, req: &Value) -> Sent {
         Err(e) => return Sent::No(e.to_string()),
     };
     // つないだあとの失敗は、口が受け取ったあとかもしれない。口は WAIT までに返すので、それより長く待つ
-    let mut line = String::new();
-    let got = s.set_read_timeout(Some(WAIT + Duration::from_secs(2))).and_then(|()| writeln!(&s, "{req}")).and_then(|()| BufReader::new(&s).read_line(&mut line));
-    match (got, serde_json::from_str::<Value>(&line)) {
-        (Ok(_), Ok(r)) if r["ok"] == true => Sent::Yes,
-        (Ok(_), Ok(r)) => {
+    match mcp::exchange(&s, req, WAIT + Duration::from_secs(2)) {
+        Ok(r) if r["ok"] == true => Sent::Yes,
+        Ok(r) => {
             let why = r["text"].as_str().unwrap_or_default().to_string();
             if r["maybe"] == true { Sent::Maybe(why) } else { Sent::No(why) }
         }
-        (Ok(_), Err(_)) => Sent::Maybe(tr!("中継が返事をせずに閉じた", "the relay closed without replying").into()),
-        (Err(e), _) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Sent::Maybe(tr!("中継から返事が来ない", "no reply from the relay").into()),
-        (Err(e), _) => Sent::Maybe(e.to_string()),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Sent::Maybe(tr!("中継が返事をせずに閉じた", "the relay closed without replying").into()),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Sent::Maybe(tr!("中継から返事が来ない", "no reply from the relay").into()),
+        Err(e) => Sent::Maybe(e.to_string()),
     }
 }
 
