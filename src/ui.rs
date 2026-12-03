@@ -728,7 +728,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         }
     }
     let m = v.mentioned();
-    if !m.is_empty() && !matches!(v.mode, Mode::Found(..)) {
+    if !m.is_empty() && v.named().is_none() {
         plain(&mut rows, String::new(), Look::Plain);
         plain(&mut rows, if ja() { format!("t 文を選ぶ   a 出てきた箱 {} 個", m.len()) } else { format!("t sentences   a boxes named: {}", m.len()) }, Look::Dim);
     }
@@ -763,7 +763,7 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         // The agent is pointing. With the code open there's no state row on top, so show it here too
         if let Some((_, note)) = &v.pointed {
             let (what, how) = v.state();
-            for (s, look) in [(what, Look::Mark), (note, Look::Bold), (how, Look::Dim)] {
+            for (s, look) in [(what.as_str(), Look::Mark), (note.as_str(), Look::Bold), (how, Look::Dim)] {
                 under.extend(wrap(s, r.width as usize).into_iter().filter(|l| !l.is_empty()).map(|l| (l, look)));
             }
         }
@@ -840,7 +840,10 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let lines = match &c.lines {
         Ok(l) => l,
         Err(why) => {
-            pen.write(r.x + 1, r.y + 2, r.width - 2, why, style(MARK, BG));
+            // Why is git's own words, often longer than a row
+            for (i, l) in wrap(why, r.width as usize - 2).iter().take(r.height.saturating_sub(2) as usize).enumerate() {
+                pen.write(r.x + 1, r.y + 2 + i as u16, r.width - 2, l, style(MARK, BG));
+            }
             return;
         }
     };
@@ -997,7 +1000,7 @@ mod tests {
                 for (w, h) in [(50, 14), (80, 24), (170, 50)] {
                     let s = text(&screen(&mut v, w, h)).replace(' ', "");
                     let (what, how) = v.state();
-                    assert!(s.contains(what) && s.contains(&how.replace(' ', "")), "{k} {w} {what}\n{s}");
+                    assert!(s.contains(&what) && s.contains(&how.replace(' ', "")), "{k} {w} {what}\n{s}");
                 }
             }
         }
@@ -1131,6 +1134,16 @@ mod tests {
         assert!(s.contains("a/b.rs:3") && s.contains("     3 line3") && s.contains("line8"), "{s}");
         v.code.as_mut().unwrap().lines = Err("ないものはない".into());
         assert!(text(&screen(&mut v, 120, 30)).contains("な い も の"));
+    }
+
+    #[test]
+    fn why_code_cant_be_read_is_shown_whole() {
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "src/components/settings/Panel.tsx".into(), line: 1, label: String::new() }]);
+        let why = "0123abcd で読めない：fatal: path 'src/components/settings/Panel.tsx' exists on disk, but not in '0123abcd'";
+        v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false });
+        let s = text(&screen(&mut v, 80, 24)).replace([' ', '\n'], "");
+        assert!(s.contains(&why.replace(' ', "")), "{s}");
     }
 
     #[test]

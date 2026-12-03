@@ -110,6 +110,8 @@ pub struct View {
     sure: Option<usize>,
     /// What the last x x deleted: esc as the very next key brings it back
     undo: Vec<usize>,
+    /// The boxes a lit up, with the place and mode they were lit at (they go out once either changes)
+    named: Option<(Place, Mode, Vec<usize>)>,
     /// The step last shown (n and b go on from it after looking at a box)
     shown: usize,
     pub help: bool,
@@ -138,6 +140,7 @@ pub struct View {
 #[derive(PartialEq, Debug)]
 pub struct Spot {
     at: usize,
+    shown: usize,
     mode: Mode,
     play: bool,
     clock: f64,
@@ -193,6 +196,7 @@ impl View {
             latest: None,
             sure: None,
             undo: vec![],
+            named: None,
             shown: 0,
             help: false,
             say: String::new(),
@@ -247,6 +251,9 @@ impl View {
 
     /// The boxes and lines to light up. None: all as normal.
     pub fn lit(&self) -> Option<Lit> {
+        if let Some(m) = self.named() {
+            return Some(graph::among(&self.d, m));
+        }
         Some(match &self.mode {
             Mode::Play => return None,
             Mode::Near => graph::near(&self.d, self.at),
@@ -410,6 +417,11 @@ impl View {
         (0..self.d.nodes.len()).filter(|&n| self.d.nodes[n].label.chars().count() > 1 && t.a.contains(&self.d.nodes[n].label)).collect()
     }
 
+    /// The boxes a lit up, while the place and mode are the ones they were lit at.
+    pub fn named(&self) -> Option<&[usize]> {
+        self.named.as_ref().filter(|n| n.0 == self.place() && n.1 == self.mode).map(|n| n.2.as_slice())
+    }
+
     /// Moves to a place that has questions.
     pub fn go_to(&mut self, place: Place) {
         (self.free, self.scroll, self.focus) = (false, 0, None);
@@ -494,7 +506,14 @@ impl View {
         }
     }
 
+    /// Something other than a key came in between (a click, the wheel, another tab, Q):
+    /// x x, and esc right after it, start over.
+    pub fn forget_x(&mut self) {
+        (self.sure, self.undo) = (None, vec![]);
+    }
+
     pub fn select(&mut self, owner: Owner) {
+        self.forget_x();
         self.free = false;
         match owner {
             Owner::Node(n) => {
@@ -542,6 +561,9 @@ impl View {
         if self.typing.is_none() {
             (self.from, self.resume) = (None, false);
         }
+        if self.named().is_none() {
+            self.named = None;
+        }
     }
 
     fn act(&mut self, k: KeyEvent) -> bool {
@@ -562,6 +584,10 @@ impl View {
             }
             (self.focus, self.dirty) = (Some((undo[0], 0)), true);
             self.say = tr!("消した問答を戻した", "The deleted question is back").into();
+            return true;
+        }
+        // esc puts out what a lit up (the answer and its pick stay)
+        if k.code == KeyCode::Esc && self.typing.is_none() && self.named.take().is_some() {
             return true;
         }
         // If the agent was pointing, esc goes to where it was before (the code and the Q&A pick as they were then)
@@ -646,7 +672,8 @@ impl View {
             }
             KeyCode::Char('a') => match self.mentioned() {
                 m if m.is_empty() => self.say = tr!("答えに、図の箱の名前が出てこない", "The answer names no box in the diagram").into(),
-                m => (self.at, self.mode, self.free) = (m[0], Mode::Found(m, tr!("答えに出てきた箱", "Boxes named in the answer")), false),
+                // Lit up where they are: the place stays, and its answer with it
+                m => self.named = Some((self.place(), self.mode.clone(), m)),
             },
             KeyCode::Char(c @ ('/' | '?')) => {
                 if c == '?' {
@@ -698,6 +725,7 @@ impl View {
 
     /// Scrolls the side panel by keys or the wheel. Q&A is counted from its end, so then the way turns round.
     pub fn scroll_panel(&mut self, by: isize) {
+        self.forget_x();
         let by = if self.items().is_empty() { by } else { -by };
         self.focus = None;
         self.scroll = self.scroll.saturating_add_signed(by);
@@ -990,10 +1018,21 @@ impl View {
     }
 
     /// The current state, and how to leave it.
-    pub fn state(&self) -> (&'static str, &'static str) {
-        if self.pointed.is_some() {
-            return (tr!("エージェントが指した", "The agent pointed here"), tr!("esc で元の所へ", "esc to go back"));
+    /// What esc does first goes first: put out what a lit up, then go back from where the agent pointed.
+    pub fn state(&self) -> (String, &'static str) {
+        let (what, how) = match self.named() {
+            Some(_) => (tr!("答えに出てきた箱", "Boxes named in the answer"), tr!("esc で戻す", "esc to undo")),
+            None => self.mode_state(),
+        };
+        let what = if self.whole { format!("{what}{}", tr!("・全体表示", ", zoomed out")) } else { what.into() };
+        if self.pointed.is_none() {
+            return (what, how);
         }
+        let how = if self.named().is_some() { how } else { tr!("esc で元の所へ", "esc to go back") };
+        (format!("{}{what}", tr!("エージェントが指した：", "The agent pointed here: ")), how)
+    }
+
+    fn mode_state(&self) -> (&'static str, &'static str) {
         let back = tr!("esc で全体へ", "esc to see it all");
         match (&self.mode, self.play) {
             (Mode::Play, true) => (tr!("再生中", "Playing"), tr!("space で止める", "space to pause")),
@@ -1014,6 +1053,7 @@ impl View {
     pub fn spot(&self) -> Spot {
         Spot {
             at: self.at,
+            shown: self.shown,
             mode: self.mode.clone(),
             play: self.play,
             clock: self.clock,
@@ -1029,7 +1069,7 @@ impl View {
     }
 
     fn put(&mut self, s: Spot) {
-        (self.at, self.mode, self.play, self.clock, self.zoom, self.whole) = (s.at, s.mode, s.play, s.clock, s.zoom, s.whole);
+        (self.at, self.shown, self.mode, self.play, self.clock, self.zoom, self.whole) = (s.at, s.shown, s.mode, s.play, s.clock, s.zoom, s.whole);
         (self.cam, self.aim, self.free, self.scroll, self.focus, self.code) = (s.cam, s.aim, s.free, s.scroll, s.focus, s.code);
     }
 
@@ -1060,6 +1100,7 @@ impl View {
 
     /// Came over from another diagram. If there's a box with the same name, the way it was picked carries over.
     pub fn come_from(&mut self, at: &str, mode: &Mode) {
+        self.forget_x();
         self.pointed = None;
         (self.clock, self.code, self.free, self.focus, self.scroll) = (0.0, None, false, None, 0);
         self.say.clear();
@@ -1609,7 +1650,7 @@ pub mod tests {
         press(&mut v, "t");
         assert_eq!(v.focus, Some((0, 1)));
         press(&mut v, "a");
-        assert!(matches!(v.mode, Mode::Found(..)), "the picked answer");
+        assert_eq!((v.named(), v.focus, v.at), (Some(&[0][..]), Some((0, 1)), 0), "the picked answer's boxes light up where they are");
     }
 
     #[test]
@@ -1859,7 +1900,7 @@ pub mod tests {
         // However many times it points in a row, one esc goes back to before the first pointing
         v.point(Target::Node(1), "ここ\u{1b}[31m\nを見る").unwrap();
         assert_eq!((v.at, v.mode.clone(), v.code.is_none(), v.free, v.pointed.as_ref().unwrap().1.as_str()), (1, Mode::Near, true, false, "ここ[31m を見る"));
-        assert_eq!(v.state().0, "エージェントが指した");
+        assert_eq!(v.state().0, "エージェントが指した：箱を見ている");
         v.point(Target::Edge(1), "").unwrap();
         assert_eq!(v.mode, Mode::Step(1));
         v.point(Target::Code(0, 0), "").unwrap();
@@ -2001,6 +2042,77 @@ pub mod tests {
         let mut v = view();
         v.talk.push(Talk { failed: true, ..said(Place::Whole, None, "q", "待ち受けに送れなかった。") });
         assert!(v.mentioned().is_empty());
+    }
+
+    #[test]
+    fn a_lights_up_the_boxes_named_and_keeps_the_answer_in_view() {
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "箱", "それは とても長い名前の、箱に入らない箱 に書く。二つめ。"));
+        press(&mut v, "]ta");
+        assert_eq!((v.place(), v.at, v.focus, v.named()), (Place::Node(0), 0, Some((0, 1)), Some(&[2][..])));
+        assert_eq!((v.lit().unwrap().0, v.state()), (BTreeSet::from([2]), ("答えに出てきた箱".to_string(), "esc で戻す")));
+        press(&mut v, "\x1b");
+        assert_eq!((v.named(), v.focus, v.mode.clone()), (None, Some((0, 1)), Mode::Near), "esc puts them out, the pick stays");
+        press(&mut v, "an");
+        assert!(v.named().is_none() && v.lit().is_some_and(|l| l.1 == BTreeSet::from([0])), "they go out when the place changes");
+        // After the agent pointed: esc puts out the boxes first, then goes back, and the state line says which
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        v.point(Target::Node(0), "").unwrap();
+        press(&mut v, "a");
+        assert_eq!(v.state(), ("エージェントが指した：答えに出てきた箱".to_string(), "esc で戻す"));
+        press(&mut v, "\x1b");
+        assert_eq!((v.named(), v.pointed.is_some(), v.state().1), (None, true, "esc で元の所へ"));
+        press(&mut v, "\x1b");
+        assert!(v.pointed.is_none());
+    }
+
+    #[test]
+    fn a_click_the_wheel_or_another_diagram_in_between_lets_x_x_and_its_undo_go() {
+        let deleted = || {
+            let mut v = view();
+            v.talk.push(said(Place::Whole, None, "一", "答え。"));
+            press(&mut v, "txx");
+            assert!(v.talk[0].gone);
+            v
+        };
+        let mut v = deleted();
+        v.select(Owner::Node(1));
+        press(&mut v, "\x1b");
+        assert!(v.talk[0].gone && v.mode == Mode::Play, "a click on a box");
+        let mut v = deleted();
+        v.scroll_panel(3);
+        press(&mut v, "\x1b");
+        assert!(v.talk[0].gone, "the wheel over the panel");
+        let mut v = deleted();
+        v.come_from("a", &Mode::Play);
+        press(&mut v, "\x1b");
+        assert!(v.talk[0].gone, "back from another diagram");
+        // What main.rs calls for the rest
+        let mut v = view();
+        v.talk.push(said(Place::Whole, None, "一", "答え。"));
+        press(&mut v, "tx");
+        v.forget_x();
+        press(&mut v, "x");
+        assert!(!v.talk[0].gone);
+    }
+
+    #[test]
+    fn n_goes_on_from_the_users_step_after_the_agent_pointed_elsewhere() {
+        let mut v = view();
+        press(&mut v, "n→");
+        v.point(Target::Edge(2), "").unwrap();
+        press(&mut v, "\x1bn");
+        assert_eq!(v.mode, Mode::Step(0));
+    }
+
+    #[test]
+    fn the_state_says_zoomed_out_and_what_the_agent_pointed_at() {
+        let mut v = view();
+        press(&mut v, "f");
+        assert_eq!(v.state().0, "再生中・全体表示");
+        v.point(Target::Edge(1), "").unwrap();
+        assert_eq!(v.state(), ("エージェントが指した：線を見ている・全体表示".to_string(), "esc で元の所へ"));
     }
 
     #[test]
