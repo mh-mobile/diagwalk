@@ -191,17 +191,26 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         v.say = w;
     }
     // 前に聞いたこと
-    if let Some(saved) = std::fs::read_to_string(v.page.with_extension("talk.json")).ok().and_then(|s| serde_json::from_str(&s).ok()) {
-        v.talk = talk::load(&v.d, &saved);
+    match finish::saved(&v.page.with_extension("talk.json")) {
+        Ok(list) => v.talk = talk::load(&v.d, &serde_json::Value::Array(list)),
+        Err(why) => {
+            eprintln!("{why}");
+            tell(&mut v.say, why);
+        }
     }
     Ok(v)
+}
+
+/// Adds a notice to what the screen says, keeping what is already there.
+fn tell(say: &mut String, what: String) {
+    *say = if say.is_empty() { what } else { format!("{say}  {what}") };
 }
 
 fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
-            eprintln!("{why}");
+            let _ = writeln!(std::io::stderr(), "{why}");
             ExitCode::FAILURE
         }
     }
@@ -234,9 +243,13 @@ fn start() -> Result<(), String> {
     if views.is_empty() {
         return Err(bad.join("\n"));
     }
+    // What was said on opening is printed again after quitting (the screen hides what went to stderr)
+    let mut notices: Vec<String> = views.iter().map(|v| v.say.clone()).filter(|s| !s.is_empty()).collect();
     if !bad.is_empty() {
         eprintln!("{}", bad.join("\n"));
-        views[0].say = if ja() { format!("開けなかった図が {} 枚ある（終わると理由が出る）", bad.len()) } else { format!("{} diagrams couldn't be opened (why is shown when you quit)", bad.len()) };
+        notices.extend(bad.iter().cloned());
+        let n = bad.len();
+        tell(&mut views[0].say, if ja() { format!("開けなかった図が {n} 枚ある（終わると理由が出る）") } else { format!("{n} diagrams couldn't be opened (why is shown when you quit)") });
     }
     if let Some(cols) = a.print {
         let mut out = stdout().lock();
@@ -261,25 +274,45 @@ fn start() -> Result<(), String> {
         }
     };
     let done = run(&mut views, link.as_ref().map(|l| &l.rx));
+    // Try every save; say at the end what couldn't be done
+    let mut failed: Vec<String> = vec![];
     for v in &mut views {
         for t in &mut v.talk {
             t.listen();
             t.asking = None; // 待っている claude を止める
         }
-        finish::keep(v).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") })?;
+        // A talk file that can't be read is moved aside on the first try (that is the notice); the second writes a new one
+        match finish::keep(v) {
+            Ok(()) => {}
+            Err(first) => match finish::keep(v) {
+                Ok(()) => notices.push(first.to_string()),
+                Err(e) => failed.push(if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") }),
+            },
+        }
     }
-    let draft = done.map_err(|e| if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") })?;
+    let draft = done.unwrap_or_else(|e| {
+        failed.push(if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") });
+        None
+    });
     // 開いて見ただけなら、前のまとめをそのまま残す
     let new = views.iter().zip(asked_before).any(|(v, n)| v.talk.len() > n || v.talk.iter().any(|t| t.gone));
-    if (new || draft.is_some())
-        && let Some(path) = finish::notes(&views, draft.as_deref()).map_err(|e| if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") })? {
-            let what = match draft {
-                Some(_) => tr!("まとめを書きました", "Wrote the summary"),
-                None => tr!("聞いたことを書きました", "Wrote what you asked"),
-            };
-            println!("{what}{}{}", tr!("：", ": "), path.display());
+    let mut wrote = None;
+    if new || draft.is_some() {
+        match finish::notes(&views, draft.as_deref()) {
+            Ok(path) => wrote = path,
+            Err(e) => failed.push(if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") }),
         }
-    Ok(())
+    }
+    // The terminal may be gone (closed pane, SIGHUP): never panic on printing
+    let mut err = std::io::stderr();
+    for n in &notices {
+        let _ = writeln!(err, "{n}");
+    }
+    if let Some(path) = wrote {
+        let what = if draft.is_some() { tr!("まとめを書きました", "Wrote the summary") } else { tr!("聞いたことを書きました", "Wrote what you asked") };
+        let _ = writeln!(stdout(), "{what}{}{}", tr!("：", ": "), path.display());
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
 }
 
 /// 罫線を全角で出す端末か。
@@ -587,6 +620,20 @@ mod tests {
         let v = load(&choose(&mut Args::default(), &home).unwrap()[0], None, None).unwrap();
         assert_eq!((v.repo, v.conversation.as_deref()), (Some(home.join("t/r")), Some(id)), "覚えたものは、引数なしでも読む");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_broken_talk_file_is_moved_aside_on_opening_and_the_user_is_told() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.html");
+        std::fs::write(&file, svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"))).unwrap();
+        std::fs::write(dir.join("x.talk.json"), "[{\"q\": 1").unwrap();
+        let v = load(&file, None, None).unwrap();
+        assert!(v.talk.is_empty() && v.say.contains("x.talk.json.bak"), "{}", v.say);
+        assert_eq!(std::fs::read_to_string(dir.join("x.talk.json.bak")).unwrap(), "[{\"q\": 1");
+        assert!(!dir.join("x.talk.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

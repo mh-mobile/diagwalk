@@ -115,18 +115,63 @@ pub fn notes(views: &[View], draft: Option<&str>) -> std::io::Result<Option<Path
         out += &format!("## {}\n\n{}", v.d.title, talk::markdown(&v.d, &v.talk));
     }
     let path = file.with_extension("notes.md");
-    std::fs::write(&path, out)?;
+    put(&path, &out)?;
     Ok(Some(path))
 }
 
+/// Writes through a temp file beside the target, then renames it over the target,
+/// so a crash or a full disk never leaves half a file behind.
+pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Moves a file aside to `<name>.bak` (`.bak.1`, `.bak.2`… when taken; rename would overwrite). Returns where it went.
+pub fn aside(path: &Path) -> std::io::Result<PathBuf> {
+    let to = (0..)
+        .map(|i| {
+            let mut s = path.as_os_str().to_owned();
+            s.push(if i == 0 { ".bak".to_string() } else { format!(".bak.{i}") });
+            PathBuf::from(s)
+        })
+        .find(|p| !p.exists())
+        .expect("some name is free");
+    std::fs::rename(path, &to)?;
+    Ok(to)
+}
+
+/// The questions in a talk file. A missing file holds none. A file that can't be read as a JSON list
+/// is never deleted or overwritten: it is moved aside, and Err says where (it is shown to the user).
+pub fn saved(path: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(if ja() { format!("{} を読めない（触らずに置いておく）：{e}", path.display()) } else { format!("can't read {} (left as it is): {e}", path.display()) }),
+    };
+    if let Ok(serde_json::Value::Array(list)) = serde_json::from_slice(&bytes) {
+        return Ok(list);
+    }
+    Err(match aside(path) {
+        Ok(to) => if ja() { format!("{} は問答として読めないので、{} に移した", path.display(), to.display()) } else { format!("{} couldn't be read as questions, so it was moved to {}", path.display(), to.display()) },
+        Err(e) => if ja() { format!("{} は問答として読めず、よけることもできない（触らずに置いておく）：{e}", path.display()) } else { format!("{} couldn't be read as questions, nor moved aside (left as it is): {e}", path.display()) },
+    })
+}
+
 /// 図ごとの問答を、次に開いたときのために残す。
+/// A talk file that can't be read is moved aside first and nothing is written this time (Err says so);
+/// the next call writes a new file.
 pub fn keep(v: &View) -> std::io::Result<()> {
     let path = v.page.with_extension("talk.json");
+    saved(&path).map_err(std::io::Error::other)?;
     let saved = talk::save(&v.d, &v.talk);
     if saved.as_array().is_some_and(Vec::is_empty) {
         return if path.exists() { std::fs::remove_file(path) } else { Ok(()) };
     }
-    std::fs::write(path, serde_json::to_string_pretty(&saved).unwrap_or_default())
+    put(&path, &serde_json::to_string_pretty(&saved).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -167,6 +212,31 @@ mod tests {
         v.talk[0].gone = true;
         keep(&v).unwrap();
         assert!(!dir.join("a.talk.json").exists(), "消した問答は残さない");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_talk_file_that_cant_be_read_is_moved_aside_never_deleted() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.talk.json");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        // Nothing asked and a broken file: keeping must not delete it
+        std::fs::write(&file, "{broken").unwrap();
+        let why = keep(&v).unwrap_err().to_string();
+        assert!(why.contains("a.talk.json.bak") && !file.exists(), "{why}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.talk.json.bak")).unwrap(), "{broken");
+        // A second broken file doesn't replace the first backup
+        std::fs::write(&file, "{\"not\": \"a list\"}").unwrap();
+        v.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
+        assert!(keep(&v).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("a.talk.json.bak")).unwrap(), "{broken");
+        assert_eq!(std::fs::read_to_string(dir.join("a.talk.json.bak.1")).unwrap(), "{\"not\": \"a list\"}");
+        // Then the questions are written to a new file, with no temp file left
+        keep(&v).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("答"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temp file left");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
