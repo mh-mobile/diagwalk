@@ -1,0 +1,35 @@
+#!/bin/sh
+# diagwalk を、エージェントが動いている窓の隣に開く（tmux、Rex、Ghostty）。
+# 開けなければ 1 で終わる。そのときは、打ってもらう 1 行を渡す。
+set -eu
+here=$(cd "$(dirname "$0")" && pwd -P)
+q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+line=$(q "$here/run")
+for a; do line="$line $(q "$a")"; done
+
+if [ -n "${TMUX:-}" ]; then
+    exec tmux split-window -h "$line"
+fi
+if [ -n "${REX_BLOCK:-}" ] && command -v rex >/dev/null 2>&1; then
+    exec rex split -b "$REX_BLOCK" --split=right -- "$here/run" "$@"
+fi
+if [ "${TERM_PROGRAM:-}" = ghostty ] && command -v osascript >/dev/null 2>&1; then
+    # エージェントの窓は、端末（tty）を持つ一番近い親で分かる
+    p=$$
+    while [ "$p" -gt 1 ]; do
+        t=$(ps -o tty= -p "$p" | tr -d ' ')
+        [ -n "$t" ] && [ "$t" != "??" ] && break
+        p=$(ps -o ppid= -p "$p" | tr -d ' ')
+    done
+    if [ "$p" -gt 1 ]; then
+        osascript - "/dev/$t" "$line" <<'EOF' >/dev/null && exit 0
+on run argv
+    tell application "Ghostty"
+        set t to first terminal whose tty is (item 1 of argv)
+        split t direction right with configuration {command:(item 2 of argv)}
+    end tell
+end run
+EOF
+    fi
+fi
+exit 1
