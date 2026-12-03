@@ -339,7 +339,7 @@ impl Canvas {
                     }
                 }
                 // 枠の名前や注記の字は消さない（「Agent Runtime」が「Agent Runti│e」になっていた）。粒は通る
-                if !matches!(self.get(y, x), Some(Cell { part: Part::Note, .. })) {
+                if !self.lettered(y, x) {
                     self.set(y, x, ch, owner, Part::Wire);
                 }
                 if track.last() != Some(&(y, x)) {
@@ -356,9 +356,16 @@ impl Canvas {
                 ((-1, 0), (0, -1)) | ((0, 1), (1, 0)) => '└',
                 _ => continue,
             };
-            self.set(w[1].1, w[1].0, turn, owner, Part::Wire);
+            if !self.lettered(w[1].1, w[1].0) {
+                self.set(w[1].1, w[1].0, turn, owner, Part::Wire);
+            }
         }
         self.tracks.push(track);
+    }
+
+    /// A letter of a note or a name: lines, their corners and heads go under it (the count "17" read "1┐").
+    fn lettered(&self, r: i32, c: i32) -> bool {
+        matches!(self.get(r, c), Some(Cell { part: Part::Note | Part::Name, .. }))
     }
 
     fn is_node(&self, r: i32, c: i32) -> bool {
@@ -380,7 +387,7 @@ impl Canvas {
             }
             (x, y) = (x - dx, y - dy);
         }
-        if !self.is_node(y, x) {
+        if !self.is_node(y, x) && !self.lettered(y, x) {
             let head = match (dx, dy) {
                 (1, 0) => '►',
                 (-1, 0) => '◄',
@@ -546,6 +553,16 @@ mod tests {
         let c = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0));
         assert!(c.text().join("\n").contains("Agent Runtime"), "{}", c.text().join("\n"));
         assert!(c.tracks[0].len() > 8, "粒は、字の上も通る：{}", c.tracks[0].len());
+    }
+
+    #[test]
+    fn a_corner_or_a_head_doesnt_write_over_a_note() {
+        let body = r#"<text x="300" y="104">17</text>"#.to_string() + &wire("e", "a", "b", "200,100;306,100;306,300", "") + &boxed("a", 40, 70, "A") + &boxed("b", 230, 300, "B");
+        let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
+        assert!(all.contains("17"), "{all}");
+        let body = r#"<text x="372" y="104">Res</text>"#.to_string() + &wire("e", "a", "b", "200,100;400,100", "") + &boxed("a", 40, 70, "A") + &boxed("b", 400, 70, "B");
+        let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
+        assert!(all.contains("Res"), "{all}");
     }
 
     #[test]
