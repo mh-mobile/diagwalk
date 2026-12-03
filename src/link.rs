@@ -15,6 +15,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -43,11 +45,16 @@ impl Ask {
 /// 待っている口。なくなるとき（終わる、落ちて巻き戻る）に、ソケットを消す。
 pub struct Link {
     sock: PathBuf,
+    stop: Arc<AtomicBool>,
     pub rx: Receiver<Ask>,
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        // Wake the accept loop so it ends: the listener closes and the threads serving it let go
+        // (a relay closed while its MCP server goes on, e.g. for a second Codex thread, held them until exit)
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = UnixStream::connect(&self.sock);
         let _ = std::fs::remove_file(&self.sock);
     }
 }
@@ -68,14 +75,19 @@ pub fn listen(sock: PathBuf, hello: Value) -> std::io::Result<Link> {
     let _ = std::fs::remove_file(&sock); // 同じ pid で前に落ちた窓のもの
     let listener = UnixListener::bind(&sock)?;
     let (tx, rx) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     // つなぎごとに糸を立てる。返事を待っている頼みがあっても、hello はすぐ返す
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             let (hello, tx) = (hello.clone(), tx.clone());
             std::thread::spawn(move || serve(s, &hello, &tx));
         }
     });
-    Ok(Link { sock, rx })
+    Ok(Link { sock, stop, rx })
 }
 
 fn serve(s: UnixStream, hello: &Value, tx: &Sender<Ask>) -> std::io::Result<()> {
@@ -450,6 +462,19 @@ pub mod tests {
         assert!(line.contains("手を離せない"), "{line}");
         // 本体が戻ってきても、もう効かせない（エージェントがやり直すと二重になる）
         assert!(link.rx.try_recv().unwrap().late());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_link_lets_go_of_its_listener() {
+        let dir = tmp("close");
+        let link = listen(dir.join("1.sock"), json!({})).unwrap();
+        // a second name for the same socket: it still connects as long as anyone listens
+        std::fs::hard_link(dir.join("1.sock"), dir.join("2.sock")).unwrap();
+        drop(UnixStream::connect(dir.join("2.sock")).unwrap());
+        drop(link);
+        assert!(!dir.join("1.sock").exists());
+        dead(&dir.join("2.sock"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
