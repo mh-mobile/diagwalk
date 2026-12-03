@@ -269,6 +269,8 @@ impl Canvas {
             rows.sort_by_key(|row| !row.iter().any(|t| t.label));
             rows.truncate(high);
             rows.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
+            // Say so at the end of the bottom border (a name's second line and class members just vanished)
+            self.set(s.bottom, s.right - 1, '…', owner, Part::Border);
         }
         // 行が余っていれば、長い言葉を折り返す
         let room = (s.right - s.left - 1).max(0) as usize;
@@ -518,6 +520,17 @@ mod tests {
         assert!((3.5..=8.0).contains(&per));
         let all = Canvas::new(&three(), (4.0, 14.0)).text().join("\n");
         assert!(all.contains("とても長い名前の、箱に入らない箱"), "{all}");
+    }
+
+    #[test]
+    fn a_box_says_when_rows_are_left_out() {
+        // A name in two lines, in a box with room for one
+        let b = boxed("a", 40, 40, "X").replace(r#"y="70" text-anchor="middle">X</text>"#, r#"text-anchor="middle"><tspan x="120" y="62">Transaction</tspan><tspan x="120" y="79">reconciliation</tspan></text>"#);
+        let d = read(&page(900, 400, &b)).unwrap();
+        let t = Canvas::new(&d, (9.0, 20.0)).text();
+        assert!(t.join("\n").contains("Transaction") && t.last().unwrap().ends_with("…┘"), "{t:?}");
+        let t = Canvas::new(&d, (9.0, 10.0)).text();
+        assert!(t.join("\n").contains("reconciliation") && !t.join("\n").contains('…'), "{t:?}");
     }
 
     #[test]
