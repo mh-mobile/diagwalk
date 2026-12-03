@@ -218,13 +218,17 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                             if let Some(y) = number(get("y")) {
                                 t.y = y + now.dy;
                             }
-                        } else if at.contains_key("dy") || at.contains_key("y") {
+                        } else if at.contains_key("dy") || at.contains_key("y") || at.contains_key("x") {
                             let mut next = t.clone();
                             next.s.clear();
+                            if let Some(x) = number(get("x")) {
+                                next.x = x + now.dx;
+                            }
                             let dy = get("dy");
                             next.y = match number(get("y")) {
                                 Some(y) => y + now.dy,
-                                None => t.y + numbers(dy).first().copied().unwrap_or(0.0) * if dy.contains("em") { t.size } else { 1.0 },
+                                // "1.2em" without "em": numbers() would read "1.2e" and fail
+                                None => t.y + numbers(&dy.replace("em", "")).first().copied().unwrap_or(0.0) * if dy.contains("em") { t.size } else { 1.0 },
                             };
                             keep(&mut d.texts, std::mem::replace(t, next));
                         } else if number(get("dx")).is_some_and(|dx| dx > 0.0) && !t.s.ends_with(' ') {
@@ -505,6 +509,15 @@ pub mod tests {
         let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + ui))).unwrap();
         assert!(d.lines.is_empty() && d.frames.is_empty(), "{:?}", d.lines);
         assert_eq!(d.texts.iter().filter(|t| t.owner == Owner::Back).map(|t| t.s.as_str()).collect::<Vec<_>>(), ["9"]);
+    }
+
+    #[test]
+    fn a_tspan_goes_to_its_own_x_and_em_is_the_font_size() {
+        let texts = r#"<text x="100" y="300"><tspan x="100" y="300">left</tspan><tspan x="600" y="300">right</tspan></text>
+            <text x="100" y="350">a<tspan x="300">b</tspan></text><text x="20" y="200" font-size="10">上<tspan x="20" dy="1.5em">下</tspan></text>"#;
+        let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + texts))).unwrap();
+        let at = |s: &str| d.texts.iter().find(|t| t.s == s).map(|t| (t.x, t.y));
+        assert_eq!([at("left"), at("right"), at("a"), at("b"), at("下")], [(100.0, 300.0), (600.0, 300.0), (100.0, 350.0), (300.0, 350.0), (20.0, 215.0)].map(Some));
     }
 
     #[test]
