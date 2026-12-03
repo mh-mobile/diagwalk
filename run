@@ -6,7 +6,7 @@ bin="$here/target/release/diagwalk"
 # 隣に開いた窓（Ghostty、Rex）は、シェルの設定を読まないので、rustup の置き場所を足す
 PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 if command -v rustup >/dev/null 2>&1; then
-    cargo="rustup run 1.95.0 cargo"
+    cargo="rustup run --install 1.95.0 cargo"  # 入っていなければ入れる
 elif command -v cargo >/dev/null 2>&1; then
     cargo=cargo
 elif [ -x "$bin" ]; then
