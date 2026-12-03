@@ -123,6 +123,8 @@ pub struct View {
     pub route: Option<PathBuf>,
     /// 隣の会話へ送っているもの：(問答, 結果)
     sends: Vec<(usize, Receiver<Sent>)>,
+    /// The questions changed (an answer came, one was deleted): save them soon
+    pub dirty: bool,
 }
 
 /// 見ている所。エージェントが指す前のものを覚え、esc でそこへ戻す
@@ -194,6 +196,7 @@ impl View {
             relays: PathBuf::new(),
             route: None,
             sends: vec![],
+            dirty: false,
         }
     }
 
@@ -287,7 +290,9 @@ impl View {
     /// 答えの続きを受け取る。
     pub fn listen(&mut self) {
         for t in &mut self.talk {
+            let was = t.done;
             t.listen();
+            self.dirty |= t.done && !was;
         }
         // 隣の会話へ送れなかったら、待っている問いを消して、そう言う。届いたか分からなければ、待つ印は残す（届いていれば答えが付く）
         let (all, say) = (&mut self.talk, &mut self.say);
@@ -383,6 +388,7 @@ impl View {
             KeyCode::Enter | KeyCode::Char('?') => self.type_question(Some((f.0, f.1.saturating_sub(1)))),
             KeyCode::Char('x') if sure => {
                 talk::remove(&mut self.talk, f.0);
+                self.dirty = true;
                 self.focus = None;
                 self.focus = self.items().first().copied();
             }

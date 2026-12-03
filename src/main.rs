@@ -23,6 +23,7 @@ use ratatui::layout::Position;
 use std::io::{IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use text::ja;
@@ -281,13 +282,10 @@ fn start() -> Result<(), String> {
             t.listen();
             t.asking = None; // 待っている claude を止める
         }
-        // A talk file that can't be read is moved aside on the first try (that is the notice); the second writes a new one
-        match finish::keep(v) {
-            Ok(()) => {}
-            Err(first) => match finish::keep(v) {
-                Ok(()) => notices.push(first.to_string()),
-                Err(e) => failed.push(if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") }),
-            },
+        match save(v) {
+            Ok(None) => {}
+            Ok(Some(notice)) => notices.push(notice),
+            Err(e) => failed.push(e),
         }
     }
     let draft = done.unwrap_or_else(|e| {
@@ -321,8 +319,58 @@ fn plain() -> bool {
     cursor::position().is_ok_and(|p| p.0 > 1)
 }
 
+/// Saves a view's questions. A talk file that can't be read is moved aside on the first try (Ok(Some) says so),
+/// and the second try writes a new one.
+fn save(v: &View) -> Result<Option<String>, String> {
+    match finish::keep(v) {
+        Ok(()) => Ok(None),
+        Err(first) => finish::keep(v).map(|()| Some(first.to_string())).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") }),
+    }
+}
+
+/// Takes in what came (answers, sends), and saves the questions of a view that changed,
+/// so a closed pane or a crash loses nothing that was already answered.
+fn catch_up(views: &mut [View]) {
+    for v in views.iter_mut() {
+        v.listen();
+        if std::mem::take(&mut v.dirty) {
+            match save(v) {
+                Ok(None) => {}
+                Ok(Some(say)) | Err(say) => v.say = say,
+            }
+        }
+    }
+}
+
+/// Set when the pane is closed (SIGHUP) or diagwalk is told to stop (SIGTERM): it then quits like q.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+/// Quit like q on SIGHUP and SIGTERM (1 and 15 on macOS and Linux): save the questions, put the terminal back.
+fn catch_stop() {
+    // SAFETY: the handler only stores to an atomic, which is allowed in a signal handler
+    unsafe {
+        signal(1, stop);
+        signal(15, stop);
+    }
+}
+
 fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     let mut term = ratatui::try_init()?;
+    // ratatui's panic hook puts the screen back; also stop taking the mouse and pastes
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = reach(false);
+        hook(info);
+    }));
+    catch_stop();
     let plain = plain();
     let done = reach(true).and_then(|()| term.clear()).and_then(|()| show(&mut term, views, plain, asks));
     let _ = reach(false);
@@ -358,6 +406,9 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
     let (mut at, mut last) = (0, Instant::now());
     let mut finish: Option<Finish> = None;
     loop {
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
         term.draw(|f| {
             ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut());
@@ -429,9 +480,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().min(0.1);
         last = now;
-        for v in views.iter_mut() {
-            v.listen();
-        }
+        catch_up(views);
         if let Some(f) = &mut finish {
             f.listen();
         }
@@ -620,6 +669,49 @@ mod tests {
         let v = load(&choose(&mut Args::default(), &home).unwrap()[0], None, None).unwrap();
         assert_eq!((v.repo, v.conversation.as_deref()), (Some(home.join("t/r")), Some(id)), "覚えたものは、引数なしでも読む");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_answer_is_saved_when_it_comes_and_a_deletion_when_it_is_made() {
+        use crate::ask::{Piece, given};
+        let dir = std::env::temp_dir().join(format!("diagwalk-soon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut views = [view::tests::view()];
+        views[0].page = dir.join("a.html");
+        let mut t = talk::Talk::new(talk::Place::Node(0), None, None, "問".into());
+        t.asking = Some(given(vec![Piece::Text("答え。".into())]));
+        views[0].talk.push(t);
+        catch_up(&mut views);
+        assert!(!dir.join("a.talk.json").exists(), "not while it is still coming");
+        views[0].talk[0].asking = Some(given(vec![Piece::Done]));
+        catch_up(&mut views);
+        assert!(std::fs::read_to_string(dir.join("a.talk.json")).unwrap().contains("答え。"));
+        view::tests::press(&mut views[0], "]txx");
+        assert!(views[0].talk[0].gone);
+        catch_up(&mut views);
+        assert!(!dir.join("a.talk.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sighup_and_sigterm_ask_to_quit_instead_of_killing() {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        catch_stop();
+        for sig in [1, 15] {
+            STOP.store(false, Ordering::Relaxed);
+            // SAFETY: signals this test process, whose handler only sets STOP
+            assert_eq!(unsafe { kill(std::process::id() as i32, sig) }, 0);
+            for _ in 0..100 {
+                if STOP.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(STOP.load(Ordering::Relaxed), "{sig}");
+        }
+        STOP.store(false, Ordering::Relaxed);
     }
 
     #[test]

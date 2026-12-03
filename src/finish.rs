@@ -166,12 +166,13 @@ pub fn saved(path: &Path) -> Result<Vec<serde_json::Value>, String> {
 /// the next call writes a new file.
 pub fn keep(v: &View) -> std::io::Result<()> {
     let path = v.page.with_extension("talk.json");
-    saved(&path).map_err(std::io::Error::other)?;
-    let saved = talk::save(&v.d, &v.talk);
-    if saved.as_array().is_some_and(Vec::is_empty) {
+    let disk = saved(&path).map_err(std::io::Error::other)?;
+    // ponytail: no lock between reading and writing; two windows saving in the same instant can lose one save (the next save puts it back)
+    let list = talk::merge(&v.d, &v.talk, &disk);
+    if list.is_empty() {
         return if path.exists() { std::fs::remove_file(path) } else { Ok(()) };
     }
-    put(&path, &serde_json::to_string_pretty(&saved).unwrap_or_default())
+    put(&path, &serde_json::to_string_pretty(&serde_json::Value::Array(list)).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -212,6 +213,41 @@ mod tests {
         v.talk[0].gone = true;
         keep(&v).unwrap();
         assert!(!dir.join("a.talk.json").exists(), "消した問答は残さない");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_saving_to_one_file_keep_each_others_answers_and_deletions() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut a, mut b) = (view(), view());
+        (a.page, b.page) = (dir.join("a.html"), dir.join("a.html"));
+        let ask = |v: &mut View, q: &str, parent: Option<(usize, usize)>| v.talk.push(Talk { a: format!("{q}の答え。"), done: true, ..Talk::new(Place::Node(0), parent, None, q.into()) });
+        let on_disk = |v: &View| -> Vec<String> { talk::load(&v.d, &serde_json::Value::Array(saved(&v.page.with_extension("talk.json")).unwrap())).iter().map(|t| t.q.clone()).collect() };
+        ask(&mut a, "a1", None);
+        keep(&a).unwrap();
+        // b opens the diagram after a's first answer
+        b.talk = talk::load(&b.d, &serde_json::Value::Array(saved(&dir.join("a.talk.json")).unwrap()));
+        ask(&mut b, "b1", None);
+        ask(&mut b, "b1の枝", Some((1, 1)));
+        keep(&b).unwrap();
+        ask(&mut a, "a2", None);
+        keep(&a).unwrap();
+        assert_eq!(on_disk(&a), ["a1", "b1", "b1の枝", "a2"], "each keeps the other's answers");
+        let back = talk::load(&a.d, &serde_json::Value::Array(saved(&dir.join("a.talk.json")).unwrap()));
+        assert_eq!(back[2].parent, Some((1, 1)), "a branch still hangs from its answer");
+        // a deletes a1; b still shows it, and must not put it back
+        talk::remove(&mut a.talk, 0);
+        keep(&a).unwrap();
+        ask(&mut b, "b2", None);
+        keep(&b).unwrap();
+        keep(&b).unwrap();
+        assert_eq!(on_disk(&b), ["b1", "b1の枝", "a2", "b2"]);
+        // b deletes b1 with its branch; a never saw them, and keeps the rest
+        talk::remove(&mut b.talk, 1);
+        keep(&b).unwrap();
+        keep(&a).unwrap();
+        assert_eq!(on_disk(&a), ["a2", "b2"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

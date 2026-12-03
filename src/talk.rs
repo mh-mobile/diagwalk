@@ -5,6 +5,8 @@ use crate::svg::Diagram;
 use crate::text::{clean, flat, ja};
 use crate::tr;
 use serde_json::{Value, json};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 /// 一度に待つ答えの数。
 pub const AT_ONCE: usize = 4;
@@ -36,11 +38,15 @@ pub struct Talk {
     pub chat: bool,
     /// 隣の会話に送った文の id。答え（MCP の answer）が来るまでは、待っている
     pub sent: Option<String>,
+    /// Stays the same across saves and windows; the talk file is merged by it
+    pub id: String,
+    /// Was in the talk file when this window last read or wrote it (gone from it since = deleted in another window)
+    pub stored: Cell<bool>,
 }
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None, id: new_id(), stored: Cell::new(false) }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -200,31 +206,96 @@ pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
     out
 }
 
+/// An id no other item gets, in this window or another (time, pid and a counter).
+fn new_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{nanos:x}-{:x}-{:x}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The id of the n-th saved item. Files from before ids had none: the place in the file stands in,
+/// the same in every window that reads that file.
+fn saved_id(v: &Value, n: usize) -> String {
+    v["id"].as_str().map_or_else(|| format!("old-{n}"), String::from)
+}
+
+/// The parent of the n-th saved item as (id, sentence). Files from before ids point by place in the list.
+fn saved_parent(list: &[Value], n: usize) -> Option<(String, usize)> {
+    let p = list[n]["parent"].as_array()?;
+    let s = p.get(1)?.as_u64()? as usize;
+    match p.first()? {
+        Value::String(id) => Some((id.clone(), s)),
+        k => k.as_u64().map(|k| k as usize).filter(|&k| k < n).map(|k| (saved_id(&list[k], k), s)),
+    }
+}
+
 /// 次に開いたときのために。場所は名前で覚える（番号は、図を直すと変わる）。
 pub fn save(d: &Diagram, all: &[Talk]) -> Value {
-    let kept: Vec<usize> = (0..all.len()).filter(|&i| !all[i].gone && all[i].done).collect();
-    let new = |old: usize| kept.iter().position(|&k| k == old);
-    let list: Vec<Value> = kept
-        .iter()
-        .map(|&i| {
+    let kept = |i: usize| !all[i].gone && all[i].done;
+    let list: Vec<Value> = (0..all.len())
+        .filter(|&i| kept(i))
+        .map(|i| {
             let t = &all[i];
             let place = match t.place {
                 Place::Whole => json!({}),
                 Place::Node(n) => json!({"node": d.nodes[n].id}),
                 Place::Edge(n) => json!({"edge": d.edges[n].key}),
             };
-            let parent = t.parent.and_then(|(p, s)| Some(json!([new(p)?, s])));
-            json!({"place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "q": t.q, "a": t.a})
+            let parent = t.parent.filter(|p| kept(p.0)).map(|(p, s)| json!([all[p].id, s]));
+            json!({"id": t.id, "place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "q": t.q, "a": t.a})
         })
         .collect();
     Value::Array(list)
+}
+
+/// What to write to a talk file that now holds `disk` (another window may have written it since):
+/// its items stay in their order, this window's deletions are taken out (with what grew from them),
+/// this window's items replace theirs and new ones go at the end. An item this window wrote or read
+/// before but the file no longer has was deleted in another window, and isn't put back.
+pub fn merge(d: &Diagram, all: &[Talk], disk: &[Value]) -> Vec<Value> {
+    let mut mine: HashMap<String, Value> = HashMap::new();
+    let mut order = vec![];
+    for v in save(d, all).as_array().into_iter().flatten() {
+        order.push(saved_id(v, 0));
+        mine.insert(saved_id(v, 0), v.clone());
+    }
+    let gone: HashSet<&str> = all.iter().filter(|t| t.gone).map(|t| t.id.as_str()).collect();
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for n in 0..disk.len() {
+        let (id, parent) = (saved_id(&disk[n], n), saved_parent(disk, n));
+        if gone.contains(id.as_str()) || parent.as_ref().is_some_and(|p| dropped.contains(&p.0)) {
+            dropped.insert(id);
+            continue;
+        }
+        let mut v = mine.remove(&id).unwrap_or_else(|| disk[n].clone());
+        // Write the old form in the new one: an id, and the parent by id
+        v["id"] = json!(id);
+        v["parent"] = parent.map_or(Value::Null, |(p, s)| json!([p, s]));
+        out.push(v);
+    }
+    let stored: HashSet<&str> = all.iter().filter(|t| t.stored.get()).map(|t| t.id.as_str()).collect();
+    for id in order {
+        if let Some(v) = mine.remove(&id) {
+            let parent = v["parent"][0].as_str().unwrap_or("");
+            if !stored.contains(id.as_str()) && !dropped.contains(parent) {
+                out.push(v);
+            }
+        }
+    }
+    let written: HashSet<String> = out.iter().enumerate().map(|(n, v)| saved_id(v, n)).collect();
+    for t in all {
+        // A deleted item that comes back (undo) is new again; one skipped above stays known
+        t.stored.set(written.contains(&t.id) || (t.stored.get() && !t.gone));
+    }
+    out
 }
 
 pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
     let list = saved.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let text = |v: &Value| v.as_str().map(clean);
     let mut out: Vec<Talk> = vec![];
-    for v in list {
+    for (n, v) in list.iter().enumerate() {
         let at = &v["place"];
         let place = if let Some(id) = at["node"].as_str() {
             d.nodes.iter().position(|n| n.id == id).map(Place::Node)
@@ -234,9 +305,11 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
             Some(Place::Whole)
         };
         // 図から消えた場所の問答は、全体に付ける
-        let parent = v["parent"].as_array().and_then(|p| Some((p.first()?.as_u64()? as usize, p.get(1)?.as_u64()? as usize))).filter(|p| p.0 < out.len());
+        let parent = saved_parent(list, n).and_then(|(id, s)| Some((out.iter().position(|t| t.id == id)?, s)));
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
-        out.push(Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) });
+        let t = Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, id: saved_id(v, n), ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) };
+        t.stored.set(true);
+        out.push(t);
     }
     out
 }
