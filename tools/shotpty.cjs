@@ -1,4 +1,4 @@
-// shotpty.cjs log.json prefix t1,t2,...  → その時刻までを xterm.js に流して画像にする
+// shotpty.cjs log.json prefix t1,t2,...  → feeds xterm.js up to each time and saves an image
 // Needs, installed at the repository root and run from there (node_modules/... is read from the current directory):
 //   npm i --no-save playwright @xterm/xterm @xterm/addon-unicode11 && npx playwright install chromium
 //   node tools/shotpty.cjs out.json shot 1,2.5

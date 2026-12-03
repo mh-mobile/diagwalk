@@ -1,17 +1,17 @@
-// 本物の pty で動かし、届いた順のバイト列を、時刻つきで残す（pty は macOS の script(1) に借りる）。
-// node ptyrun.cjs out.json TERM cols rows keys(JSON: [[秒, 文字]...]) 合計秒 -- cmd...
+// Runs in a real pty and records the bytes in the order they arrive, with times (the pty is borrowed from macOS script(1)).
+// node ptyrun.cjs out.json TERM cols rows keys(JSON: [[secs, text]...]) total-secs -- cmd...
 const { spawn } = require('child_process');
 const fs = require('fs');
 const [out, term, cols, rows, keysJson, total, dashes, ...cmd] = process.argv.slice(2);
 if (dashes !== '--' || !cmd.length) { console.error('usage: ptyrun.cjs out.json TERM cols rows keys secs -- cmd...'); process.exit(2); }
 const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
-// node の pipe はソケットで script が受けつけないので、cat で本物の pipe にする
+// Node's pipe is a socket, which script doesn't accept, so cat turns it into a real pipe
 // When the program exits, cat would keep sh waiting until the time is up: kill the group (sh, cat) then
 const inner = `stty cols ${+cols} rows ${+rows}; sleep .2; exec ${cmd.map(q).join(' ')}`;
 const p = spawn('sh', ['-c', `cat | { script -q /dev/null sh -c ${q(inner)}; kill 0; }`], {
-  env: { ...process.env, TERM: term, LANG: process.env.LANG || 'ja_JP.UTF-8', COLORTERM: 'truecolor' }, // LANG を渡せば、その言葉で
+  env: { ...process.env, TERM: term, LANG: process.env.LANG || 'ja_JP.UTF-8', COLORTERM: 'truecolor' }, // pass LANG to get that language
   stdio: ['pipe', 'pipe', 'inherit'],
-  detached: true, // 終わるとき、script と中身もまとめて止める
+  detached: true, // on exit, stop script and what runs in it together
 });
 p.stdin.on('error', () => {}); // keys sent after the program exited
 const t0 = Date.now(), log = [];

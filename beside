@@ -1,6 +1,6 @@
 #!/bin/sh
-# diagwalk を、エージェントが動いている窓の隣に開く（tmux、Rex、Ghostty）。
-# 開けなければ 1 で終わる。そのときは、打ってもらう 1 行を渡す。
+# Opens diagwalk beside the window the agent runs in (tmux, Rex, Ghostty).
+# Exits 1 if it can't. Then hand over the one line for the person to type.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
@@ -29,7 +29,7 @@ fi
 if [ "${TERM_PROGRAM:-}" = ghostty ] && command -v osascript >/dev/null 2>&1; then
     line=""
     for a; do line="$line $(q "$a")"; done
-    # エージェントの窓は、端末（tty）を持つ一番近い親で分かる
+    # The agent's window is found through the nearest parent that has a terminal (tty)
     p=$$
     while [ "$p" -gt 1 ]; do
         t=$(ps -o tty= -p "$p" | tr -d ' ')
