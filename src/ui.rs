@@ -729,8 +729,8 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         // エージェントが指している。コードを開いていると上に状態の行がないので、ここにも出す
         if let Some((_, note)) = &v.pointed {
             let (what, how) = v.state();
-            for (s, look) in [(format!("{what}  {how}"), Look::Mark), (note.clone(), Look::Bold)] {
-                under.extend(wrap(&s, r.width as usize).into_iter().filter(|l| !l.is_empty()).map(|l| (l, look)));
+            for (s, look) in [(what, Look::Mark), (note, Look::Bold), (how, Look::Dim)] {
+                under.extend(wrap(s, r.width as usize).into_iter().filter(|l| !l.is_empty()).map(|l| (l, look)));
             }
         }
         if !v.say.is_empty() {

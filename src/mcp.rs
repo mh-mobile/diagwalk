@@ -61,7 +61,11 @@ pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => match p["name"].as_str().filter(|n| TOOLS.contains(n)) {
-            Some(name) => call(dir, name, &p["arguments"], env),
+            Some(name) => {
+                // 会話の id の候補。Codex は頼みの _meta に入れてくる（環境変数には入れない）。Claude Code は環境変数に
+                let known: Vec<&str> = p["_meta"]["x-codex-turn-metadata"]["thread_id"].as_str().into_iter().chain(env.iter().map(String::as_str)).collect();
+                call(dir, name, &p["arguments"], &known)
+            }
             None => return Some(error(id, -32602, format!("unknown tool: {}", p["name"]))),
         },
         _ => return Some(error(id, -32601, format!("method not found: {method}"))),
@@ -117,9 +121,9 @@ fn tools() -> Value {
     ])
 }
 
-fn call(dir: &Path, name: &str, args: &Value, env: &[String]) -> Value {
+fn call(dir: &Path, name: &str, args: &Value, known: &[&str]) -> Value {
     let given = bare(args["session"].as_str().unwrap_or(""));
-    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), env).and_then(|sock| send(&sock, &json!({"tool": name, "args": args})).map_err(|e| format!("diagwalk didn't answer: {e}")));
+    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), known).and_then(|sock| send(&sock, &json!({"tool": name, "args": args})).map_err(|e| format!("diagwalk didn't answer: {e}")));
     let (ok, text) = match done {
         Ok(r) => (r["ok"] == true, r["text"].as_str().unwrap_or_default().to_string()),
         Err(why) => (false, why),
@@ -171,12 +175,12 @@ fn windows(dir: &Path) -> Vec<(PathBuf, Value)> {
     out
 }
 
-/// 頼む窓。渡された session、なければ環境変数の id と同じ会話で開いた窓（窓の pid でもよい）。
+/// 頼む窓。渡された session、なければ分かっている id（known）と同じ会話で開いた窓（窓の pid でもよい）。
 /// 合うものがなく、窓が 1 つならそれ。いくつもあれば、選び方を返す。
-pub fn choose(dir: &Path, given: Option<&str>, env: &[String]) -> Result<PathBuf, String> {
+pub fn choose(dir: &Path, given: Option<&str>, known: &[&str]) -> Result<PathBuf, String> {
     let all = windows(dir);
     let mine = |w: &Value, id: &str| w["pid"] == id.parse::<u64>().unwrap_or(0) || w["diagrams"].as_array().is_some_and(|d| d.iter().any(|d| d["session"] == id));
-    for id in given.into_iter().chain(env.iter().map(String::as_str)) {
+    for id in given.into_iter().chain(known.iter().copied()) {
         if let Some((p, _)) = all.iter().find(|(_, w)| mine(w, id)) {
             return Ok(p.clone());
         }
@@ -267,10 +271,17 @@ not json
         let two = window("2.sock", 22, None);
         // 落ちた窓のソケット：ファイルだけ残っている
         drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
+        // ほかのテストが git を起こすと、exec までの間、子が口を持っていることがある。閉じるまで待つ
+        for _ in 0..100 {
+            if UnixStream::connect(dir.join("3.sock")).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(dir.join("3.sock").exists());
         assert_eq!(choose(&dir, Some("s1"), &[]), Ok(dir.join("1.sock")));
         assert!(!dir.join("3.sock").exists(), "応えないソケットは消す");
-        assert_eq!(choose(&dir, None, &["nobody".into(), "s1".into()]), Ok(dir.join("1.sock")), "環境変数の id");
+        assert_eq!(choose(&dir, None, &["nobody", "s1"]), Ok(dir.join("1.sock")), "環境変数の id");
         assert_eq!(choose(&dir, Some("22"), &[]), Ok(dir.join("2.sock")), "窓の pid でも選べる");
         let many = choose(&dir, Some("nobody"), &[]).unwrap_err();
         assert!(many.contains("2 つ開いている") && many.contains("- pid 11: \"図11\" (session: s1)") && many.contains("- pid 22: \"図22\" (session: none)"), "{many}");
@@ -278,7 +289,7 @@ not json
         assert_eq!((bare("s1${CODEX_THREAD_ID}"), bare("${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"), bare("a${b")), ("s1".into(), String::new(), "a${b".into()));
         let agent = {
             let dir = dir.clone();
-            std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"s1${CODEX_THREAD_ID}"}}}"#, &dir, &[]))
+            std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"},"_meta":{"x-codex-turn-metadata":{"thread_id":"s1"}}}}"#, &dir, &[]))
         };
         let ask = one.rx.recv_timeout(Duration::from_secs(10)).unwrap();
         ask.reply.send(json!({"ok": true, "text": "一の窓"})).unwrap();
