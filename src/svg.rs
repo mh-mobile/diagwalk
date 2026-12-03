@@ -365,7 +365,7 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return };
     let Some(nodes) = v["nodes"].as_object() else { return };
     // The revision goes to git as an argument, so take only a commit hash.
-    d.rev = v["repository"]["revision"].as_str().filter(|r| (7..=40).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
+    d.rev = v["repository"]["revision"].as_str().filter(|r| (7..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
     for (id, list) in nodes {
         let Some(&n) = ids.get(id) else { continue };
         let list = list.as_array().into_iter().flatten();
