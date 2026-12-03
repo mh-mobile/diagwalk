@@ -293,11 +293,18 @@ fn start() -> Result<(), String> {
         None
     });
     // 開いて見ただけなら、前のまとめをそのまま残す
-    let new = views.iter().zip(asked_before).any(|(v, n)| v.talk.len() > n || v.talk.iter().any(|t| t.gone));
+    let added = views.iter().zip(&asked_before).any(|(v, &n)| v.talk.len() > n);
+    let new = added || views.iter().any(|v| v.talk.iter().any(|t| t.gone));
     let mut wrote = None;
     if new || draft.is_some() {
-        match finish::notes(&views, draft.as_deref()) {
-            Ok(path) => wrote = path,
+        match finish::notes(&views, draft.as_deref(), added) {
+            Ok(Some((path, moved))) => {
+                if let Some(m) = moved {
+                    notices.push(if ja() { format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), m.display()) } else { format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), m.display()) });
+                }
+                wrote = Some(path);
+            }
+            Ok(None) => {}
             Err(e) => failed.push(if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") }),
         }
     }
@@ -395,9 +402,14 @@ fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Opt
     *term = ratatui::try_init()?;
     reach(true)?;
     term.clear()?;
-    let text = std::fs::read_to_string(&path);
+    let text = read_draft(&path);
     let _ = std::fs::remove_file(&path);
-    Ok(if done.is_ok_and(|s| s.success()) { Some(text::clean(&text?)) } else { None })
+    Ok(text.filter(|_| done.is_ok_and(|s| s.success())))
+}
+
+/// What the editor left. Bytes that aren't UTF-8 are replaced, not refused; None (keep the draft) when it can't be read.
+fn read_draft(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| text::clean(&String::from_utf8_lossy(&b)))
 }
 
 /// 終わったら、確かめたまとめ（あれば）。
@@ -405,6 +417,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
     let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
     let (mut at, mut last) = (0, Instant::now());
     let mut finish: Option<Finish> = None;
+    let mut parked: Option<Finish> = None;
     loop {
         if STOP.load(Ordering::Relaxed) {
             return Ok(None);
@@ -433,11 +446,12 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                         KeyCode::Char('e') if f.done => {
                             let draft = f.draft.clone();
                             if let Some(text) = edit(term, &draft)? {
-                                f.draft = text;
+                                (f.draft, f.edited) = (text, true);
                             }
                         }
                         KeyCode::Char('q') => return Ok(None),
-                        KeyCode::Esc => finish = None,
+                        // The draft waits (with what was edited) until Q again
+                        KeyCode::Esc => parked = finish.take(),
                         KeyCode::Down | KeyCode::Char('j') => f.scroll += 1,
                         KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
                         KeyCode::PageDown | KeyCode::Char(' ') => f.scroll += 10,
@@ -453,7 +467,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                         if views.iter().any(|v| v.waiting() > 0) {
                             views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
                         } else if views.iter().any(|v| v.talk.iter().any(|t| !t.gone)) {
-                            finish = Some(Finish::start(views));
+                            finish = Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
                         } else {
                             views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
                         }
@@ -691,6 +705,15 @@ mod tests {
         catch_up(&mut views);
         assert!(!dir.join("a.talk.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_draft_the_editor_left_in_another_encoding_is_still_read() {
+        let file = std::env::temp_dir().join(format!("diagwalk-draft-test-{}.md", std::process::id()));
+        std::fs::write(&file, b"- \x82\xa0 sjis\n\x1b[31m").unwrap();
+        assert_eq!(read_draft(&file).as_deref(), Some("- \u{fffd}\u{fffd} sjis\n[31m"));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_draft(&file), None, "can't read it: keep the draft");
     }
 
     #[test]
