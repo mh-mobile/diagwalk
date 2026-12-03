@@ -1,4 +1,4 @@
-//! 1 枚の図を見ている状態と、押されたキーでどう変わるか。
+//! The state of viewing one diagram, and how pressed keys change it.
 
 use crate::ask::{Agent, Asking, Deep, ask, how};
 use crate::canvas::Canvas;
@@ -16,33 +16,33 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-/// 全体を、見つけた箱のように止めて見せるときの名前。
+/// The name used when showing the whole diagram held still, like found boxes.
 fn whole() -> &'static str {
     tr!("全体", "Whole diagram")
 }
 
-/// 1 手にかける秒。
+/// Seconds per step.
 pub const BEAT: f64 = 1.9;
-/// 深く聞く質問の印（打つ欄の頭に出る）。
+/// The mark of a deep question (shown at the head of the typing field).
 pub fn deep() -> char {
     tr!('深', '»')
 }
-/// 隣の会話そのものに聞く質問の印。
+/// The mark of a question asked to the conversation beside itself.
 pub fn chat() -> char {
     tr!('会', '@')
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Mode {
-    /// 全体を再生している
+    /// Playing the whole diagram
     Play,
     Near,
     Reach(Way),
-    /// 始まりと、あれば行き先
+    /// The start, and the destination if any
     Route(usize, Option<usize>),
     Step(usize),
     View(usize),
-    /// 見つけた箱と、何で見つけたか
+    /// The boxes found, and what found them
     Found(Vec<usize>, &'static str),
 }
 
@@ -52,22 +52,22 @@ pub struct CodeView {
     pub lines: Result<Vec<String>, String>,
     pub line: usize,
     pub top: usize,
-    /// g を 1 回押したところ（vim の gg を待つ）
+    /// g was pressed once (waiting for vim's gg)
     pub g: bool,
 }
 
-/// 描いたときの、画面の中の場所。マウスの相手を知るために覚えておく。
+/// Where things are on screen as drawn. Remembered to know what the mouse is on.
 #[derive(Default)]
 pub struct Seen {
     pub map: Rect,
     pub panel: Rect,
     pub hits: HashMap<(u16, u16), Owner>,
-    /// 説明の欄の行に出ている、会話の場所
+    /// Which Q&A item each row of the panel shows
     pub lines: HashMap<u16, (usize, usize)>,
-    /// 小さな全体図の場所と、その 1 升が図の何升ぶんか
+    /// Where the small overview is, and how many diagram cells one of its cells covers
     pub mini: Option<(Rect, f64, f64)>,
     pub code_rows: usize,
-    /// 打っている所。端末のカーソルをここに置く（IME の候補がここに出る）
+    /// Where typing happens. The terminal's cursor is put here (the IME's candidates show here)
     pub caret: Option<(u16, u16)>,
 }
 
@@ -75,36 +75,36 @@ pub struct View {
     pub d: Diagram,
     pub page: PathBuf,
     pub repo: Option<PathBuf>,
-    /// 図を作った claude の会話。深く聞くとき、写して続ける
+    /// The claude conversation that made the diagram. Copied and continued for a deep question
     pub session: Option<String>,
-    /// 質問に答えるエージェント。図を作った会話のほう
+    /// The agent that answers questions. The one whose conversation made the diagram
     pub agent: Agent,
     pub at: usize,
     pub mode: Mode,
     pub play: bool,
     pub clock: f64,
-    /// 粒を動かす時計。再生を止めても進む
+    /// The clock that moves the dots. It runs even when playback is paused
     pub beat: f64,
-    /// 質問を打ちはじめる前に、再生していたか
+    /// Whether it was playing before a question started being typed
     resume: bool,
     pub zoom: f64,
-    /// 縮めて、全体を見せる
+    /// Zoomed out to show the whole diagram
     pub whole: bool,
-    /// いま見えている左上と、そこへ向かっている先（升）
+    /// The top-left now in view, and where it's heading (cells)
     pub cam: Option<(f64, f64)>,
     pub aim: (f64, f64),
-    /// 手で動かしたあとは、勝手に動かさない
+    /// After it's moved by hand, it isn't moved on its own
     pub free: bool,
     pub drag: Option<(u16, u16)>,
     pub scroll: usize,
     pub code: Option<CodeView>,
     pub typing: Option<(char, String)>,
     pub talk: Vec<Talk>,
-    /// 会話の中で選んでいるところ：(問答, 0 なら問い・1 から答えの文)
+    /// What is picked in the Q&A: (question, 0 for the question, from 1 a sentence of the answer)
     pub focus: Option<(usize, usize)>,
-    /// 打っている質問の、元の文
+    /// The sentence the question being typed comes from
     pub from: Option<(usize, usize)>,
-    /// いちばん新しく聞いたもの
+    /// The latest one asked
     pub latest: Option<usize>,
     /// The question the first x was pressed on: x again right after deletes it
     sure: Option<usize>,
@@ -118,15 +118,15 @@ pub struct View {
     pub seen: Seen,
     canvas: Option<Canvas>,
     pub readable: f64,
-    /// この図を開いた会話の id（覚えていたものも）。MCP で窓を選ぶのに使う。記録がなくても持つ
+    /// The id of the conversation that opened this diagram (a remembered one too). Used to choose a window over MCP. Kept even without a record
     pub conversation: Option<String>,
-    /// エージェントが指している：指す前に見ていた所と、添えた言葉
+    /// The agent is pointing: where it was viewed before the pointing, and the words sent along
     pub pointed: Option<(Spot, String)>,
-    /// 会話（Claude Code か Codex）の中継の口がある場所（~/.diagwalk/run/relay）。空なら探さない
+    /// Where the conversations' (Claude Code or Codex) relays are (~/.diagwalk/run/relay). Not searched when empty
     pub relays: PathBuf,
-    /// 打ちはじめたときに見つけた、隣の会話の中継の口
+    /// The relay of the conversation beside, found when typing started
     pub route: Option<PathBuf>,
-    /// 隣の会話へ送っているもの：(問答, 結果)
+    /// What's being sent to the conversation beside: (question, result)
     sends: Vec<(usize, Receiver<Sent>)>,
     /// Questions whose prompt is being made: (question, its agent once started)
     starting: Vec<(usize, Receiver<Asking>)>,
@@ -134,7 +134,7 @@ pub struct View {
     pub dirty: bool,
 }
 
-/// 見ている所。エージェントが指す前のものを覚え、esc でそこへ戻す
+/// The place being viewed. The one before the agent pointed is remembered, and esc goes back there
 #[derive(PartialEq, Debug)]
 pub struct Spot {
     at: usize,
@@ -151,10 +151,10 @@ pub struct Spot {
     code: Option<CodeView>,
 }
 
-/// エージェントが指すもの。
+/// What the agent points at.
 pub enum Target {
     Node(usize),
-    /// 箱と、その何番目の根拠のコード
+    /// A box, and which of its cited code
     Code(usize, usize),
     Edge(usize),
     View(usize),
@@ -162,7 +162,7 @@ pub enum Target {
 
 impl View {
     pub fn new(d: Diagram, page: PathBuf, repo: Option<PathBuf>) -> View {
-        // シーケンス図：箱が横 1 列で、線がどれも水平
+        // Sequence diagram: boxes in one row across, and every line level
         let flat = |e: &crate::svg::Edge| e.points.len() > 1 && e.points.iter().all(|p| p.1.round() == e.points[0].1.round());
         let serial = !d.edges.is_empty() && d.nodes.iter().all(|n| n.rect[1].round() == d.nodes[0].rect[1].round()) && d.edges.iter().all(flat);
         let readable = Canvas::readable(&d);
@@ -212,7 +212,7 @@ impl View {
 
     pub fn canvas(&mut self, per: (f64, f64)) -> &Canvas {
         if self.canvas.as_ref().is_none_or(|c| c.per != per) {
-            // 大きさが変わっても、同じ所を見続ける
+            // Keep looking at the same place even when the size changes
             if let (Some(old), Some(cam)) = (&self.canvas, &mut self.cam) {
                 let (w, h) = (self.seen.map.width as f64 / 2.0, self.seen.map.height as f64 / 2.0);
                 *cam = ((cam.0 + w) * old.per.0 / per.0 - w, (cam.1 + h) * old.per.1 / per.1 - h);
@@ -226,7 +226,7 @@ impl View {
         self.canvas.as_ref().expect("drawn once")
     }
 
-    /// 再生で、いま流れている手と、その進み（0〜1）。
+    /// In playback, the step flowing now and its progress (0 to 1).
     pub fn now(&self) -> (usize, f64) {
         let n = (self.clock / BEAT) as usize;
         if n < self.d.edges.len() { (n, ((self.clock - n as f64 * BEAT) / (BEAT * 0.6)).min(1.0)) } else { (self.d.edges.len().saturating_sub(1), 1.0) }
@@ -236,7 +236,7 @@ impl View {
         self.serial && self.mode == Mode::Play
     }
 
-    /// いま見せている手。
+    /// The step shown now.
     pub fn step(&self) -> Option<usize> {
         match self.mode {
             Mode::Step(n) => Some(n),
@@ -245,7 +245,7 @@ impl View {
         }
     }
 
-    /// 光らせる箱と線。None なら、全部ふつうに。
+    /// The boxes and lines to light up. None: all as normal.
     pub fn lit(&self) -> Option<Lit> {
         Some(match &self.mode {
             Mode::Play => return None,
@@ -262,7 +262,7 @@ impl View {
         })
     }
 
-    /// 同じ状態で HTML を開く印。
+    /// The mark that opens the HTML in the same state.
     pub fn mark(&self) -> String {
         let id = |n: usize| page::quote(&self.d.nodes[n].id);
         match &self.mode {
@@ -270,7 +270,7 @@ impl View {
             Mode::Reach(w) => format!("#focus={}&reach={}", id(self.at), if *w == Way::Up { "upstream" } else { "downstream" }),
             Mode::Route(a, Some(b)) => format!("#route={}~{}", id(*a), id(*b)),
             Mode::Step(n) => format!("#relation={}", page::quote(&self.d.edges[*n].key)),
-            // 止めて見ている手
+            // a step held still and viewed
             Mode::Play if self.serial && !self.play => format!("#relation={}", page::quote(&self.d.edges[self.now().0].key)),
             _ => String::new(),
         }
@@ -298,7 +298,7 @@ impl View {
         self.listen();
     }
 
-    /// 答えの続きを受け取る。
+    /// Receives more of the answers.
     pub fn listen(&mut self) {
         // A question whose agent started gets it; one deleted (or deleted and brought back, stopped) meanwhile
         // lets it go, which stops it
@@ -363,7 +363,8 @@ impl View {
         }
     }
 
-    /// 隣の会話へ送れるか。その会話の diagwalk mcp が中継の口を開いている間（Claude Code は起動したとき、Codex は道具を一度呼んだとき）。
+    /// Whether text can be sent to the conversation beside: while that conversation's diagwalk mcp has the relay open
+    /// (Claude Code: from its start; Codex: once it has called a tool).
     fn reach(&self) -> Option<PathBuf> {
         chat::find(&self.relays, self.conversation.as_deref()?)
     }
@@ -372,7 +373,7 @@ impl View {
         self.talk.iter().filter(|t| t.asking.is_some()).count() + self.starting.len()
     }
 
-    /// いま見ているのは、図のどこか。質問はここに付く。
+    /// Where on the diagram is being viewed now. Questions attach here.
     /// Asking, the prompt and the side panel all go by this one place.
     pub fn place(&self) -> Place {
         match (&self.mode, self.step()) {
@@ -385,7 +386,7 @@ impl View {
         }
     }
 
-    /// 選べるところを、出ている順に。
+    /// What can be picked, in the order shown.
     /// An answer's sentences once it is done: while it comes, they can change under a question about one.
     pub fn items(&self) -> Vec<(usize, usize)> {
         let all = talk::thread(&self.talk, self.place());
@@ -398,19 +399,19 @@ impl View {
         if t.done { t.sentences().len() } else { 0 }
     }
 
-    /// 光らせる候補：選んでいる問答、なければ、この場所でいちばん新しい答えに、名前の出てくる箱。
+    /// Candidates to light up: boxes whose names appear in the picked Q&A, else in the newest answer at this place.
     pub fn mentioned(&self) -> Vec<usize> {
         let here = self.focus.map(|f| f.0).or_else(|| talk::thread(&self.talk, self.place()).iter().map(|t| t.0).max());
         let Some(t) = here.and_then(|n| self.talk.get(n)).filter(|t| t.done) else { return vec![] };
         (0..self.d.nodes.len()).filter(|&n| self.d.nodes[n].label.chars().count() > 1 && t.a.contains(&self.d.nodes[n].label)).collect()
     }
 
-    /// 質問のある場所へ移る。
+    /// Moves to a place that has questions.
     pub fn go_to(&mut self, place: Place) {
         (self.free, self.scroll, self.focus) = (false, 0, None);
         match place {
             Place::Whole => {
-                // シーケンス図の再生中は、その手が相手になるので、全体は見どころのように止めて見せる
+                // While a sequence diagram plays, the step is what's asked about, so the whole diagram is shown held still, like a view
                 self.mode = if self.serial { Mode::Found((0..self.d.nodes.len()).collect(), whole()) } else { Mode::Play };
             }
             Place::Node(n) => (self.at, self.mode) = (n, Mode::Near),
@@ -434,7 +435,7 @@ impl View {
         self.go_to(all[n]);
     }
 
-    /// 会話を選んでいるときのキー。
+    /// Keys while a Q&A item is picked.
     /// sure: the question x was pressed on with the key before this one.
     fn talk_key(&mut self, k: KeyCode, sure: Option<usize>) -> bool {
         let items = self.items();
@@ -459,7 +460,7 @@ impl View {
                 self.say = tr!("もう一度 x で、この問答と枝を消す", "x again deletes this question and its branches").into();
             }
             KeyCode::Char('t') | KeyCode::Esc => self.focus = None,
-            // ほかのキーは、図を動かすのと同じ
+            // Other keys work as they do for moving the diagram
             _ => return false,
         }
         true
@@ -469,7 +470,7 @@ impl View {
         if self.waiting() >= AT_ONCE {
             self.say = if ja() { format!("{AT_ONCE} つの答えを待っている") } else { format!("Waiting for {AT_ONCE} answers already") };
         } else {
-            // 再生が進むと相手の手が変わるので、打つ間は止める
+            // As playback goes on, the step asked about changes, so it stops while typing
             self.resume = self.playing_serial() && self.play && self.code.is_none();
             if let (true, Some(n)) = (self.resume, self.step()) {
                 let focus = self.focus;
@@ -509,8 +510,8 @@ impl View {
     fn go(&mut self, n: usize) {
         self.shown = n;
         if self.serial {
-            // シーケンス図は、動画のように、その手へ送って止める。見え方は再生と同じ
-            (self.mode, self.clock, self.play) = (Mode::Play, BEAT * (n as f64 + 1e-6), false); // 割り戻したとき、前の手にならないように
+            // A sequence diagram goes to that step and stops, like a video. It looks the same as playback
+            (self.mode, self.clock, self.play) = (Mode::Play, BEAT * (n as f64 + 1e-6), false); // so dividing back doesn't land on the previous step
         } else {
             self.mode = Mode::Step(n);
         }
@@ -518,7 +519,7 @@ impl View {
         (self.scroll, self.focus) = (0, None);
     }
 
-    /// 押されたキー。終わるなら false。
+    /// The pressed key. false when quitting.
     pub fn key(&mut self, k: KeyEvent) -> bool {
         // What changed without a key (the mouse, the agent, a sequence playing on) is tidied first
         self.tidy();
@@ -558,7 +559,7 @@ impl View {
             self.say = tr!("消した問答を戻した", "The deleted question is back").into();
             return true;
         }
-        // エージェントが指していたら、esc で、指される前の所へ（コードも会話の選択も、そのときのまま）
+        // If the agent was pointing, esc goes to where it was before (the code and the Q&A pick as they were then)
         if k.code == KeyCode::Esc && self.typing.is_none()
             && let Some((before, _)) = self.pointed.take() {
                 self.put(before);
@@ -580,7 +581,7 @@ impl View {
                         _ => self.send(s, what == deep()),
                     }
                 }
-                // ふつう → 深く → 隣の会話（送れるときだけ）→ ふつう
+                // normal → deep → the conversation beside (only when sending is possible) → normal
                 KeyCode::Tab if *what != '/' => {
                     *what = match *what {
                         '?' => deep(),
@@ -588,7 +589,7 @@ impl View {
                         _ => '?',
                     }
                 }
-                // やめたら、再生に戻る
+                // Cancelling goes back to playing
                 KeyCode::Esc => (self.typing, self.play) = (None, self.play || std::mem::take(&mut self.resume)),
                 KeyCode::Backspace => {
                     typed.pop();
@@ -598,7 +599,7 @@ impl View {
             }
             return true;
         }
-        // コードで使わないキーは、コードを閉じて図のキーとして効かせる（t、a など）
+        // Keys the code doesn't use close the code and act as diagram keys (t, a and so on)
         if self.code.is_some() {
             if self.code_key(k.code) {
                 return true;
@@ -616,7 +617,7 @@ impl View {
             KeyCode::Up => self.step_to(0.0, -1.0),
             KeyCode::Down => self.step_to(0.0, 1.0),
             KeyCode::Char(' ') => match self.mode {
-                // シーケンス図で箱を見ているときは、再生に戻る
+                // When looking at a box in a sequence diagram, go back to playing
                 _ if self.serial && self.mode != Mode::Play => (self.mode, self.play, self.free, self.scroll) = (Mode::Play, true, false, 0),
                 _ => self.play = !self.play,
             },
@@ -650,7 +651,7 @@ impl View {
                 if self.items().is_empty() {
                     self.next_place(true);
                 }
-                // いちばん新しい答えの、はじめの文から
+                // From the first sentence of the newest answer
                 let items = self.items();
                 let last = self.latest.filter(|n| items.iter().any(|i| i.0 == *n));
                 self.focus = items.iter().find(|i| last.is_none_or(|n| i.0 == n) && i.1 == 1).or(items.first()).copied();
@@ -695,7 +696,7 @@ impl View {
             Mode::Step(n) => n.saturating_sub(1),
             Mode::Play if self.serial && on => self.now().0 + 1,
             Mode::Play if self.serial => self.now().0.saturating_sub(1),
-            // 箱を見ていたなら、止めていた手に戻る
+            // If a box was being viewed, back to the step that was held
             _ if self.serial => self.now().0,
             _ => self.shown,
         };
@@ -729,7 +730,7 @@ impl View {
         }
     }
 
-    // --- コード -----------------------------------------------------------
+    // --- Code -------------------------------------------------------------
 
     pub fn open_code(&mut self, source: usize) {
         let Some(s) = self.d.sources.get(&self.at).and_then(|l| l.get(source)).cloned() else {
@@ -757,10 +758,10 @@ impl View {
             KeyCode::Up | KeyCode::Char('k') => c.top = c.top.saturating_sub(1),
             KeyCode::PageDown | KeyCode::Char(' ') => c.top += page,
             KeyCode::PageUp | KeyCode::Char('b') => c.top = c.top.saturating_sub(page),
-            // less や vim と同じく、半ページずつ
+            // Half a page at a time, like less and vim
             KeyCode::Char('d') => c.top += half,
             KeyCode::Char('u') => c.top = c.top.saturating_sub(half),
-            // vim と同じく、gg で先頭、G で末尾
+            // Like vim: gg to the top, G to the end
             KeyCode::Home => c.top = 0,
             KeyCode::Char('g') if g => c.top = 0,
             KeyCode::Char('g') => {
@@ -783,7 +784,7 @@ impl View {
         true
     }
 
-    // --- 質問 -------------------------------------------------------------
+    // --- Questions --------------------------------------------------------
 
     /// The prompt made at once (the app makes it on the ask thread, through `asking`).
     #[cfg(test)]
@@ -800,7 +801,7 @@ impl View {
         let links: String = self.d.edges.iter().enumerate().map(|(i, e)| format!("{}. {} → {}{colon}{}\n", i + 1, name(e.from), name(e.to), e.label)).collect();
         let views: String = self.d.views.iter().map(|v| format!("{}{colon}{}\n", v.label, v.note)).collect();
         let place = self.asked(from);
-        // 線なら、呼ぶ側と行き先の両方の根拠を渡す（行き先だけでは、呼ぶ側のことが分からない）
+        // For a line, pass the sources of both the caller and the destination (the destination alone says nothing about the caller)
         let (now, ends) = match place {
             Place::Edge(n) => {
                 let e = &self.d.edges[n];
@@ -821,7 +822,7 @@ impl View {
         let git = self.repo.clone().zip(self.d.rev.clone());
         let label = if let Place::Edge(n) = place { self.d.edges[n].label.as_str() } else { "" };
         let asked = format!("{q} {label}");
-        // コードを開いているなら、いま画面に見えている所も
+        // With the code open, what's on screen now too
         let screen = match &self.code {
             Some(CodeView { lines: Ok(l), top, source, .. }) => {
                 let path = self.d.sources.get(&self.at).and_then(|s| s.get(*source)).map_or("", |s| s.path.as_str());
@@ -839,7 +840,7 @@ impl View {
         Box::new(move || {
             let mut code = String::new();
             if let Some((repo, rev)) = &git {
-                // ファイルごとに中身と、もう出した行の番号（近い根拠どうしで同じ行を二度送らない）
+                // Per file, its content and the line numbers already given (so nearby sources don't send the same line twice)
                 let mut read: HashMap<&str, (Vec<String>, BTreeSet<usize>)> = HashMap::new();
                 for (who, s) in &cited {
                     if !read.contains_key(s.path.as_str()) {
@@ -851,7 +852,7 @@ impl View {
                     let new = if new.is_empty() { tr!("（上に出したところ）\n", "(shown above)\n").into() } else { new };
                     code += &if ja() { format!("{}:{}（{who}：{}）\n{new}\n", s.path, s.line, s.label) } else { format!("{}:{} ({who}: {})\n{new}\n", s.path, s.line, s.label) };
                 }
-                // 質問と線の名前に出てくる名前が、ほかにどこで使われているか
+                // Where else the names in the question and the line's name are used
                 for w in code::names(&asked) {
                     let hits = code::refs(repo, rev, w, 6);
                     if !hits.is_empty() {
@@ -880,7 +881,7 @@ impl View {
         from.map_or(self.place(), |f| self.talk[f.0].place)
     }
 
-    /// 打った質問が付く所：元の文、場所、開いているコードの所。
+    /// Where a typed question attaches: the sentence it comes from, the place, the spot in the open code.
     fn asked_at(&mut self) -> (Option<(usize, usize)>, Place, Option<String>) {
         let from = self.from.take();
         (from, self.asked(from), self.code_at())
@@ -899,7 +900,7 @@ impl View {
         self.talk.push(t);
         let n = self.talk.len() - 1;
         self.latest = Some(n);
-        // 枝なら、選んでいる所を新しい問いへ移す
+        // For a branch, move the pick to the new question
         self.focus = self.focus.map(|_| (n, 0));
         self.scroll = 0;
         n
@@ -909,7 +910,7 @@ impl View {
         let (from, place, code) = self.asked_at();
         let prompt = self.asking(&q, from, deep);
         let mut t = Talk::new(place, from, code, q);
-        // 深く聞くなら、リポジトリを読ませ、図を作った会話を写す
+        // For a deep question, let it read the repository and copy the conversation that made the diagram
         let deep = deep.then(|| Deep { dir: self.repo.clone(), session: self.session.clone() });
         t.deep = deep.is_some();
         // git may take seconds: the prompt is finished, and the agent started, off the screen's thread
@@ -919,7 +920,7 @@ impl View {
         self.starting.push((n, rx));
     }
 
-    /// 隣の会話そのものに送る。答えは、会話のエージェントが MCP の answer で付ける（それまで待つ印を出す）。
+    /// Sends to the conversation beside itself. The conversation's agent attaches the answer with the MCP answer (a waiting mark shows until then).
     fn tell(&mut self, q: String) {
         // chat.rs sends at most this many characters (its MOST) and cuts the rest: refuse instead, keeping what was typed
         const MOST: usize = 6000;
@@ -934,12 +935,13 @@ impl View {
         }
         let (from, place, code) = self.asked_at();
         let n = self.added(Talk { chat: true, sent: Some(id), ..Talk::new(place, from, code, q) });
-        // 覚えていた口が、いまも同じ会話のものか、口が確かめる
+        // The relay checks that the relay remembered still belongs to the same conversation
         self.sends.push((n, chat::send(route, self.conversation.clone().unwrap_or_default(), text)));
         self.say = tr!("隣の会話に送った。答えは、ここにも付く", "Sent to the conversation. The answer will show here too").into();
     }
 
-    /// 隣の会話へ送る文。会話のエージェントが、ユーザーの質問として会話の中で答え、answer でこの場所にも付けられるように。
+    /// The text sent to the conversation beside. So the conversation's agent
+    /// answers it in the conversation as the user's question, and can also attach it here with answer.
     /// What comes from the diagram goes inside <diagram> as data; only the question the user typed is outside it.
     pub fn message(&self, q: &str, id: &str, place: Place, from: Option<(usize, usize)>, code: Option<&str>) -> String {
         let session = self.conversation.as_deref().unwrap_or("");
@@ -970,7 +972,7 @@ impl View {
         relayed(ja(), id, &args, &talk::data(&about), q)
     }
 
-    /// いまの状態と、そこから出る方法。
+    /// The current state, and how to leave it.
     pub fn state(&self) -> (&'static str, &'static str) {
         if self.pointed.is_some() {
             return (tr!("エージェントが指した", "The agent pointed here"), tr!("esc で元の所へ", "esc to go back"));
@@ -990,7 +992,7 @@ impl View {
         }
     }
 
-    // --- エージェントが指す ------------------------------------------------
+    // --- Agent pointing ----------------------------------------------------
 
     pub fn spot(&self) -> Spot {
         Spot {
@@ -1014,8 +1016,8 @@ impl View {
         (self.cam, self.aim, self.free, self.scroll, self.focus, self.code) = (s.cam, s.aim, s.free, s.scroll, s.focus, s.code);
     }
 
-    /// エージェントが、そこを指す。打っている間と、説明を見ている間は動かさない。
-    /// 何度指しても、esc で戻るのは、最初に指される前の所。
+    /// The agent points there. Not moved while typing or while the help is open.
+    /// However many times it points, esc goes back to where it was before the first pointing.
     pub fn point(&mut self, to: Target, note: &str) -> Result<(), &'static str> {
         match &self.typing {
             Some(('/', _)) => return Err(tr!("いま検索を打っているので、画面を動かさなかった。少しして、もう一度", "The user is typing a search, so the screen wasn't moved. Try again shortly")),
@@ -1039,7 +1041,7 @@ impl View {
         Ok(())
     }
 
-    /// 別の図から移ってきた。同じ名前の箱があれば、選びかたを引き継ぐ。
+    /// Came over from another diagram. If there's a box with the same name, the way it was picked carries over.
     pub fn come_from(&mut self, at: &str, mode: &Mode) {
         self.pointed = None;
         (self.clock, self.code, self.free, self.focus, self.scroll) = (0.0, None, false, None, 0);
@@ -1056,7 +1058,7 @@ fn role(deep: bool, ja: bool, rev: Option<&str>, repo: bool) -> String {
     match (deep, ja) {
         (true, true) => {
             let rev = rev.map_or(String::new(), |r| format!("図は版 {} のコードをもとにしている。作業中のファイルは、それと違うことがある。", &r[..r.len().min(8)]));
-            // --repo がなければ、道具は渡していない
+            // Without --repo, no tools were given
             let read = if repo { format!("{rev}渡した資料に加えて、この場所のコードを読んで確かめてから、") } else { "これまでの会話と渡した資料をもとに、".into() };
             format!(
                 "これまでの会話があれば、それは図を作るために調べた記録。いまは、図を見ている人の質問に答える。\
@@ -1194,7 +1196,7 @@ pub mod tests {
             assert_eq!(v.typing.as_ref().unwrap().0, mark, "{keys:?}");
             press(&mut v, "\x1b");
         }
-        // 送り先がないのに会になっていても（打っている間に会話が閉じた）、何も送らない
+        // Even in chat mode with nowhere to send (the conversation closed while typing), nothing is sent
         v.typing = Some((chat(), "q".into()));
         press(&mut v, "\n");
         assert!(v.talk.is_empty() && v.typing.is_none());
@@ -1269,7 +1271,7 @@ pub mod tests {
         t.asking = Some(given(vec![Text("まず前置き。読みます。".into())]));
         v.talk.push(t);
         v.listen();
-        // While it comes, "読みます。" can be taken back (a deep answer starts over when it reads)
+        // While it comes, its second sentence can be taken back (a deep answer starts over when it reads)
         assert_eq!(v.items(), [(0, 0)]);
         let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 140, 40));
         crate::ui::draw(&mut crate::ui::Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
@@ -1367,7 +1369,7 @@ pub mod tests {
         assert_eq!(v.step(), Some(2));
         press(&mut v, "↑ ");
         assert_eq!((v.mode.clone(), v.step(), v.play), (Mode::Play, Some(1), true));
-        // 箱を見ても、space か ↓ で元の手に戻る
+        // Even after looking at a box, space or ↓ goes back to the step it was on
         press(&mut v, " →");
         assert_eq!((v.mode.clone(), v.place()), (Mode::Near, Place::Node(1)));
         press(&mut v, "↓");
@@ -1473,7 +1475,7 @@ pub mod tests {
         for part in ["caller.swift:2（待ち受け：根拠）", "2: call()", "callee.c:3（B：根拠）", "3: void call() {}", "other_call が出てくる行", "callee.c:4:void other_call() {}"] {
             assert!(p.contains(part), "{part}\n{p}");
         }
-        // 同じファイルの近い根拠は、重なる行を一度だけ送る
+        // For nearby sources in the same file, overlapping lines are sent once
         v.d.sources.get_mut(&1).unwrap().push(crate::svg::Source { path: "callee.c".into(), line: 4, label: "別".into() });
         let p = v.prompt("x", None, false);
         assert_eq!(p.matches("3: void call() {}").count(), 1, "{p}");
@@ -1555,11 +1557,11 @@ pub mod tests {
         press(&mut v, "[");
         assert_eq!(v.place(), Place::Edge(1));
         press(&mut v, "[a");
-        assert_eq!((v.at, v.say.as_str()), (0, "答えに、図の箱の名前が出てこない"), "いちばん新しい枝の答え");
+        assert_eq!((v.at, v.say.as_str()), (0, "答えに、図の箱の名前が出てこない"), "the newest branch's answer");
         press(&mut v, "t");
         assert_eq!(v.focus, Some((0, 1)));
         press(&mut v, "a");
-        assert!(matches!(v.mode, Mode::Found(..)), "選んでいる答え");
+        assert!(matches!(v.mode, Mode::Found(..)), "the picked answer");
     }
 
     #[test]
@@ -1572,7 +1574,7 @@ pub mod tests {
         press(&mut v, "\n");
         assert_eq!((v.typing.clone(), v.from), (Some(('?', String::new())), Some((0, 1))));
         press(&mut v, "\x1b");
-        assert_eq!((v.typing.is_none(), v.focus), (true, Some((0, 2))), "やめても、選んだままでいる");
+        assert_eq!((v.typing.is_none(), v.focus), (true, Some((0, 2))), "still picked after cancelling");
         press(&mut v, "↑↑↑↑");
         assert_eq!(v.focus, Some((0, 0)));
         press(&mut v, "↓↓↓↓↓");
@@ -1580,7 +1582,7 @@ pub mod tests {
         press(&mut v, "x");
         assert!(!v.talk[0].gone && v.say.contains("もう一度"));
         press(&mut v, "↑x");
-        assert!(!v.talk[0].gone, "間にほかのキーを押したら、やり直し");
+        assert!(!v.talk[0].gone, "another key in between starts over");
         press(&mut v, "x");
         assert!(v.talk[0].gone && v.focus.is_none() && v.items().is_empty());
     }
@@ -1720,10 +1722,10 @@ pub mod tests {
         v.tick(9.0);
         assert_eq!(v.place(), Place::Edge(1));
         press(&mut v, "\x1b");
-        assert!(v.play, "やめたら、再生に戻る");
+        assert!(v.play, "cancelling goes back to playing");
         press(&mut v, " ?\x1b");
-        assert!(!v.play, "止めていたなら、止まったまま");
-        assert!(press(&mut v, "hq") && !v.help, "説明の q は、説明を閉じるだけ");
+        assert!(!v.play, "stays paused if it was paused");
+        assert!(press(&mut v, "hq") && !v.help, "q in the help only closes the help");
     }
 
     #[test]
@@ -1735,7 +1737,7 @@ pub mod tests {
                 let (what, how) = v.state();
                 assert!(!what.is_empty() && !how.is_empty());
                 press(&mut v, "\x1b");
-                assert_eq!((v.mode.clone(), v.play), (Mode::Play, true), "{keys}：esc で、必ず全体の再生に戻る");
+                assert_eq!((v.mode.clone(), v.play), (Mode::Play, true), "{keys}: esc always goes back to playing the whole diagram");
             }
         }
     }
@@ -1758,7 +1760,7 @@ pub mod tests {
         v.d.sources.insert(0, vec![crate::svg::Source { path: "f".into(), line: 3, label: String::new() }]);
         press(&mut v, "o");
         assert!(v.code.as_ref().unwrap().lines.as_ref().is_err_and(|e| e.contains("--repo")));
-        assert!(press(&mut v, "q") && v.code.is_none(), "コードの q は、コードを閉じるだけ");
+        assert!(press(&mut v, "q") && v.code.is_none(), "q in the code only closes the code");
         v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 5]), line: 3, top: 0, g: false });
         press(&mut v, "jjjjjjjjj");
         assert_eq!(v.code.as_ref().unwrap().top, 4);
@@ -1770,7 +1772,7 @@ pub mod tests {
         assert_eq!(v.code.as_ref().unwrap().top, 10);
         press(&mut v, "u");
         assert_eq!(v.code.as_ref().unwrap().top, 5);
-        // vim と同じく、G で末尾（最後のページ）、gg で先頭。g のあとに別のキーなら、先頭へは行かない
+        // Like vim: G to the end (the last page), gg to the top. Another key after g doesn't go to the top
         press(&mut v, "G");
         assert_eq!(v.code.as_ref().unwrap().top, 40);
         press(&mut v, "g");
@@ -1780,8 +1782,8 @@ pub mod tests {
         press(&mut v, "g");
         assert_eq!(v.code.as_ref().unwrap().top, 0);
         press(&mut v, "jjjjjjjr");
-        assert_eq!(v.code.as_ref().unwrap().top, 0, "r は根拠の行（3 行目）へ");
-        // コードで使わないキーは、コードを閉じて図のキーになる
+        assert_eq!(v.code.as_ref().unwrap().top, 0, "r goes to the cited line (line 3)");
+        // Keys the code doesn't use close the code and become diagram keys
         press(&mut v, "a");
         assert!(v.code.is_none() && v.say.contains("箱の名前"), "{}", v.say);
     }
@@ -1800,13 +1802,13 @@ pub mod tests {
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "f".into(), line: 3, label: String::new() }]);
         v.d.views.push(Sight { label: "見".into(), note: String::new(), focus: vec![0] });
-        // 読んでいたコードの、3 行目から
+        // From line 3 of the code being read
         press(&mut v, "+u");
         v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false });
         press(&mut v, "jj");
         (v.free, v.cam, v.aim) = (true, Some((4.0, 5.0)), (4.0, 5.0));
         let before = v.spot();
-        // 続けて何度指しても、esc 1 回で、最初に指される前へ
+        // However many times it points in a row, one esc goes back to before the first pointing
         v.point(Target::Node(1), "ここ\u{1b}[31m\nを見る").unwrap();
         assert_eq!((v.at, v.mode.clone(), v.code.is_none(), v.free, v.pointed.as_ref().unwrap().1.as_str()), (1, Mode::Near, true, false, "ここ[31m を見る"));
         assert_eq!(v.state().0, "エージェントが指した");
@@ -1822,8 +1824,8 @@ pub mod tests {
         assert_eq!(v.spot(), before);
         assert!(v.pointed.is_none() && v.code.as_ref().is_some_and(|c| c.top == 2));
         press(&mut v, "\x1b\x1b");
-        assert_eq!((v.mode.clone(), v.play), (Mode::Play, true), "そのあとの esc は、いつもどおり");
-        // シーケンス図：止めていた手も戻る
+        assert_eq!((v.mode.clone(), v.play), (Mode::Play, true), "esc after that works as usual");
+        // Sequence diagram: the held step comes back too
         let mut s = serial(3);
         s.tick(BEAT + 0.3);
         let before = s.spot();
@@ -1844,13 +1846,13 @@ pub mod tests {
             assert!(v.spot() == before && v.pointed.is_none(), "{keys}");
             press(&mut v, "\x1b");
         }
-        // 指したあとに打ちはじめたら、esc はまず打つのをやめる
+        // If typing starts after pointing, esc first stops the typing
         v.point(Target::Node(2), "").unwrap();
         press(&mut v, "?\x1b");
         assert!(v.typing.is_none() && v.pointed.is_some());
         press(&mut v, "\x1b");
         assert!(v.pointed.is_none() && v.at == 0);
-        // 別の図へ移ったら、指したことは忘れる
+        // Moving to another diagram forgets the pointing
         v.point(Target::Node(2), "").unwrap();
         v.come_from("a", &Mode::Near);
         assert!(v.pointed.is_none());
