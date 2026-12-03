@@ -325,7 +325,7 @@ unsafe extern "C" {
 /// screen or write over the other window's: it is done again with the next change, and on close. last (on close):
 /// it waits 5 s, then writes without the lock, else what was asked would be lost.
 /// ponytail: on close, a window still holding the folder may later write over it; a save it can merge needs a lock with a timeout of its own
-fn lock(file: &Path, last: bool) -> std::io::Result<Option<std::fs::File>> {
+pub(crate) fn lock(file: &Path, last: bool) -> std::io::Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
     let Ok(dir) = std::fs::File::open(file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))) else { return Ok(None) };
     let (start, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(if last { 5 } else { 1 }));
@@ -338,7 +338,7 @@ fn lock(file: &Path, last: bool) -> std::io::Result<Option<std::fs::File>> {
             std::io::ErrorKind::Interrupted => {}
             std::io::ErrorKind::WouldBlock if start.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(20)),
             std::io::ErrorKind::WouldBlock if !last => {
-                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, tr!("別の窓がこのフォルダーを使っている", "another window is using this folder")));
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, tr!("別の窓がこのフォルダーを使っている。次の変更か閉じるときに保存し直す", "another window is using this folder; it is saved again with the next change or on close")));
             }
             _ => return Ok(None),
         }

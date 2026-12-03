@@ -289,7 +289,8 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     let saved = match finish::keep(v, false) {
         Ok(()) => String::new(),
         Err(e) => {
-            v.dirty = true;
+            // Not when another window holds the folder: the loop would wait for it again at once
+            v.dirty = e.kind() != std::io::ErrorKind::WouldBlock;
             format!(" It couldn't be saved yet ({e}); diagwalk tries again with the next change, and when it closes.")
         }
     };
@@ -724,6 +725,11 @@ pub mod tests {
         let id = views[0].talk[3].sent.clone().unwrap();
         assert!(call(&mut views, "answer", json!({"question": "届かない", "answer": "届いていた。", "id": id})).0);
         assert_eq!((views[0].talk[3].a.as_str(), views[0].talk[3].failed), ("届いていた。", false));
+        // Another window holds the folder: not saved yet, and not tried again at once (it would wait again)
+        let held = crate::finish::lock(&views[0].page, false).unwrap().unwrap();
+        let (ok, said) = call(&mut views, "answer", json!({"question": "新しい", "answer": "x", "box": "b"}));
+        assert!(ok && said.contains("couldn't be saved yet") && !views[0].dirty, "{said}");
+        drop(held);
         // Once the relay is gone, chat isn't offered any more
         drop(relay);
         press(&mut views[0], "?\t\t");

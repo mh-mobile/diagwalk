@@ -501,7 +501,7 @@ unsafe extern "C" {
 
 /// Ends diagwalk when the terminal `fd` stays hung up for `wait` (10 s) while the screen loop has it. crossterm can be caught
 /// reading a closed pane for good (half an escape sequence, a cursor query not answered yet), at full CPU, never back
-/// to look at STOP or hung_up. What was answered is saved already (catch_up saves each change).
+/// to look at STOP or hung_up. What was answered is saved already (catch_up saves each change), unless another window held the folder then.
 /// 10 s: longer than the loop's own slow steps after a hangup (a save waiting 1 s for the folder lock, git grep in
 /// a big repository for a question's prompt), so it doesn't cut short what would end by itself.
 /// ponytail: agents still answering are left running (their groups aren't kept in one place); keep them in a list to kill them here
