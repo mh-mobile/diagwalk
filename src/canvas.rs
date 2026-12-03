@@ -188,7 +188,8 @@ impl Canvas {
         let mut notes: Vec<&Text> = d.texts.iter().filter(|t| t.owner == Owner::Back).collect();
         notes.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
-        let boxes: Vec<Span> = d.nodes.iter().map(|n| self.span(n.rect)).collect();
+        self.spans = d.nodes.iter().map(|n| self.span(n.rect)).collect();
+        let boxes = self.spans.clone();
         for t in notes {
             let s = trim(&t.s, 60);
             let r = self.row(t.y - t.size / 3.0);
@@ -209,9 +210,7 @@ impl Canvas {
             self.wire(d, n);
         }
         for n in 0..d.nodes.len() {
-            let span = self.span(d.nodes[n].rect);
-            self.spans.push(span);
-            self.node(d, n, span);
+            self.node(d, n, self.spans[n]);
         }
         for n in 0..d.edges.len() {
             self.name(d, n);
