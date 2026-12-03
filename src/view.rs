@@ -584,8 +584,8 @@ impl View {
             self.say = tr!("消した問答を戻した", "The deleted question is back").into();
             return true;
         }
-        // esc puts out what a lit up (the answer and its pick stay)
-        if k.code == KeyCode::Esc && self.typing.is_none() && self.named.take().is_some() {
+        // esc puts out what a lit up (the answer and its pick stay). Over open code, esc closes the code
+        if k.code == KeyCode::Esc && self.typing.is_none() && self.code.is_none() && self.named.take().is_some() {
             return true;
         }
         // If the agent was pointing, esc goes to where it was before (the code and the Q&A pick as they were then)
@@ -1087,6 +1087,7 @@ impl View {
             None => {}
         }
         let before = self.pointed.take().map_or_else(|| self.spot(), |p| p.0);
+        self.forget_x();
         self.code = None;
         match to {
             Target::Node(n) => self.go_to(Place::Node(n)),
@@ -2079,6 +2080,12 @@ pub mod tests {
         assert_eq!((v.named(), v.pointed.is_some(), v.state().1), (None, true, "esc で元の所へ"));
         press(&mut v, "\x1b");
         assert!(v.pointed.is_none());
+        // Over open code, esc closes the code first, as its keys below say
+        let mut v = view();
+        src(&mut v, 0, "a.rs");
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        press(&mut v, "→←ao\x1b");
+        assert!(v.code.is_none() && v.named().is_some());
     }
 
     #[test]
@@ -2102,6 +2109,10 @@ pub mod tests {
         v.come_from("a", &Mode::Play);
         press(&mut v, "\x1b");
         assert!(v.talk[0].gone, "back from another diagram");
+        let mut v = deleted();
+        v.point(Target::Node(1), "").unwrap();
+        press(&mut v, "\x1b");
+        assert!(v.talk[0].gone && v.pointed.is_none(), "esc goes back from where the agent pointed, as the state line says");
         // What main.rs calls for the rest
         let mut v = view();
         v.talk.push(said(Place::Whole, None, "一", "答え。"));
