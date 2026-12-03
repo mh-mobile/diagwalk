@@ -544,12 +544,15 @@ fn enter() -> std::io::Result<()> {
 }
 
 /// Puts the terminal back as far as it can. Nothing is said when it can't: the terminal may be gone (closed pane).
-/// A panic in any thread (the one making a prompt, say) puts the terminal back and quits like q, saving: else the
-/// screen would go on drawing over a terminal put back. The message shows after it.
+/// A panic in any thread (the one making a prompt, say) puts the terminal back and, while the screen loop has it,
+/// quits like q, saving: else the screen would go on drawing over a terminal put back. Not while the editor has the
+/// terminal: the summary being written there comes back first. The message shows after it.
 fn catch_panic() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        STOP.store(true, Ordering::Relaxed);
+        if LOOP.load(Ordering::Relaxed) {
+            STOP.store(true, Ordering::Relaxed);
+        }
         restore();
         hook(info);
     }));
@@ -1086,12 +1089,16 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_in_another_thread_quits_like_q() {
-        if let Some(out) = alone("tests::a_panic_in_another_thread_quits_like_q") {
+    fn a_panic_in_another_thread_quits_like_q_but_not_while_in_the_editor() {
+        if let Some(out) = alone("tests::a_panic_in_another_thread_quits_like_q_but_not_while_in_the_editor") {
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
         catch_panic();
+        // While the editor has the terminal, the summary being written isn't dropped
+        assert!(std::thread::spawn(|| panic!("making a prompt")).join().is_err());
+        assert!(!STOP.load(Ordering::Relaxed));
+        LOOP.store(true, Ordering::Relaxed);
         assert!(std::thread::spawn(|| panic!("making a prompt")).join().is_err());
         assert!(STOP.load(Ordering::Relaxed));
     }
