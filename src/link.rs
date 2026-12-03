@@ -78,7 +78,7 @@ pub fn open(run: &Path, hello: Value) -> std::io::Result<Link> {
     listen(sock_in(run)?, hello, None)
 }
 
-/// Like open, and every request (hello too) must carry the key ("key"). The key is written first, to <pid>.key (0600)
+/// Like open, and every request (hello too) must carry the key ("key"). The key is written to <pid>.key (0600)
 /// beside the socket, where only the owner (the window) can read it.
 pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
     let sock = sock_in(run)?;
@@ -86,11 +86,13 @@ pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let _ = std::fs::remove_file(&path); // left by an earlier process with the same pid
+    // The key goes after the socket is bound: a window clearing away the dead socket of an earlier process with
+    // the same pid removes its key too, which would be this one's if written before (mcp::windows checks only the socket)
+    let link = listen(sock, hello, Some(key.clone()))?;
+    let _ = std::fs::remove_file(&path); // left by that earlier process
+    // On failure the link is dropped, which removes the socket and the key
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(key.as_bytes())?;
-    listen(sock, hello, Some(key)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&path); // no socket, no key left behind
-    })
+    Ok(link)
 }
 
 /// The key a keyed socket wants (from its .key file), if it has one.
@@ -537,6 +539,28 @@ pub mod tests {
         assert!(!dir.join("1.sock").exists());
         dead(&dir.join("2.sock"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_keyed_link_writes_its_key_once_its_socket_is_new() {
+        let run = tmp("key").join("relay");
+        std::fs::create_dir_all(&run).unwrap();
+        // Left by an earlier process with this pid: a dead socket and its key
+        let sock = run.join(format!("{}.sock", std::process::id()));
+        drop(UnixListener::bind(&sock).unwrap());
+        std::fs::write(sock.with_extension("key"), "old").unwrap();
+        let link = open_keyed(&run, json!({"session": "s1"})).unwrap();
+        // A window that saw the dead socket removes it and its key only while the socket is still the dead one.
+        // A key written before the new socket could be removed that way, leaving the relay without one
+        let time = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert!(time(&sock.with_extension("key")) >= time(&sock), "the key is written after the socket is bound");
+        let key = key_of(&sock).unwrap();
+        assert_eq!((key.len(), std::fs::metadata(sock.with_extension("key")).unwrap().permissions().mode() & 0o777), (32, 0o600));
+        let hello = crate::mcp::send(&sock, &json!({"tool": "hello", "key": key}), Duration::from_secs(5)).unwrap();
+        assert_eq!(hello["session"], "s1");
+        drop(link);
+        assert!(!sock.exists() && !sock.with_extension("key").exists());
+        std::fs::remove_dir_all(run.parent().unwrap()).unwrap();
     }
 
     #[test]
