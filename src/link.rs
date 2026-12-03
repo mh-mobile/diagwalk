@@ -286,7 +286,7 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     let name = talk::name(&v.d, place);
     v.say = if ja() { format!("会話からの答えが付いた：{name}") } else { format!("An answer from the conversation was added: {name}") };
     // Saved at once, so a crash doesn't lose it. If that fails, the main loop tries again (dirty)
-    let saved = match finish::keep(v) {
+    let saved = match finish::keep(v, false) {
         Ok(()) => String::new(),
         Err(e) => {
             v.dirty = true;
@@ -694,7 +694,7 @@ pub mod tests {
         // look shows the waiting id
         assert!(look(&views, 0, false).contains(&format!("A: (sent to this conversation as [diagwalk] {id}; waiting for your answer)")));
         // Not saved while waiting (like a ? answer still arriving)
-        crate::finish::keep(&views[0]).unwrap();
+        crate::finish::keep(&views[0], false).unwrap();
         assert!(!dir.join("a.talk.json").exists());
         // Found by id: goes into the waiting question even with a different box (not added on top)
         let (ok, said) = call(&mut views, "answer", json!({"question": "なぜ？（言い換え）", "answer": "B が待つから。", "box": "c", "id": id}));

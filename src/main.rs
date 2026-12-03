@@ -331,7 +331,7 @@ fn start() -> Result<(), String> {
         for t in &mut v.talk {
             t.stop();
         }
-        match save(v) {
+        match save(v, true) {
             Ok(None) => {}
             Ok(Some(notice)) => notices.push(notice),
             Err(e) => failed.push(e),
@@ -390,12 +390,12 @@ fn plain() -> bool {
 
 /// Saves a view's questions. A talk file that can't be read is moved aside on the first try (Ok(Some) says so),
 /// and the second try writes a new one. Any other failure is an error.
-fn save(v: &View) -> Result<Option<String>, String> {
+fn save(v: &View, last: bool) -> Result<Option<String>, String> {
     let fail = |e: std::io::Error| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") };
-    match finish::keep(v) {
+    match finish::keep(v, last) {
         Ok(()) => Ok(None),
         // Moved aside: it is no longer there
-        Err(first) if !v.page.with_extension("talk.json").exists() => finish::keep(v).map(|()| Some(first.to_string())).map_err(fail),
+        Err(first) if first.kind() != std::io::ErrorKind::WouldBlock && !v.page.with_extension("talk.json").exists() => finish::keep(v, last).map(|()| Some(first.to_string())).map_err(fail),
         Err(e) => Err(fail(e)),
     }
 }
@@ -406,7 +406,7 @@ fn catch_up(views: &mut [View]) {
     for v in views.iter_mut() {
         v.listen();
         if std::mem::take(&mut v.dirty) {
-            match save(v) {
+            match save(v, false) {
                 Ok(None) => {}
                 Ok(Some(say)) | Err(say) => v.say = say,
             }

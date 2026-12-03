@@ -181,7 +181,7 @@ fn before(file: &Path) -> Option<(String, bool)> {
 pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Result<Option<(PathBuf, Option<String>)>> {
     let Some(first) = views.first() else { return Ok(None) };
     let path = first.page.with_extension("notes.md");
-    let _held = lock(&path);
+    let _held = lock(&path, true)?;
     // Every window's questions (another window may have asked more since), as the talk files have them
     let asked: Vec<(&View, Vec<talk::Talk>)> = views.iter().map(|v| (v, merged(v))).filter(|(_, asked)| !asked.is_empty()).collect();
     let old = match std::fs::read(&path) {
@@ -320,21 +320,26 @@ unsafe extern "C" {
 
 /// Holds the folder of the files beside a diagram while one window reads, merges and writes them: another window
 /// waits, so it never writes over what it didn't read. Let go when dropped. None where it can't lock (some network
-/// file systems), or when it is still held after a second (a stopped window, a hung disk): it goes on without, so the
-/// screen never freezes on it.
-fn lock(file: &Path) -> Option<std::fs::File> {
+/// file systems). Still held after a second (a stopped window, a hung disk), the save fails rather than freeze the
+/// screen or write over the other window's: it is done again with the next change, and on close. last (on close):
+/// it waits 5 s, then writes without the lock, else what was asked would be lost.
+/// ponytail: on close, a window still holding the folder may later write over it; a save it can merge needs a lock with a timeout of its own
+fn lock(file: &Path, last: bool) -> std::io::Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
-    let dir = std::fs::File::open(file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))).ok()?;
-    let start = std::time::Instant::now();
+    let Ok(dir) = std::fs::File::open(file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))) else { return Ok(None) };
+    let (start, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(if last { 5 } else { 1 }));
     loop {
         // SAFETY: a valid fd. 2 | 4 is LOCK_EX | LOCK_NB on macOS and Linux
         if unsafe { flock(dir.as_raw_fd(), 2 | 4) } == 0 {
-            return Some(dir);
+            return Ok(Some(dir));
         }
         match std::io::Error::last_os_error().kind() {
             std::io::ErrorKind::Interrupted => {}
-            std::io::ErrorKind::WouldBlock if start.elapsed() < std::time::Duration::from_secs(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            _ => return None,
+            std::io::ErrorKind::WouldBlock if start.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(20)),
+            std::io::ErrorKind::WouldBlock if !last => {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, tr!("別の窓がこのフォルダーを使っている", "another window is using this folder")));
+            }
+            _ => return Ok(None),
         }
     }
 }
@@ -342,9 +347,9 @@ fn lock(file: &Path) -> Option<std::fs::File> {
 /// Keeps each diagram's questions for the next time it is opened.
 /// A talk file that can't be read is moved aside first and nothing is written this time (Err says so);
 /// the next call writes all of this window's questions to a new file.
-pub fn keep(v: &View) -> std::io::Result<()> {
+pub fn keep(v: &View, last: bool) -> std::io::Result<()> {
     let path = v.page.with_extension("talk.json");
-    let _held = lock(&path);
+    let _held = lock(&path, last)?;
     let disk = saved(&path).map_err(|why| {
         // Moved aside: nothing this window wrote there is in a talk file now
         if !path.exists() {
@@ -381,10 +386,10 @@ mod tests {
         let mut v = view();
         assert!(notes(&[], Some("x"), true).unwrap().is_none());
         v.page = page;
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert!(!dir.join("a.talk.json").exists());
         v.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, Some("f.rs:3".into()), "問".into()) });
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert!(std::fs::read_to_string(dir.join("a.talk.json")).unwrap().contains("答"));
         let p = prompt(std::slice::from_ref(&v), None);
         assert!(p.contains("待ち受け → B：頼む") && p.contains("**問** 問（f.rs:3）") && p.contains("## 本筋に返すこと") && !p.contains("summary_before"), "{p}");
@@ -425,7 +430,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("a.notes.md.bak")).unwrap(), "人が書いたメモ");
         assert!(std::fs::read_to_string(&path).unwrap().contains("**問** 問"));
         v.talk[0].gone = true;
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert!(!dir.join("a.talk.json").exists(), "deleted questions aren't kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -461,28 +466,28 @@ mod tests {
         let ask = |v: &mut View, q: &str, parent: Option<(usize, usize)>| v.talk.push(Talk { a: format!("{q}の答え。"), done: true, ..Talk::new(Place::Node(0), parent, None, q.into()) });
         let on_disk = |v: &View| -> Vec<String> { talk::load(&v.d, &serde_json::Value::Array(saved(&v.page.with_extension("talk.json")).unwrap())).iter().map(|t| t.q.clone()).collect() };
         ask(&mut a, "a1", None);
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         // b opens the diagram after a's first answer
         b.talk = talk::load(&b.d, &serde_json::Value::Array(saved(&dir.join("a.talk.json")).unwrap()));
         ask(&mut b, "b1", None);
         ask(&mut b, "b1の枝", Some((1, 1)));
-        keep(&b).unwrap();
+        keep(&b, false).unwrap();
         ask(&mut a, "a2", None);
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         assert_eq!(on_disk(&a), ["a1", "b1", "b1の枝", "a2"], "each keeps the other's answers");
         let back = talk::load(&a.d, &serde_json::Value::Array(saved(&dir.join("a.talk.json")).unwrap()));
         assert_eq!(back[2].parent, Some((1, 1)), "a branch still hangs from its answer");
         // a deletes a1; b still shows it, and must not put it back
         talk::remove(&mut a.talk, 0);
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         ask(&mut b, "b2", None);
-        keep(&b).unwrap();
-        keep(&b).unwrap();
+        keep(&b, false).unwrap();
+        keep(&b, false).unwrap();
         assert_eq!(on_disk(&b), ["b1", "b1の枝", "a2", "b2"]);
         // b deletes b1 with its branch; a never saw them, and keeps the rest
         talk::remove(&mut b.talk, 1);
-        keep(&b).unwrap();
-        keep(&a).unwrap();
+        keep(&b, false).unwrap();
+        keep(&a, false).unwrap();
         assert_eq!(on_disk(&a), ["a2", "b2"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -548,9 +553,9 @@ mod tests {
         let (mut a, mut b) = (view(), view());
         (a.page, b.page) = (dir.join("a.html"), dir.join("a.html"));
         ask(&mut a, "a1");
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         ask(&mut b, "b1");
-        keep(&b).unwrap();
+        keep(&b, false).unwrap();
         // a quits last
         notes(std::slice::from_ref(&a), None, true).unwrap();
         let s = std::fs::read_to_string(dir.join("a.notes.md")).unwrap();
@@ -565,10 +570,10 @@ mod tests {
         let mut v = view();
         v.page = dir.join("a.html");
         ask(&mut v, "x1");
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         notes(std::slice::from_ref(&v), Some("- 確かめた"), true).unwrap();
         v.talk[0].gone = true;
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         notes(std::slice::from_ref(&v), None, false).unwrap();
         let s = std::fs::read_to_string(dir.join("a.notes.md")).unwrap();
         assert!(s.contains("- 確かめた") && !s.contains("x1"), "{s}");
@@ -678,10 +683,10 @@ mod tests {
         let talk = dir.join("talk-real.json");
         std::fs::write(&talk, "[]").unwrap();
         std::os::unix::fs::symlink(&talk, dir.join("a.talk.json")).unwrap();
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert!(read(&talk).contains("x1"));
         v.talk[0].gone = true;
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert!(is_link(&dir.join("a.talk.json")) && !talk.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -695,14 +700,14 @@ mod tests {
         let blocked = dir.join(format!("a.talk.json.{}.tmp", std::process::id()));
         ask(&mut v, "x1");
         std::fs::create_dir(&blocked).unwrap();
-        assert!(crate::save(&v).is_err(), "nothing was written");
+        assert!(crate::save(&v, false).is_err(), "nothing was written");
         std::fs::remove_dir(&blocked).unwrap();
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         ask(&mut v, "x2");
         std::fs::create_dir(&blocked).unwrap();
-        assert!(crate::save(&v).is_err());
+        assert!(crate::save(&v, false).is_err());
         std::fs::remove_dir(&blocked).unwrap();
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert_eq!(asked(&v), ["x1", "x2"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -713,10 +718,10 @@ mod tests {
         let mut v = view();
         v.page = dir.join("a.html");
         ask(&mut v, "x1");
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         std::fs::write(dir.join("a.talk.json"), "{broken").unwrap();
         ask(&mut v, "x2");
-        let said = crate::save(&v).unwrap().unwrap();
+        let said = crate::save(&v, false).unwrap().unwrap();
         assert!(said.contains("a.talk.json.bak"), "{said}");
         assert_eq!(asked(&v), ["x1", "x2"]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -728,11 +733,11 @@ mod tests {
         let (mut a, mut b) = (view(), view());
         (a.page, b.page) = (dir.join("a.html"), dir.join("a.html"));
         ask(&mut a, "a1");
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         ask(&mut b, "b1");
         // While a window holds the folder, another's save waits (else it could write over what it didn't read)
-        let held = lock(&a.page).unwrap();
-        let other = std::thread::spawn(move || keep(&b).unwrap());
+        let held = lock(&a.page, false).unwrap().unwrap();
+        let other = std::thread::spawn(move || keep(&b, false).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(asked(&a), ["a1"]);
         drop(held);
@@ -742,21 +747,27 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_held_too_long_is_saved_into_without_the_lock() {
+    fn a_folder_held_too_long_fails_the_save_but_the_last_one_waits_longer() {
         let dir = dir("held");
         let mut v = view();
         v.page = dir.join("a.html");
         ask(&mut v, "x1");
-        // Another window that never lets go (stopped, or on a hung disk)
-        let held = lock(&v.page).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let page = v.page.clone();
-        std::thread::spawn(move || tx.send(keep(&v).is_ok()).unwrap());
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "the save waited for good");
         let mut back = view();
-        back.page = page;
-        assert_eq!(asked(&back), ["x1"]);
+        back.page = v.page.clone();
+        // Another window that doesn't let go (stopped, or on a hung disk): the save fails in a second and writes nothing
+        // (it would write over what that window may still write), to be done again
+        let held = lock(&v.page, false).unwrap().unwrap();
+        let t = std::time::Instant::now();
+        let e = keep(&v, false).unwrap_err();
+        assert!(e.kind() == std::io::ErrorKind::WouldBlock && t.elapsed() < std::time::Duration::from_secs(3), "{e} {:?}", t.elapsed());
+        assert!(asked(&back).is_empty());
+        // On close it waits longer for the folder
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(keep(&v, true).is_ok()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
         drop(held);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+        assert_eq!(asked(&back), ["x1"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -766,7 +777,7 @@ mod tests {
         let mut a = view();
         a.page = dir.join("a.html");
         a.talk.push(Talk { chat: true, sent: Some("ID9".into()), failed: true, done: true, a: "couldn't send".into(), ..Talk::new(Place::Node(0), None, None, "Q9".into()) });
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         let mut b = view();
         b.page = a.page.clone();
         b.talk = on_disk(&b);
@@ -776,7 +787,7 @@ mod tests {
         assert_eq!(on_disk(&views[0])[0].a, "late answer.");
         // b saves something of its own: its copy of Q9 is unchanged since read, so the file's stays
         ask(&mut b, "b1");
-        keep(&b).unwrap();
+        keep(&b, false).unwrap();
         let back = on_disk(&b);
         assert_eq!((back[0].failed, back[0].a.as_str(), back.len()), (false, "late answer.", 2));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -789,7 +800,7 @@ mod tests {
         a.page = dir.join("a.html");
         a.talk.push(Talk { chat: true, sent: Some("ID1".into()), ..Talk::new(Place::Node(0), None, None, "Q1".into()) });
         a.talk[0].stop();
-        keep(&a).unwrap();
+        keep(&a, false).unwrap();
         let mut views = [view()];
         views[0].page = a.page.clone();
         views[0].talk = on_disk(&views[0]);
@@ -808,15 +819,15 @@ mod tests {
         for q in ["x1", "x2", "x3"] {
             ask(&mut v, q);
         }
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         // x x saves the deletion at once; esc brings it back (gone again false)
         v.talk[1].gone = true;
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         ask(&mut v, "x4");
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert_eq!(asked(&v), ["x1", "x3", "x4"]);
         v.talk[1].gone = false;
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert_eq!(asked(&v), ["x1", "x2", "x3", "x4"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -830,17 +841,17 @@ mod tests {
         v.page = dir.join("a.html");
         // Nothing asked and a broken file: keeping must not delete it
         std::fs::write(&file, "{broken").unwrap();
-        let why = keep(&v).unwrap_err().to_string();
+        let why = keep(&v, false).unwrap_err().to_string();
         assert!(why.contains("a.talk.json.bak") && !file.exists(), "{why}");
         assert_eq!(std::fs::read_to_string(dir.join("a.talk.json.bak")).unwrap(), "{broken");
         // A second broken file doesn't replace the first backup
         std::fs::write(&file, "{\"not\": \"a list\"}").unwrap();
         v.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
-        assert!(keep(&v).is_err());
+        assert!(keep(&v, false).is_err());
         assert_eq!(std::fs::read_to_string(dir.join("a.talk.json.bak")).unwrap(), "{broken");
         assert_eq!(std::fs::read_to_string(dir.join("a.talk.json.bak.1")).unwrap(), "{\"not\": \"a list\"}");
         // Then the questions are written to a new file, with no temp file left
-        keep(&v).unwrap();
+        keep(&v, false).unwrap();
         assert!(std::fs::read_to_string(&file).unwrap().contains("答"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temp file left");
         // A write that fails leaves the old file whole (it goes through a temp file)
