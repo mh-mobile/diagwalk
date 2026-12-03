@@ -1,4 +1,4 @@
-//! archify の HTML から、図の箱・線・文字を、座標と持ち主つきで取り出す。
+//! Takes the diagram's boxes, lines and text, with coordinates and owners, out of archify's HTML.
 
 use crate::text::{clean, flat};
 use crate::tr;
@@ -18,7 +18,7 @@ pub struct Node {
     pub label: String,
     pub kind: String,
     pub sub: String,
-    /// x, y, 幅, 高さ
+    /// x, y, width, height
     pub rect: [f64; 4],
 }
 
@@ -65,21 +65,21 @@ pub struct View {
 #[derive(Default)]
 pub struct Diagram {
     pub title: String,
-    /// x, y, 幅, 高さ
+    /// x, y, width, height
     pub area: [f64; 4],
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub texts: Vec<Text>,
     pub frames: Vec<[f64; 4]>,
     pub lines: Vec<[f64; 4]>,
-    /// シーケンス図の、ライフラインの上の細い帯（呼ばれて動いている間）
+    /// In a sequence diagram, the thin bars on the lifelines (while called and running)
     pub bars: Vec<[f64; 4]>,
     pub rev: Option<String>,
     pub sources: HashMap<usize, Vec<Source>>,
     pub views: Vec<View>,
 }
 
-/// まだ両端の箱が番号になっていない線。
+/// A line whose two end boxes aren't numbered yet.
 #[derive(Default)]
 struct Wire {
     key: String,
@@ -104,12 +104,12 @@ fn number(s: &str) -> Option<f64> {
     s.trim().trim_end_matches("px").parse().ok().filter(|n: &f64| n.is_finite())
 }
 
-/// 「M 1 2 L 3 4」のような文字列の中の数。
+/// The numbers in a string like "M 1 2 L 3 4".
 fn numbers(s: &str) -> Vec<f64> {
     s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).filter_map(|n| n.parse().ok()).filter(|n: &f64| n.is_finite()).collect()
 }
 
-/// 名前のない、まっすぐな 1 本の線。
+/// A single straight line with no name.
 fn straight(d: &str) -> Option<[f64; 4]> {
     let letters: String = d.chars().filter(|c| c.is_ascii_alphabetic()).collect();
     let n = numbers(d);
@@ -126,14 +126,14 @@ pub fn read(page: &str) -> Result<Diagram, String> {
     let mut stack: Vec<Level> = Vec::new();
     let mut ids: HashMap<String, usize> = HashMap::new();
     let mut boxes: Vec<Option<[f64; 4]>> = Vec::new();
-    // 線は、両端の箱が出そろってから番号にする
+    // Lines get their numbers once both end boxes have appeared
     let mut wires: Vec<Wire> = Vec::new();
     let mut wire_ids: HashMap<String, usize> = HashMap::new();
     let mut text: Option<Text> = None;
-    let mut depth = 0usize; // 図の svg の中にいる深さ
+    let mut depth = 0usize; // how deep inside the diagram's svg we are
     let mut heading: Option<String> = None;
     let mut proof: Option<String> = None;
-    let mut evidence = String::new(); // 図より前に書かれていることもあるので、最後に読む
+    let mut evidence = String::new(); // may be written before the diagram, so it's read last
 
     let mut emitter = DefaultEmitter::default();
     emitter.naively_switch_states(true);
@@ -234,7 +234,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                             };
                             keep(&mut d.texts, std::mem::replace(t, next));
                         } else if number(get("dx")).is_some_and(|dx| dx > 0.0) && !t.s.ends_with(' ') {
-                            // 横に空けて続ける文字（waterfall の「Wall-clock 1,200 ms」と「0 → 1,200 ms」）
+                            // Text continued with a space between (waterfall's "Wall-clock 1,200 ms" and "0 → 1,200 ms")
                             t.s.push(' ');
                         }
                     }
@@ -261,7 +261,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                                     .filter_map(|p| p.split_once(','))
                                     .filter_map(|(x, y)| Some((number(x)? + now.dx, number(y)? + now.dy)))
                                     .collect();
-                                // 戻りの線は、class ではなく stroke-dasharray で点線になる（シーケンス図）
+                                // Return lines are dotted through stroke-dasharray, not class (sequence diagrams)
                                 let dashed = if get("stroke-dasharray").is_empty() { "" } else { " dash" };
                                 wires[n].class = format!("{class}{dashed}");
                             }
@@ -391,10 +391,10 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     }
 }
 
-/// JSON に書いてあるのに、HTML から読めない。archify の HTML の形が変わったしるし。
-/// 図の種類で線の描き方が違う（waterfall や timeline には、読める線がない）ので、JSON と比べる。
+/// Written in the JSON but not readable from the HTML: a sign that archify's HTML shape changed.
+/// How lines are drawn differs by diagram type (waterfall and timeline have no readable lines), so it's compared with the JSON.
 pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
-    // 線は、from と to を持つもの（connections、messages、transitions など。種類で名前が違う）
+    // Lines are what have from and to (connections, messages, transitions and so on; the name differs by type)
     fn lines(v: &Value) -> bool {
         match v {
             Value::Object(m) => (m.get("from").is_some_and(Value::is_string) && m.get("to").is_some_and(Value::is_string)) || m.values().any(lines),
@@ -418,7 +418,7 @@ pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
     None
 }
 
-/// 見どころは HTML にない。JSON から足す。
+/// Views aren't in the HTML. Added from the JSON.
 pub fn add_views(d: &mut Diagram, data: &Value) {
     for v in data["meta"]["views"].as_array().into_iter().flatten() {
         let focus = v["focus"].as_array().into_iter().flatten().filter_map(|f| d.nodes.iter().position(|n| Some(n.id.as_str()) == f.as_str())).collect();
@@ -473,7 +473,7 @@ pub mod tests {
         assert_eq!(d.title, "題 & 名");
         assert_eq!(d.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(d.edges.iter().map(|e| (e.from, e.to, e.label.as_str())).collect::<Vec<_>>(), [(0, 1, "頼む"), (1, 2, "書く"), (1, 0, "返す")]);
-        assert!(d.frames.is_empty(), "地の四角や defs の中を枠にしない");
+        assert!(d.frames.is_empty(), "background rects and ones inside defs aren't taken as frames");
         assert_eq!(d.nodes[0].rect, [40.0, 40.0, 160.0, 60.0]);
     }
 
@@ -561,7 +561,7 @@ pub mod tests {
         for broken in [ok.replace("data-edge-to", "data-edge-target"), ok.replace("data-composition-points", "data-points")] {
             assert_eq!(doubt(&read(&broken).unwrap(), &joined), Some("線が読めない"), "{broken}");
         }
-        // 線を持たない種類（timeline、waterfall）では、線がなくても疑わない
+        // For types without lines (timeline, waterfall), having no lines isn't a cause for doubt
         let alone = page(900, 400, &boxed("a", 1, 1, "A"));
         assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"events": [{"lane": "a"}]})), None);
         let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs", "line": 1}]}]});

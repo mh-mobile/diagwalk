@@ -1,10 +1,10 @@
-//! 図を、文字の升に置き直す。
+//! Lays the diagram out again on a grid of character cells.
 
 use crate::svg::{Anchor, Diagram, Edge, Owner, Text};
 use crate::text::{trim, wide, width, wrap};
 use std::collections::HashMap;
 
-/// 升の文字。全角の右半分は Tail。
+/// The character in a cell. The right half of a full-width character is Tail.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Ink {
     Ch(char),
@@ -39,21 +39,21 @@ pub struct Span {
     pub bottom: i32,
 }
 
-/// 縦横の比を守るときの、1 桁と 1 行の長さ（1 行は 2 桁ぶんの高さ）。
+/// The length of one column and one row when keeping the aspect ratio (a row is as tall as 2 columns).
 pub fn square(per: f64) -> (f64, f64) {
     (per, 2.0 * per)
 }
 
 pub struct Canvas {
-    /// 1 桁と 1 行あたりの長さ。縦横の比は守らない
+    /// The length per column and per row. The aspect ratio isn't kept
     pub per: (f64, f64),
     area: [f64; 4],
     cells: HashMap<(i32, i32), Cell>,
-    /// 線ごとの、始まりから終わりまでの升
+    /// For each line, the cells from its start to its end
     pub tracks: Vec<Vec<(i32, i32)>>,
-    /// 箱ごとの場所
+    /// Where each box is
     pub spans: Vec<Span>,
-    /// 何か描いてある範囲
+    /// The area where something is drawn
     pub bounds: Span,
 }
 
@@ -98,7 +98,7 @@ impl Canvas {
 
     fn set(&mut self, r: i32, c: i32, ch: char, owner: Owner, part: Part) {
         match self.cells.get(&(r, c)).map(|x| x.ink) {
-            // 全角の片方だけが残らないように
+            // So half of a full-width character is never left on its own
             Some(Ink::Tail) => {
                 if let Some(left) = self.cells.get_mut(&(r, c - 1)) {
                     left.ink = Ink::Ch(' ');
@@ -132,7 +132,7 @@ impl Canvas {
     fn span(&self, [x, y, w, h]: [f64; 4]) -> Span {
         let (left, top) = (self.col(x), self.row(y));
         if h < 20.0 && (w > 2.0 * h || w < 20.0) {
-            // 帯（ウォーターフォール）は 1 行
+            // A bar (waterfall) is one row
             let top = self.row(y + h / 2.0);
             return Span { left, top, right: left.max(self.col(x + w) - 1), bottom: top };
         }
@@ -187,7 +187,7 @@ impl Canvas {
         }
         let mut notes: Vec<&Text> = d.texts.iter().filter(|t| t.owner == Owner::Back).collect();
         notes.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
+        let mut ends: HashMap<i32, i32> = HashMap::new(); // for each row, the column after where writing ended
         self.spans = d.nodes.iter().map(|n| self.span(n.rect)).collect();
         // Bars from different heights that round to one row would run into one ("Look up inventory" vanished
         // from a waterfall at `--print 80`): each goes at least a row below the bar above it
@@ -204,8 +204,8 @@ impl Canvas {
             let mut s = trim(&t.s, 60);
             let w = width(&s) as i32;
             let on = |r: i32, c: i32| boxes.iter().filter(move |b| b.top <= r && r <= b.bottom && b.left < c + w && c <= b.right);
-            // 頭だけ箱にかかる名前は、箱の右へずらす（あとで描く箱に隠れて「loop」が「oop」になっていた）
-            // ずらした先がまた箱にかかるなら、ずらさない（名前が箱の両側に分かれる）
+            // A name whose head alone is over a box moves to the box's right (hidden by the box drawn later, "loop" became "oop")
+            // If where it moves to is over a box again, it doesn't move (the name would be split on both sides of the box)
             let at = |r: i32| {
                 let c = self.start(t, w as usize).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
                 match on(r, c).find(|b| b.left <= c && c + w > b.right + 1) {
@@ -263,7 +263,7 @@ impl Canvas {
             self.write(r, s.left, &" ".repeat((s.right - s.left + 1) as usize), owner, Part::Fill);
         }
         self.frame(s, owner, Part::Border, "─│┌┐└┘");
-        // 高さの近い文字を 1 行にする
+        // Text at close heights goes on one row
         let mut inside: Vec<&Text> = mine().filter(|t| !away(t)).collect();
         inside.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
         let mut rows: Vec<Vec<&Text>> = vec![];
@@ -275,14 +275,14 @@ impl Canvas {
         }
         let high = (s.bottom - s.top - 1).max(0) as usize;
         if rows.len() > high {
-            // 入りきらないなら、名前を先に
+            // If they don't all fit, names first
             rows.sort_by_key(|row| !row.iter().any(|t| t.label));
             rows.truncate(high);
             rows.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
             // Say so at the end of the bottom border (a name's second line and class members just vanished)
             self.set(s.bottom, s.right - 1, '…', owner, Part::Border);
         }
-        // 行が余っていれば、長い言葉を折り返す
+        // With rows to spare, long words are wrapped
         let room = (s.right - s.left - 1).max(0) as usize;
         let mut spare = high - rows.len();
         let mut split: Vec<Vec<Text>> = vec![];
@@ -311,7 +311,7 @@ impl Canvas {
         }
     }
 
-    /// 箱の中の 1 行。いくつも並ぶなら、元の位置どおりに、重ねずに。
+    /// One row inside a box. If there are several, at their original positions, without overlapping.
     fn line(&mut self, r: i32, left: i32, right: i32, row: &[&Text], owner: Owner) {
         let room = (right - left + 1).max(0) as usize;
         if let [t] = row {
@@ -323,7 +323,7 @@ impl Canvas {
         let mut row: Vec<&&Text> = row.iter().collect();
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
         // If they don't all fit, the longest give way first, so a short one ("+", "PK", a member's name) stays whole
-        // (「-   as… Option<Askin…」 cut the name to 2 letters)
+        // ("-   as… Option<Askin…" cut the name to 2 letters)
         let full: Vec<usize> = row.iter().map(|t| width(&t.s)).collect();
         let mut most = full.iter().copied().max().unwrap_or(0);
         while most > 1 && full.iter().map(|&w| w.min(most)).sum::<usize>() + row.len() - 1 > room {
@@ -346,7 +346,7 @@ impl Canvas {
     }
 
     /// The cells a line turns at. A level line from a box's side runs on the box's inner rows, not along its
-    /// top or bottom border (「└──────┘────►└────」 looked as if it joined the corners).
+    /// top or bottom border ("└──────┘────►└────" looked as if it joined the corners).
     fn route(&self, e: &Edge) -> Vec<(i32, i32)> {
         let mut pts: Vec<(i32, i32)> = e.points.iter().map(|&(x, y)| (self.col(x), self.row(y))).collect();
         let any = (i32::MIN, i32::MAX);
@@ -395,7 +395,7 @@ impl Canvas {
                         ch = '┼';
                     }
                 }
-                // 枠の名前や注記の字は消さない（「Agent Runtime」が「Agent Runti│e」になっていた）。粒は通る
+                // Letters of frame names and notes aren't erased ("Agent Runtime" became "Agent Runti│e"). The dots pass through
                 if !self.lettered(y, x) {
                     self.set(y, x, ch, owner, Part::Wire);
                 }
@@ -429,7 +429,7 @@ impl Canvas {
         matches!(self.get(r, c), Some(Cell { owner: Owner::Node(_), .. }))
     }
 
-    /// 線の名前と矢の先。箱の上には書かない。
+    /// The line's name and arrowhead. Not written over boxes.
     fn name(&mut self, d: &Diagram, n: usize) {
         let e = &d.edges[n];
         let owner = Owner::Edge(n);
@@ -457,7 +457,7 @@ impl Canvas {
         if e.label.is_empty() {
             return;
         }
-        // 切れずに書ける所を、長い区間から探す。なければ、いちばん長い区間に切って書く
+        // Look for a place where it fits uncut, longest segments first. If none, write it cut in the longest segment
         let mut runs: Vec<&[(i32, i32)]> = pts.windows(2).collect();
         runs.sort_by_key(|w| -(2 * (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()));
         let whole = runs.iter().filter(|w| w[0].1 != w[1].1 || (w[0].0 - w[1].0).abs() - 3 >= width(&e.label) as i32);
@@ -475,7 +475,7 @@ impl Canvas {
             let last = spots.len() - 1;
             for (i, (r, c)) in spots.into_iter().enumerate() {
                 let cells = || (0..width(&s) as i32).map(|k| self.get(r, c + k));
-                // ほかの名前とくっつけない（「approved」「tool error」が「approvedtool error」に読めた）
+                // Not stuck to other names ("approved" and "tool error" read as "approvedtool error")
                 let apart = [c - 1, c + width(&s) as i32].iter().all(|&k| self.get(r, k).is_none_or(|x| !matches!(x.part, Part::Name | Part::Note)));
                 let empty = apart && cells().all(|x| x.is_none_or(|x| matches!(x.part, Part::Life | Part::Frame)));
                 let over = must && i == last && width(&s) > 1 && cells().all(|x| x.is_none_or(|x| !matches!(x.owner, Owner::Node(_)) && x.part != Part::Name));
@@ -486,10 +486,10 @@ impl Canvas {
         }
     }
 
-    /// 箱と線の名前が、たいてい切れずに入る、1 桁あたりの長さ。
+    /// The length per column at which box and line names mostly fit uncut.
     pub fn readable(d: &Diagram) -> f64 {
         let nodes = d.nodes.iter().filter(|n| n.rect[3] >= 20.0).map(|n| n.rect[2] / (width(&n.label) as f64 + 2.5));
-        // 線は短いものもあるので、線の名前のためには縮めすぎない
+        // Some lines are short, so don't shrink too much for the line names
         let level = |p: &[(f64, f64)]| (p[0].1 == p[1].1).then(|| (p[0].0 - p[1].0).abs());
         let edges = d
             .edges
@@ -497,7 +497,7 @@ impl Canvas {
             .filter(|e| !e.label.is_empty())
             .filter_map(|e| e.points.windows(2).filter_map(level).max_by(f64::total_cmp).map(|len| len / (width(&e.label) as f64 + 5.0)))
             .map(|per| per.max(5.5));
-        // 1 つだけ長い名前に合わせて、全体を大きくしない
+        // Don't enlarge everything to fit one long name
         let mut all: Vec<f64> = nodes.chain(edges).collect();
         all.sort_by(f64::total_cmp);
         all.get(all.len() / 5).copied().unwrap_or(8.0).clamp(3.5, 8.0)
@@ -613,7 +613,7 @@ mod tests {
         assert!(all.contains("Payment failure") && all.contains("alert") && !all.contains('…'), "{all}");
         let low = Canvas::new(&d, (9.0, 20.0)).text().join("\n");
         assert!(low.contains("Payment") && low.contains('…'), "{low}");
-        // 余りが足りなければ、最後の行だけが切れる
+        // If spare rows run short, only the last row is cut
         let d = read(&page(900, 400, &boxed("a", 40, 40, "とても長い名前がいくつもいくつも続いている箱の名前です"))).unwrap();
         for y in [6.0, 8.0, 12.0, 15.0, 20.0, 30.0] {
             let all = Canvas::new(&d, (9.0, y)).text();
@@ -630,7 +630,7 @@ mod tests {
 
     #[test]
     fn names_of_lines_dont_touch_each_other() {
-        // 右の線が「wxyz」の右側をふさぐので、左に書こうとすると「abcd」とくっつく
+        // The right line blocks the right side of "wxyz", so writing it on the left would stick it to "abcd"
         let body = wire("e", "a", "b", "100,100;100,300", "abcd") + &wire("f", "a", "b", "199,100;199,300", "wxyz") + &wire("g", "a", "b", "226,100;226,300", "")
             + &boxed("a", 20, 400, "A") + &boxed("b", 300, 400, "B");
         let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
@@ -650,7 +650,7 @@ mod tests {
         let body = r#"<text x="20" y="200">Agent Runtime</text>"#.to_string() + &wire("e", "a", "b", "80,100;80,300", "") + &boxed("a", 1, 1, "A") + &boxed("b", 300, 400, "B");
         let c = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0));
         assert!(c.text().join("\n").contains("Agent Runtime"), "{}", c.text().join("\n"));
-        assert!(c.tracks[0].len() > 8, "粒は、字の上も通る：{}", c.tracks[0].len());
+        assert!(c.tracks[0].len() > 8, "the dots pass over text too: {}", c.tracks[0].len());
     }
 
     #[test]
@@ -671,7 +671,7 @@ mod tests {
         assert!(all.contains("Planning loop"), "{all}");
         let d = read(&page(900, 400, &(boxed("a", 20, 20, "A") + &boxed("b", 215, 20, "B") + note))).unwrap();
         let all = Canvas::new(&d, square(9.0)).text().join("\n");
-        assert!(!all.contains("Planning loop") && !all.contains("│Pl") && !all.contains("nin"), "箱の間に分けない：{all}");
+        assert!(!all.contains("Planning loop") && !all.contains("│Pl") && !all.contains("nin"), "not split between the boxes: {all}");
     }
 
     #[test]
@@ -691,7 +691,7 @@ mod tests {
     fn a_participant_that_is_working_has_a_bar_on_its_lifeline() {
         let body = boxed("a", 20, 20, "A") + r#"<line x1="100" y1="80" x2="100" y2="400"/><rect x="95" y="150" width="10" height="100" rx="3" class="c-mask"/><rect x="95" y="150" width="10" height="100" rx="3" class="c-backend"/><rect x="300" y="300" width="200" height="12" class="c-lane"/>"#;
         let d = read(&page(900, 500, &body)).unwrap();
-        assert_eq!(d.bars.len(), 1, "覆いと、横長の四角は帯ではない");
+        assert_eq!(d.bars.len(), 1, "the mask and the wide rect aren't bars");
         let c = Canvas::new(&d, square(9.0));
         let col: String = (c.row(0.0)..=c.row(500.0)).map(|r| match c.get(r, c.col(100.0)) { Some(Cell { ink: Ink::Ch(ch), .. }) => *ch, _ => ' ' }).collect();
         assert!(col.contains("┊┃") && col.contains("┃┊"), "{col}");

@@ -1,4 +1,4 @@
-//! archify の図を、ターミナルで動かして読む。HTML と同じものを見ていて、今の状態のまま HTML でも開ける。
+//! Reads archify diagrams by moving through them in the terminal. Shows the same thing as the HTML, and can open the HTML in the current state.
 
 mod ask;
 mod canvas;
@@ -122,18 +122,20 @@ fn args(list: impl Iterator<Item = OsString>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// 会話の id（claude も codex も UUID の形：8-4-4-4-12 字の 16 進をハイフンでつなぐ）。codex の引数にもなるので、ほかの形は取らない。
+/// A conversation id (claude and codex both use the UUID shape: 8-4-4-4-12 hex digits joined by hyphens).
+/// It also becomes a codex argument, so no other shape is taken.
 fn is_id(s: &str) -> bool {
     s.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && s.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
 }
 
-/// 図か。*.json で一緒に渡される、archify の控えとロック（.archify-delivery-lock.json などの隠しファイルも）、前の問答は外す。
+/// Whether it's a diagram. Leaves out archify's records and locks passed along in *.json
+/// (hidden ones like .archify-delivery-lock.json too) and earlier questions.
 fn is_diagram(f: &Path) -> bool {
     let name = f.file_name().unwrap_or_default().to_string_lossy();
     !name.starts_with('.') && ![".delivery.json", ".delivery-pending.json", ".delivery-lock.json", ".receipt.json", ".talk.json"].iter().any(|s| name.ends_with(s))
 }
 
-/// フォルダーの直下にある図。名前の順に（順が大事な図は 1-、2- で始まる）。
+/// The diagrams directly in the folder. In name order (diagrams whose order matters start with 1-, 2-).
 fn diagrams(dir: &Path) -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> =
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json") && is_diagram(p)).collect();
@@ -141,14 +143,14 @@ fn diagrams(dir: &Path) -> Vec<PathBuf> {
     all
 }
 
-/// 話題のフォルダー（home の直下）のうち、中の図の JSON がいちばん新しいもの。フォルダーの時刻は、問答やまとめを書いても変わるので見ない。
+/// The topic folder (directly in home) whose diagram JSON is newest. The folder's own time isn't used: writing questions or a summary changes it too.
 fn newest(home: &Path) -> Option<PathBuf> {
     let time = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     std::fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.is_dir()).filter_map(|d| Some((diagrams(&d).iter().filter_map(time).max()?, d))).max().map(|(_, d)| d)
 }
 
-/// 開く図。フォルダーは中の図に広げ、渡された順に並べる。何も渡されなければ、図がいちばん新しい話題のフォルダー。
-/// そのときは diagwalk が選んだ図なので、渡された --repo と --session は覚えさせない（前に覚えたものを読むだけ）。
+/// The diagrams to open. Folders expand to the diagrams in them, in the order given. With nothing given, the topic folder with the newest diagram.
+/// Then diagwalk chose the diagrams, so the given --repo and --session aren't remembered for them (only what was remembered before is read).
 fn choose(a: &mut Args, home: &Path) -> Result<Vec<PathBuf>, String> {
     if a.files.is_empty() {
         if a.repo.is_some() || a.session.is_some() {
@@ -178,7 +180,7 @@ fn ours(memo: &Path, like: fn(&str) -> bool) -> bool {
     }
 }
 
-/// 図を作った会話の id を、図の隣に覚えておく。渡されなければ、前に覚えたもの。
+/// Remembers the id of the conversation that made the diagram, beside the diagram. If none is given, the one remembered before.
 fn remember(file: &Path, session: Option<&str>) -> Option<String> {
     let memo = file.with_extension("session");
     if let Some(s) = session.filter(|_| ours(&memo, is_id)) {
@@ -188,7 +190,7 @@ fn remember(file: &Path, session: Option<&str>) -> Option<String> {
 }
 
 fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View, String> {
-    // 一度渡されたリポジトリを、次からも使う
+    // A repository given once is used from then on
     let memo = file.with_extension("repo");
     let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
     let given = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir());
@@ -217,7 +219,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         if ja() { format!("archify{version} の HTML の形が変わったかもしれない（{what}）") } else { format!("archify{version} may have changed its HTML ({what})") }
     });
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
-    // 会話の記録があるエージェントに聞く（写せる）。記録がなければ、入っているほうに、写さずに聞く
+    // Ask the agent that has the conversation's record (it can be copied). Without a record, ask whichever is installed, without copying
     let session = remember(file, session);
     v.conversation = session.clone();
     v.relays = link::dir().join("relay");
@@ -228,7 +230,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         eprintln!("{}{}{w}", file.display(), tr!("：", ": "));
         v.say = w;
     }
-    // 前に聞いたこと
+    // What was asked before
     match finish::saved(&v.page.with_extension("talk.json")) {
         Ok(list) => {
             v.talk = talk::load(&v.d, &serde_json::Value::Array(list));
@@ -261,7 +263,7 @@ fn main() -> ExitCode {
 }
 
 fn start() -> Result<(), String> {
-    // MCP サーバー：標準出力には JSON-RPC だけ
+    // MCP server: only JSON-RPC on stdout
     if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::serve().map_err(|e| e.to_string());
     }
@@ -283,7 +285,7 @@ fn start() -> Result<(), String> {
             Err(why) => bad.push(if ja() { format!("{} を開けません：{why}", f.display()) } else { format!("can't open {}: {why}", f.display()) }),
         }
     }
-    // 1 つがだめでも、ほかは開く
+    // Even if one fails, the others open
     if views.is_empty() {
         return Err(bad.join("\n"));
     }
@@ -307,7 +309,7 @@ fn start() -> Result<(), String> {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
     }
     let asked_before: Vec<usize> = views.iter().map(|v| v.talk.len()).collect();
-    // エージェント（diagwalk mcp）から頼まれる口。終わるとき（落ちたときも）にソケットを消す
+    // Where the agent (diagwalk mcp) makes requests. The socket is removed on exit (on a crash too)
     let link = match link::open(&link::dir(), link::hello(&views)) {
         Ok(l) => Some(l),
         Err(e) => {
@@ -333,7 +335,7 @@ fn start() -> Result<(), String> {
         failed.push(if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") });
         None
     });
-    // 開いて見ただけなら、前のまとめをそのまま残す
+    // If the diagrams were only opened and looked at, the earlier summary stays as it is
     let added = views.iter().zip(&asked_before).any(|(v, &n)| v.talk.len() > n);
     let new = added || views.iter().any(|v| v.talk.iter().any(|t| t.gone));
     let mut wrote = None;
@@ -366,13 +368,13 @@ fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Resul
     for v in views {
         let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
         if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
-            break; // 読み手が先に閉じた
+            break; // the reader closed first
         }
     }
     if failed { Err(tr!("開けなかった図がある（理由は上に）", "Some diagrams couldn't be opened (why is above)").into()) } else { Ok(()) }
 }
 
-/// 罫線を全角で出す端末か。
+/// Whether the terminal draws box-drawing characters full-width.
 fn plain() -> bool {
     let _ = execute!(stdout(), cursor::MoveTo(0, 0), Print('─'));
     cursor::position().is_ok_and(|p| p.0 > 1)
@@ -437,19 +439,19 @@ fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Resul
     done
 }
 
-/// マウスと貼り付けを受け取る、受け取らない。
+/// Turns receiving mouse and paste on or off.
 fn reach(on: bool) -> std::io::Result<()> {
     if on { execute!(stdout(), EnableMouseCapture, EnableBracketedPaste) } else { execute!(stdout(), DisableMouseCapture, DisableBracketedPaste) }
 }
 
-/// 下書きをエディタで直す。そのあいだ、画面はエディタのもの。
+/// Edits the draft in an editor. Meanwhile, the screen belongs to the editor.
 fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Option<String>> {
     let path = std::env::temp_dir().join(format!("diagwalk-draft-{}.md", std::process::id()));
     std::fs::write(&path, draft)?;
     let editor = ["VISUAL", "EDITOR"].into_iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())).unwrap_or("vi".into());
     reach(false)?;
     ratatui::restore();
-    // 「code --wait」のような指定も動くように、シェルに渡す。場所は引数で渡し、解釈させない
+    // Passed to the shell so settings like "code --wait" work too. The path goes as an argument, not interpreted
     let done = std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "diagwalk"]).arg(&path).status();
     *term = ratatui::try_init()?;
     reach(true)?;
@@ -464,7 +466,7 @@ fn read_draft(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|b| text::clean(&String::from_utf8_lossy(&b)))
 }
 
-/// 終わったら、確かめたまとめ（あれば）。
+/// When done, the checked summary (if any).
 fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
     let (mut at, mut last) = (0, Instant::now());
@@ -477,13 +479,13 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
         term.draw(|f| {
             ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut());
-            // 打っている間だけ、本物のカーソルを打つ所へ（IME の候補と変換中の字が、そこに出る）
+            // Only while typing, put the real cursor where text goes (the IME's candidates and text being converted show there)
             if let Some(p) = views[at].seen.caret {
                 f.set_cursor_position(p);
             }
         })?;
         execute!(stdout(), terminal::EndSynchronizedUpdate)?;
-        // 動いている間は 1 秒に 30 回。止まっていれば、押されるまでほとんど何もしない
+        // 30 times a second while moving. When still, almost nothing happens until a key is pressed
         let busy = match &finish {
             Some(f) => !f.done,
             None => views[at].moving() || views.iter().any(|v| v.waiting() > 0),
@@ -539,7 +541,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                 }
             }
         }
-        // エージェントの頼み。止まっていても、待つのは 400 ms まで
+        // The agent's requests. Even when still, they wait at most 400 ms
         for ask in asks.into_iter().flat_map(Receiver::try_iter).filter(|a| !a.late()) {
             let _ = ask.reply.send(link::answer(views, at, finish.is_some(), &ask.req));
         }
@@ -563,7 +565,7 @@ fn pass(v: &mut View, finish: Option<&mut Finish>, dt: f64) {
     }
 }
 
-/// 見ている所をずらす（升）。
+/// Shifts the viewed area (in cells).
 fn pan(v: &mut View, dx: f64, dy: f64) {
     if let Some(cam) = &mut v.cam {
         (cam.0, cam.1) = (cam.0 + dx, cam.1 + dy);
@@ -574,7 +576,7 @@ fn pan(v: &mut View, dx: f64, dy: f64) {
 fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
     let wheel = |up: bool| if up { -3i32 } else { 3 };
     match kind {
-        // 図の上でだけ（右の欄やコードの上で横になでても、図は動かさない）
+        // Only over the diagram (a sideways swipe over the right panel or code doesn't move it)
         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if v.code.is_none() && v.seen.map.contains(p) => pan(v, if kind == MouseEventKind::ScrollLeft { -6.0 } else { 6.0 }, 0.0),
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let by = wheel(kind == MouseEventKind::ScrollUp);
@@ -584,7 +586,7 @@ fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
                 let most = c.lines.as_ref().map_or(0, |l| l.len().saturating_sub(1));
                 c.top = c.top.saturating_add_signed(by as isize).min(most);
             } else {
-                // 図は動かす。トラックパッドの 2 本指はホイールとして届くので、大きさを変えると一気に 6 倍になっていた
+                // The wheel moves the diagram. Two-finger trackpad scrolling arrives as the wheel, so zooming with it jumped 6x at once
                 pan(v, 0.0, by as f64);
             }
         }
@@ -650,7 +652,7 @@ mod tests {
         for bad in ["--session ${CLAUDE_SESSION_ID}", "--session", "--session ../../x"] {
             assert_eq!(parse(bad).unwrap().session, None, "{bad}");
         }
-        // 36 字の 16 進とハイフンでも、UUID の形でなければ取らない（codex の引数になる）
+        // Even 36 characters of hex and hyphens aren't taken unless UUID-shaped (it becomes a codex argument)
         assert!(is_id("01a23ad6-8c5e-7281-a2ed-07b4244e5003") && is_id(id));
         for bad in ["-1a23ad6-8c5e-7281-a2ed-07b4244e5003", "------------------------------------", "01a23ad68-c5e-7281-a2ed-07b4244e5003", "01a23ad6-8c5e-7281-a2ed-07b4244e500g", "01a23ad6-8c5e-7281-a2ed-07b4244e5003-"] {
             assert!(!is_id(bad), "{bad}");
@@ -670,9 +672,9 @@ mod tests {
         mouse(&mut v, MouseEventKind::Up(MouseButton::Left), empty.into());
         mouse(&mut v, MouseEventKind::ScrollUp, (5, 5).into());
         mouse(&mut v, MouseEventKind::ScrollRight, (5, 5).into());
-        assert_eq!((v.cam.unwrap(), v.zoom), ((cam.0 + 1.0, cam.1 - 5.0), 1.0), "ホイールでは動かすだけ");
+        assert_eq!((v.cam.unwrap(), v.zoom), ((cam.0 + 1.0, cam.1 - 5.0), 1.0), "the wheel only moves");
         mouse(&mut v, MouseEventKind::ScrollRight, (139, 5).into());
-        assert_eq!(v.cam.unwrap(), (cam.0 + 1.0, cam.1 - 5.0), "右の欄の上では、図は動かない");
+        assert_eq!(v.cam.unwrap(), (cam.0 + 1.0, cam.1 - 5.0), "the diagram doesn't move over the right panel");
         mouse(&mut v, MouseEventKind::ScrollDown, (139, 5).into());
         assert_eq!(v.scroll, 3);
         v.talk.push(view::tests::said(talk::Place::Whole, None, "問", "文。"));
@@ -687,8 +689,8 @@ mod tests {
         let home = std::env::temp_dir().join(format!("diagwalk-shelf-{}", std::process::id()));
         let names = |files: Vec<PathBuf>| -> Vec<String> { files.iter().map(|p| p.strip_prefix(&home).unwrap().display().to_string()).collect() };
         let none = |a: &mut Args| choose(a, &home).unwrap_err();
-        assert!(none(&mut Args::default()).contains("/diagwalk"), "話題のフォルダーがなければ、作り方を言う");
-        // 名前と逆の順に書く（時刻の順と名前の順が違う）。古いほうの話題に、図でないものと、深い所の図を、あとから書く
+        assert!(none(&mut Args::default()).contains("/diagwalk"), "with no topic folder, it says how to make one");
+        // Written in reverse name order (time order differs from name order). A non-diagram and a deeper diagram are written later into the older topic
         for f in [
             "run/relay/1.sock",
             "b-old/m.json",
@@ -716,8 +718,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         let mut a = Args { repo: Some("/r".into()), session: Some("3001a980-f25f-4182-beda-e82d8010abd5".into()), ..Default::default() };
-        assert_eq!(names(choose(&mut a, &home).unwrap()), ["a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json"], "直下の図の JSON がいちばん新しい話題");
-        assert_eq!((a.repo, a.session), (None, None), "選んだ図には、渡された --repo と --session を覚えさせない");
+        assert_eq!(names(choose(&mut a, &home).unwrap()), ["a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json"], "the topic whose own diagram JSON (directly inside) is newest");
+        assert_eq!((a.repo, a.session), (None, None), "chosen diagrams don't remember the given --repo and --session");
         assert!(a.dropped[0].contains("--repo と --session は使わない"), "and says so");
         let given = ["b-old", "x.json", "x.talk.json", "a-new/", "b-old/a.delivery.json", "b-old/.dot"].map(|f| home.join(f)).to_vec();
         let opened = names(choose(&mut Args { files: given.clone(), repo: Some(home.clone()), ..Default::default() }, &home).unwrap());
@@ -727,7 +729,7 @@ mod tests {
         for gone in ["a-new", "b-old"] {
             std::fs::remove_dir_all(home.join(gone)).unwrap();
         }
-        assert!(none(&mut Args::default()).contains("/diagwalk"), "直下の図と run/ は話題ではない");
+        assert!(none(&mut Args::default()).contains("/diagwalk"), "a diagram directly in home and run/ aren't topics");
         std::fs::remove_dir_all(&home).unwrap();
         assert!(none(&mut Args::default()).contains("/diagwalk"));
     }
@@ -776,11 +778,11 @@ mod tests {
             }
         };
         open(vec![]);
-        assert!(!json.with_extension("repo").exists() && !json.with_extension("session").exists(), "引数なしで開いた図には書かない");
+        assert!(!json.with_extension("repo").exists() && !json.with_extension("session").exists(), "nothing is written for a diagram opened without arguments");
         open(vec![home.join("t")]);
-        assert!(json.with_extension("repo").exists() && json.with_extension("session").exists(), "フォルダーを渡せば覚える");
+        assert!(json.with_extension("repo").exists() && json.with_extension("session").exists(), "remembered when a folder is given");
         let v = load(&choose(&mut Args::default(), &home).unwrap()[0], None, None).unwrap();
-        assert_eq!((v.repo, v.conversation.as_deref()), (Some(home.join("t/r")), Some(id)), "覚えたものは、引数なしでも読む");
+        assert_eq!((v.repo, v.conversation.as_deref()), (Some(home.join("t/r")), Some(id)), "what was remembered is read even without arguments");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -870,15 +872,15 @@ mod tests {
         load(&file, Some(&dir.join("r")), None).unwrap();
         assert_eq!(load(&file, None, None).unwrap().repo, Some(dir.join("r")));
         std::fs::remove_dir_all(dir.join("r")).unwrap();
-        assert_eq!(load(&file, None, None).unwrap().repo, None, "なくなったリポジトリは使わない");
+        assert_eq!(load(&file, None, None).unwrap().repo, None, "a repository that's gone isn't used");
         let id = "3001a980-f25f-4182-beda-e82d8010abd5";
         assert_eq!(remember(&file, None), None);
         assert_eq!(remember(&file, Some(id)).as_deref(), Some(id));
         assert_eq!(remember(&file, None).as_deref(), Some(id));
-        // 記録のない会話は、覚えていても写さない
+        // A conversation without a record isn't copied, even if remembered
         assert_eq!(load(&file, None, Some(id)).unwrap().session, None);
         std::fs::write(file.with_extension("session"), "--x").unwrap();
-        assert_eq!(remember(&file, None), None, "壊れた控えは使わない");
+        assert_eq!(remember(&file, None), None, "a broken memo isn't used");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
