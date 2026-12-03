@@ -24,7 +24,7 @@ use std::io::{IsTerminal, Write, stdout};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use text::ja;
@@ -308,6 +308,10 @@ fn start() -> Result<(), String> {
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
     }
+    // A terminal crossterm can't wait on (stdin opened from /dev/tty, on macOS) would leave a blank screen at full CPU
+    if event::poll(Duration::ZERO).is_err() {
+        return Err(tr!("この端末からは読めません。端末でそのまま開いてください（--print なら文字で出せます）", "Can't read this terminal; open it in a terminal as it is (--print prints it as text)").into());
+    }
     let asked_before: Vec<usize> = views.iter().map(|v| v.talk.len()).collect();
     // Where the agent (diagwalk mcp) makes requests. The socket is removed on exit (on a crash too)
     let link = match link::open(&link::dir(), link::hello(&views)) {
@@ -318,6 +322,7 @@ fn start() -> Result<(), String> {
         }
     };
     let done = run(&mut views, link.as_ref().map(|l| &l.rx));
+    LOOP.store(false, Ordering::Relaxed);
     // Everything is saved before the terminal is put back: after a hangup, nothing about the terminal may come first
     // Try every save; say at the end what couldn't be done
     let mut failed: Vec<String> = vec![];
@@ -411,13 +416,18 @@ fn catch_up(views: &mut [View]) {
 
 /// Set when the pane is closed (SIGHUP) or diagwalk is told to stop (SIGTERM): it then quits like q.
 static STOP: AtomicBool = AtomicBool::new(false);
-/// Set by the first SIGTERM: a second one ends diagwalk at once (say it is waiting for the editor)
-static TERM: AtomicBool = AtomicBool::new(false);
+/// When the first SIGTERM came (ms on the monotonic clock, 0: none yet). A second one 2 s or more later ends diagwalk
+/// at once (say it is waiting for the editor); one sent right after it (kill twice from a script) still lets it save.
+static TERM: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn stop(sig: i32) {
     STOP.store(true, Ordering::Relaxed);
     // Never on a second SIGHUP: a closed pane may send two, and the questions must still be saved
-    if sig == 15 && TERM.swap(true, Ordering::Relaxed) {
+    if sig != 15 {
+        return;
+    }
+    let now = ms() + 1;
+    if TERM.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_err_and(|first| now >= first + 2000) {
         // SAFETY: signal and raise may be called in a signal handler. None is SIG_DFL: SIGTERM's own action ends the process
         unsafe {
             signal(15, None);
@@ -426,9 +436,26 @@ extern "C" fn stop(sig: i32) {
     }
 }
 
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: std::ffi::c_long,
+}
+
 unsafe extern "C" {
     fn signal(sig: i32, handler: Option<extern "C" fn(i32)>) -> usize;
     fn raise(sig: i32) -> i32;
+    fn clock_gettime(clock: i32, t: *mut Timespec) -> i32;
+}
+
+/// The monotonic clock in ms. clock_gettime may be called in a signal handler (Instant isn't said to be safe there).
+fn ms() -> u64 {
+    // CLOCK_MONOTONIC
+    const CLOCK: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: fills in one timespec
+    unsafe { clock_gettime(CLOCK, &mut t) };
+    t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000
 }
 
 /// Quit like q on SIGHUP and SIGTERM (1 and 15 on macOS and Linux): save the questions, put the terminal back.
@@ -465,6 +492,34 @@ fn hung_up(fd: i32, ms: i32) -> bool {
     unsafe { poll(&mut p, 1, ms) > 0 && p.revents & 0x38 != 0 }
 }
 
+/// Whether the screen loop has the terminal: not while the editor has it, nor once the loop has ended (the saves run then).
+static LOOP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn _exit(code: i32) -> !;
+}
+
+/// Ends diagwalk when the terminal `fd` stays hung up for 3 s while the screen loop has it. crossterm can be caught
+/// reading a closed pane for good (half an escape sequence, a cursor query not answered yet), at full CPU, never back
+/// to look at STOP or hung_up. What was answered is saved already (catch_up saves each change).
+/// The 3 s are more than a save in the loop waits for the folder lock (1 s, finish::lock).
+/// ponytail: agents still answering are left running (their groups aren't kept in one place); keep them in a list to kill them here
+fn watch(fd: i32) {
+    std::thread::spawn(move || {
+        let mut since = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            // Not hung_up(fd, long): unread input wakes poll at once
+            if !LOOP.load(Ordering::Relaxed) || !hung_up(fd, 0) {
+                since = None;
+            } else if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+                // SAFETY: ends the process without running anything more (the main thread may be stuck anywhere)
+                unsafe { _exit(1) };
+            }
+        }
+    });
+}
+
 /// The terminal is left as it was put back (the screen is ended by `start`, after saving).
 fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     // Not ratatui::init: its panic hook reports a failed restore with eprintln!, which panics again (abort) once the pane is closed
@@ -474,6 +529,8 @@ fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Resul
         hook(info);
     }));
     catch_stop();
+    LOOP.store(true, Ordering::Relaxed);
+    watch(0);
     enter()?;
     // Never dropped: dropping says with eprintln! when it can't show the cursor, which panics once the pane is closed.
     // restore() shows the cursor
@@ -500,12 +557,15 @@ fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Opt
     let path = draft_file(draft)?;
     let editor = ["VISUAL", "EDITOR"].into_iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())).unwrap_or("vi".into());
     restore();
+    LOOP.store(false, Ordering::Relaxed);
     // Passed to the shell so settings like "code --wait" work too. The path goes as an argument, not interpreted
     let done = std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "diagwalk"]).arg(&path).status();
-    enter()?;
-    term.clear()?;
+    LOOP.store(true, Ordering::Relaxed);
+    // Before the screen is taken back: that fails once the pane is closed, and the file would be left behind
     let text = read_draft(&path);
     let _ = std::fs::remove_file(&path);
+    enter()?;
+    term.clear()?;
     Ok(text.filter(|_| done.is_ok_and(|s| s.success())))
 }
 
@@ -548,7 +608,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
             None => views[at].moving() || views.iter().any(|v| v.waiting() > 0),
         };
         // diagwalk waits for input itself and asks crossterm only for what is already there (see hung_up).
-        // ponytail: a hangup in the microseconds between the two still sends crossterm into its loop; closing it needs reading the terminal ourselves
+        // A hangup in the microseconds between the two still sends crossterm into its loop: watch ends it then
         if hung_up(0, if busy { 33 } else { 400 }) {
             return Ok(None);
         }
@@ -960,27 +1020,27 @@ mod tests {
     }
 
     #[test]
-    fn a_second_sigterm_ends_it_but_a_second_sighup_does_not() {
+    fn a_second_sigterm_2_s_later_ends_it_but_one_right_after_or_a_second_sighup_does_not() {
         use std::os::unix::process::ExitStatusExt;
+        const NAME: &str = "tests::a_second_sigterm_2_s_later_ends_it_but_one_right_after_or_a_second_sighup_does_not";
         // Run in a child (this test again): signals to the test runner itself would end it
-        if let Ok(sig) = std::env::var("DIAGWALK_SIGNAL_TWICE") {
+        if let Ok(how) = std::env::var("DIAGWALK_SIGNAL_TWICE") {
             unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
+            let (sig, gap) = how.split_once(' ').unwrap();
             catch_stop();
             for _ in 0..2 {
                 // SAFETY: signals this child process
                 unsafe { kill(std::process::id() as i32, sig.parse().unwrap()) };
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(gap.parse().unwrap()));
             }
             std::process::exit(0);
         }
-        let twice = |sig: i32| {
-            let name = "tests::a_second_sigterm_ends_it_but_a_second_sighup_does_not";
-            std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("DIAGWALK_SIGNAL_TWICE", sig.to_string()).output().unwrap().status
-        };
-        assert_eq!(twice(15).signal(), Some(15));
-        assert!(twice(1).success());
+        let twice = |sig: i32, gap: u64| std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME]).env("DIAGWALK_SIGNAL_TWICE", format!("{sig} {gap}")).output().unwrap().status;
+        assert_eq!(twice(15, 2200).signal(), Some(15));
+        assert!(twice(15, 50).success(), "two at once (kill twice from a script) still save");
+        assert!(twice(1, 2200).success());
     }
 
     #[test]
@@ -995,9 +1055,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_closed_pane_is_seen_as_a_hangup() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+    /// Runs a test again in a child process, alone: there, no other test spawns a process that could inherit a pty's
+    /// fd (its other end kept open would never hang up), and the test may end the process. None when in the child.
+    fn alone(name: &str) -> Option<std::process::Output> {
+        if std::env::var_os("DIAGWALK_ALONE").is_some() {
+            return None;
+        }
+        Some(std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("DIAGWALK_ALONE", "1").output().unwrap())
+    }
+
+    /// A new pty: (the terminal's end, the program's end).
+    fn pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
         #[cfg_attr(target_os = "linux", link(name = "util"))]
         unsafe extern "C" {
             fn openpty(master: *mut i32, slave: *mut i32, name: *mut std::ffi::c_char, term: *const std::ffi::c_void, size: *const std::ffi::c_void) -> i32;
@@ -1005,13 +1074,46 @@ mod tests {
         let (mut m, mut s) = (-1, -1);
         // SAFETY: openpty fills in two new fds, owned below
         assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
-        let (master, _slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(m), std::os::fd::OwnedFd::from_raw_fd(s)) }
+    }
+
+    #[test]
+    fn a_closed_pane_is_seen_as_a_hangup() {
+        use std::os::fd::AsRawFd;
+        if let Some(out) = alone("tests::a_closed_pane_is_seen_as_a_hangup") {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        let (master, slave) = pty();
+        let s = slave.as_raw_fd();
         assert!(!hung_up(s, 0), "a live terminal with nothing typed");
         std::fs::File::from(master.try_clone().unwrap()).write_all(b"x\n").unwrap();
         assert!(!hung_up(s, 100), "a live terminal with something typed");
         drop(master);
         let t = Instant::now();
         assert!(hung_up(s, 3000) && t.elapsed() < Duration::from_secs(1), "the other end closed");
+    }
+
+    #[test]
+    fn a_closed_pane_ends_it_when_the_loop_is_stuck_but_not_while_the_loop_has_let_go() {
+        use std::os::fd::AsRawFd;
+        let t = Instant::now();
+        if let Some(out) = alone("tests::a_closed_pane_ends_it_when_the_loop_is_stuck_but_not_while_the_loop_has_let_go") {
+            assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+            // 3.5 s let go (it must not end then), then 3 s and a little stuck
+            assert!(t.elapsed() > Duration::from_millis(6500), "ended while the loop had let go: {:?}", t.elapsed());
+            return;
+        }
+        let (master, slave) = pty();
+        watch(slave.as_raw_fd());
+        drop(master);
+        // The editor has the terminal, or the saves run
+        std::thread::sleep(Duration::from_millis(3500));
+        LOOP.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        // Stuck: only watch ends it
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running {:?} after the loop took the closed pane", t.elapsed());
     }
 
     #[test]

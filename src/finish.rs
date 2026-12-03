@@ -115,9 +115,9 @@ impl Finish {
         Finish { failed: true, ..Finish::ready("(Couldn't make a draft: x)") }
     }
 
-    /// Whether enter finishes with this draft: it is there, and isn't the note that none could be made (unless the person rewrote it).
+    /// Whether enter finishes with this draft: it is there, has text, and isn't the note that none could be made (unless the person rewrote it).
     pub fn can_finish(&self) -> bool {
-        self.done && (!self.failed || self.edited)
+        self.done && (!self.failed || self.edited) && !self.draft.trim().is_empty()
     }
 
     pub fn listen(&mut self) {
@@ -160,6 +160,8 @@ const OURS: &str = "<!-- diagwalk";
 /// The summary checked before, in a notes file's text, and whether questions were asked after it.
 /// The marks are looked for anywhere (a line may have been added on top), in either language.
 fn earlier(old: &str) -> Option<(String, bool)> {
+    // Line by line: CRLF (an editor may write it) ends a line too. No check line: with the questions part cut by hand, it would be taken as summary
+    let old: String = old.lines().filter(|l| !is_check(l)).map(|l| format!("{l}\n")).collect();
     [ja(), !ja()].into_iter().find_map(|ja| {
         let [confirmed, later, split] = marks(ja);
         let rest = &old[old.find(confirmed)? + confirmed.len()..];
@@ -202,7 +204,7 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
             let n = ours.len().saturating_sub(check("").len());
             let changed = ours.get(..n).is_none_or(|b| check(b) != ours[n..]);
             // No check line anywhere: written by a diagwalk from before there was one (it may not have been changed)
-            let checked = ours.lines().any(|l| l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit())));
+            let checked = ours.lines().any(is_check);
             let why = if checked { "hand" } else { "older" };
             (s[..at].to_string(), earlier(ours), if changed { Some((aside(&path)?, why)) } else { None })
         }
@@ -241,11 +243,33 @@ fn check(body: &str) -> String {
     format!("{OURS} {h:016x} -->\n")
 }
 
+/// Whether a line is a check line.
+fn is_check(l: &str) -> bool {
+    l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The file a path stands for: through symbolic links, even to a file not there yet (it is written there, and the
+/// link stays). The path itself when it can't be followed.
+fn real(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    // A bound, for links that point at each other
+    for _ in 0..40 {
+        if let Ok(c) = std::fs::canonicalize(&p) {
+            return c;
+        }
+        match std::fs::read_link(&p) {
+            Ok(to) => p = p.parent().map_or(to.clone(), |d| d.join(&to)),
+            Err(_) => return p,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Writes through a temp file beside the target, then renames it over the target,
 /// so a crash or a full disk never leaves half a file behind. Through a symbolic link, the file it points to is
 /// written (the link stays), and the file keeps its permissions.
 pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = real(path);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
@@ -258,7 +282,9 @@ pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Moves a file aside to `<name>.bak` (`.bak.1`, `.bak.2`… when taken; rename would overwrite). Returns where it went.
+/// Through a symbolic link, the file it points to is moved (the link stays, to be written through again).
 pub fn aside(path: &Path) -> std::io::Result<PathBuf> {
+    let path = &real(path);
     let to = (0..)
         .map(|i| {
             let mut s = path.as_os_str().to_owned();
@@ -294,17 +320,21 @@ unsafe extern "C" {
 
 /// Holds the folder of the files beside a diagram while one window reads, merges and writes them: another window
 /// waits, so it never writes over what it didn't read. Let go when dropped. None where it can't lock (some network
-/// file systems): it goes on without.
+/// file systems), or when it is still held after a second (a stopped window, a hung disk): it goes on without, so the
+/// screen never freezes on it.
 fn lock(file: &Path) -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
     let dir = std::fs::File::open(file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))).ok()?;
+    let start = std::time::Instant::now();
     loop {
-        // SAFETY: a valid fd. 2 is LOCK_EX on macOS and Linux
-        if unsafe { flock(dir.as_raw_fd(), 2) } == 0 {
+        // SAFETY: a valid fd. 2 | 4 is LOCK_EX | LOCK_NB on macOS and Linux
+        if unsafe { flock(dir.as_raw_fd(), 2 | 4) } == 0 {
             return Some(dir);
         }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return None;
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock if start.elapsed() < std::time::Duration::from_secs(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => return None,
         }
     }
 }
@@ -326,8 +356,9 @@ pub fn keep(v: &View) -> std::io::Result<()> {
     })?;
     let list = talk::merge(&v.d, &v.talk, &disk);
     if list.is_empty() {
+        // Through a link, the file it points to (else its old questions would stay there)
         if path.exists() {
-            std::fs::remove_file(&path)?;
+            std::fs::remove_file(real(&path))?;
         }
     } else {
         put(&path, &serde_json::to_string_pretty(&serde_json::Value::Array(list.clone())).unwrap_or_default())?;
@@ -475,6 +506,9 @@ mod tests {
         f.draft.clear();
         assert!(resume(views, Some(f)).is_ok());
         assert!(Finish::ready("- x").can_finish());
+        // An empty draft would replace the checked summary with nothing
+        assert!(!Finish::ready(" \n").can_finish());
+        assert!(!Finish { failed: true, edited: true, ..Finish::ready("") }.can_finish(), "rewritten to nothing");
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -573,6 +607,31 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_stays_the_same_without_the_questions_part_or_with_crlf() {
+        let dir = dir("cut");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        let path = dir.join("a.notes.md");
+        notes(std::slice::from_ref(&v), Some("- sum"), true).unwrap();
+        // The questions part cut by hand, twice: the check line never becomes summary
+        for _ in 0..2 {
+            let s = std::fs::read_to_string(&path).unwrap();
+            let (cut, tail) = (s.find("\n---\n").unwrap(), s.rfind("<!-- diagwalk ").unwrap());
+            std::fs::write(&path, format!("{}\n{}", &s[..cut], &s[tail..])).unwrap();
+            assert_eq!(before(&v.page), Some(("- sum".into(), false)));
+            notes(std::slice::from_ref(&v), None, false).unwrap();
+        }
+        // Line ends made CRLF by an editor: the questions part isn't summary either
+        let s = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, s.replace('\n', "\r\n")).unwrap();
+        assert_eq!(before(&v.page), Some(("- sum".into(), false)));
+        notes(std::slice::from_ref(&v), None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("**問** x1").count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_linked_file_is_written_through_the_link_with_its_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let dir = dir("linked");
@@ -587,6 +646,43 @@ mod tests {
         assert!(std::fs::symlink_metadata(dir.join("a.notes.md")).unwrap().file_type().is_symlink());
         assert!(std::fs::read_to_string(&real).unwrap().contains("**問** x1"));
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_stays_a_link_when_its_file_is_moved_aside_or_removed() {
+        let dir = dir("link-aside");
+        let (link, real) = (dir.join("a.notes.md"), dir.join("vault.md"));
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).unwrap().file_type().is_symlink();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        // Changed by hand: the old file is kept aside beside the file, and the link is written through again
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        notes(std::slice::from_ref(&v), Some("- sum"), true).unwrap();
+        std::fs::write(&real, read(&real).replace("- sum", "- by hand")).unwrap();
+        let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
+        assert!(said.contains("vault.md.bak"), "{said}");
+        assert!(is_link(&link) && read(&dir.join("vault.md.bak")).contains("- by hand") && read(&real).contains("**問** x1"));
+        // Not diagwalk's
+        std::fs::write(&real, "my own notes\n").unwrap();
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert!(is_link(&link) && read(&dir.join("vault.md.bak.1")) == "my own notes\n" && read(&real).contains("**問** x1"));
+        // A link to a file not there yet: the file is made
+        std::fs::remove_file(&real).unwrap();
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert!(is_link(&link) && read(&real).contains("**問** x1"));
+        // Every question deleted: the talk file's old questions don't stay behind the link
+        let talk = dir.join("talk-real.json");
+        std::fs::write(&talk, "[]").unwrap();
+        std::os::unix::fs::symlink(&talk, dir.join("a.talk.json")).unwrap();
+        keep(&v).unwrap();
+        assert!(read(&talk).contains("x1"));
+        v.talk[0].gone = true;
+        keep(&v).unwrap();
+        assert!(is_link(&dir.join("a.talk.json")) && !talk.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -642,6 +738,25 @@ mod tests {
         drop(held);
         other.join().unwrap();
         assert_eq!(asked(&a), ["a1", "b1"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_held_too_long_is_saved_into_without_the_lock() {
+        let dir = dir("held");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        // Another window that never lets go (stopped, or on a hung disk)
+        let held = lock(&v.page).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let page = v.page.clone();
+        std::thread::spawn(move || tx.send(keep(&v).is_ok()).unwrap());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "the save waited for good");
+        let mut back = view();
+        back.page = page;
+        assert_eq!(asked(&back), ["x1"]);
+        drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
