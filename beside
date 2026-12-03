@@ -6,11 +6,16 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 # The new pane starts with the terminal's environment, not ours: pass on PATH (to find cargo; Ghostty and Rex
 # don't read shell profiles) and what diagwalk and the agents read. --pane keeps the pane open if it fails.
-# Not the locale: the agent's (Codex may run with LC_ALL=C.UTF-8) would override the language of the person's
-# terminal, which the window picks from its own environment, or from macOS when that has none.
+# The locale too, but not C or POSIX: an agent may run with LC_ALL=C.UTF-8 (Codex), which says nothing about the
+# person's language and would hide the terminal's own locale and the macOS fallback.
 set -- "$here/run" --pane "$@"
 for name in $(env | sed -nE 's/^(DIAGWALK_[A-Za-z0-9_]*|ARCHIFY[A-Za-z0-9_]*|CODEX_HOME|CLAUDE_CONFIG_DIR)=.*/\1/p' | sort -u); do
     value=$(printenv "$name") || continue  # a line of a multi-line value, not a variable
+    set -- "$name=$value" "$@"
+done
+for name in LANG LC_ALL LC_MESSAGES; do
+    value=$(printenv "$name") || continue
+    case "$value" in "" | C | C.* | POSIX | POSIX.*) continue ;; esac
     set -- "$name=$value" "$@"
 done
 set -- env "PATH=$PATH" "$@"
