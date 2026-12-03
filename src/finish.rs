@@ -320,17 +320,21 @@ unsafe extern "C" {
 
 /// Holds the folder of the files beside a diagram while one window reads, merges and writes them: another window
 /// waits, so it never writes over what it didn't read. Let go when dropped. None where it can't lock (some network
-/// file systems): it goes on without.
+/// file systems), or when it is still held after a second (a stopped window, a hung disk): it goes on without, so the
+/// screen never freezes on it.
 fn lock(file: &Path) -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
     let dir = std::fs::File::open(file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))).ok()?;
+    let start = std::time::Instant::now();
     loop {
-        // SAFETY: a valid fd. 2 is LOCK_EX on macOS and Linux
-        if unsafe { flock(dir.as_raw_fd(), 2) } == 0 {
+        // SAFETY: a valid fd. 2 | 4 is LOCK_EX | LOCK_NB on macOS and Linux
+        if unsafe { flock(dir.as_raw_fd(), 2 | 4) } == 0 {
             return Some(dir);
         }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return None;
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock if start.elapsed() < std::time::Duration::from_secs(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => return None,
         }
     }
 }
@@ -734,6 +738,25 @@ mod tests {
         drop(held);
         other.join().unwrap();
         assert_eq!(asked(&a), ["a1", "b1"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_held_too_long_is_saved_into_without_the_lock() {
+        let dir = dir("held");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        // Another window that never lets go (stopped, or on a hung disk)
+        let held = lock(&v.page).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let page = v.page.clone();
+        std::thread::spawn(move || tx.send(keep(&v).is_ok()).unwrap());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "the save waited for good");
+        let mut back = view();
+        back.page = page;
+        assert_eq!(asked(&back), ["x1"]);
+        drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
