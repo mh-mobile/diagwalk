@@ -16,7 +16,7 @@ use crate::mcp;
 use crate::text::clean;
 use crate::tr;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
@@ -216,6 +216,7 @@ pub fn envelope(session: &str, token: Option<&str>, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use crate::link::tests::{dead, tmp};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
