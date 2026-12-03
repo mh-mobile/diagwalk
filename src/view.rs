@@ -83,7 +83,7 @@ pub struct View {
     pub mode: Mode,
     pub play: bool,
     pub clock: f64,
-    /// The clock that moves the dots. It runs even when playback is paused
+    /// The clock that moves what waits (the dots of a paused step, of an answer being thought). It always runs
     pub beat: f64,
     /// Whether it was playing before a question started being typed
     resume: bool,
@@ -288,9 +288,7 @@ impl View {
     }
 
     pub fn tick(&mut self, dt: f64) {
-        if self.play || self.serial {
-            self.beat += dt;
-        }
+        self.beat += dt;
         // A sequence waits at its step while a box is looked at
         if self.play && (!self.serial || self.mode == Mode::Play) {
             self.clock += dt;

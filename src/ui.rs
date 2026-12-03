@@ -443,7 +443,7 @@ fn marks(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32), pin: i32)
     for place in talk::places(&v.talk) {
         let c = v.drawn();
         let (n, waiting) = talk::count(&v.talk, place);
-        let s = if waiting { ["?.  ", "?.. ", "?..."][(v.clock * 3.0) as usize % 3].trim_end().to_string() } else { format!("?{n}") };
+        let s = if waiting { ["?.  ", "?.. ", "?..."][(v.beat * 3.0) as usize % 3].trim_end().to_string() } else { format!("?{n}") };
         let (r, col, owner) = match place {
             Place::Whole => continue,
             Place::Node(n) => (c.spans[n].top, c.spans[n].right - width(&s) as i32, Owner::Node(n)),
@@ -572,7 +572,8 @@ fn glow(v: &View) -> std::collections::HashMap<(i32, i32), f64> {
             .enumerate()
             .map(|(i, n)| {
                 let size = c.tracks[n].len().max(8) as f64;
-                (n, ((v.beat * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
+                // They flow as it plays (a paused diagram holds still)
+                (n, ((v.clock * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
             })
             .collect()
     };
@@ -718,10 +719,10 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut rows, tr!("会話から", "from the conversation"), Look::Dim, None);
         }
         if !t.done && t.sent.is_some() {
-            add(&mut rows, &format!("{}{}", tr!("会話で答えを待っている", "Waiting for the conversation"), ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+            add(&mut rows, &format!("{}{}", tr!("会話で答えを待っている", "Waiting for the conversation"), ".".repeat((v.beat * 2.0) as usize % 4)), Look::Dim, None);
         } else if t.a.is_empty() && !t.done {
             let what = if t.reading.is_empty() { tr!("考えています", "Thinking").into() } else { format!("{}{}", tr!("読んでいます：", "Reading: "), v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
-            add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+            add(&mut rows, &format!("{what}{}", ".".repeat((v.beat * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
             add(&mut rows, s, Look::Plain, Some((n, i + 1)).filter(|_| i < v.picks(n)));
@@ -1144,6 +1145,28 @@ mod tests {
         v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false });
         let s = text(&screen(&mut v, 80, 24)).replace([' ', '\n'], "");
         assert!(s.contains(&why.replace(' ', "")), "{s}");
+    }
+
+    #[test]
+    fn what_waits_keeps_moving_while_the_diagram_holds_still() {
+        // A paused step, a box looked at while a sequence plays, a paused diagram
+        for (mut v, keys) in [(serial(3), "↓"), (serial(3), "→"), (view(), " ")] {
+            press(&mut v, keys);
+            let mut t = Talk::new(v.place(), None, None, "q".into());
+            t.asking = Some(crate::ask::never());
+            v.talk.push(t);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..30 {
+                v.tick(0.1);
+                let s = text(&screen(&mut v, 130, 24));
+                let dots = |s: &str| s.trim_start().chars().take_while(|&c| c == '.').count();
+                let thinking = s.split("考 え て い ま す").nth(1).map(dots);
+                let mark = (v.place() != Place::Whole).then(|| s.split('?').filter(|p| p.starts_with('.')).map(dots).next());
+                seen.insert((thinking, mark));
+            }
+            let (dots, marks): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) = seen.iter().cloned().unzip();
+            assert!(dots.len() > 1 && (marks == [None].into() || marks.len() > 1), "{keys}: {seen:?}");
+        }
     }
 
     #[test]
