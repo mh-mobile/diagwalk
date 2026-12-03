@@ -3,6 +3,10 @@
 use crate::text::ja;
 use crate::tr;
 use serde_json::Value;
+use std::ffi::OsString;
+use std::hash::{BuildHasher, RandomState};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -31,11 +35,21 @@ pub fn version() -> Option<String> {
 }
 
 fn find() -> Result<(PathBuf, Option<String>), String> {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let script = match std::env::var_os("ARCHIFY") {
+    locate(std::env::var_os("ARCHIFY"), std::env::var_os("HOME"))
+}
+
+fn locate(archify: Option<OsString>, home: Option<OsString>) -> Result<(PathBuf, Option<String>), String> {
+    let script = match archify {
         Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
-        // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
-        None => [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file()),
+        None => {
+            // An empty or relative HOME would look in the folder diagwalk was started in, and run what is there
+            let home = home.map(PathBuf::from).filter(|h| h.is_absolute()).ok_or(tr!(
+                "HOME が絶対パスではないので、archify を探せない。ARCHIFY に bin/archify.mjs の場所を入れる。",
+                "HOME isn't an absolute path, so archify can't be looked for. Set ARCHIFY to the path of bin/archify.mjs."
+            ))?;
+            // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
+            [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file())
+        }
     }
     .ok_or(missing())?;
     let release = script.parent().and_then(Path::parent).map(|d| d.join("skill-release.json"));
@@ -82,12 +96,26 @@ pub fn jump(page: &Path, mark: &str) -> String {
     format!(r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={url}"><a href="{url}">{}</a>"#, tr!("開く", "Open"))
 }
 
+/// Writes the jump page to a new file the browser can open. `open` returns before the browser has read
+/// it, so it can't be removed then; ones older than 10 minutes are removed the next time.
+fn leave(page: &Path, mark: &str) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir();
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 600);
+        if old && f.file_name().to_string_lossy().starts_with("diagwalk-open-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    // A name no one can guess, made new (not through a link put there first), that only we can read
+    let file = dir.join(format!("diagwalk-open-{:016x}.html", RandomState::new().hash_one(std::time::SystemTime::now())));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).map_err(|e| e.to_string())?;
+    f.write_all(jump(page, mark).as_bytes()).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 pub fn open(page: &Path, mark: &str) -> Result<(), String> {
     let page = std::path::absolute(page).map_err(|e| e.to_string())?;
-    let dir = std::env::temp_dir().join(format!("diagwalk-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join("open.html");
-    std::fs::write(&file, jump(&page, mark)).map_err(|e| e.to_string())?;
+    let file = leave(&page, mark)?;
     let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let done = Command::new(program).arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     if done.is_ok_and(|s| s.success()) { Ok(()) } else { Err(if ja() { format!("開けません：{}", page.display()) } else { format!("can't open {}", page.display()) }) }
@@ -102,6 +130,23 @@ mod tests {
         let p = jump(Path::new("/a b/図.html"), "#focus=a&reach=upstream");
         assert!(p.contains("url=file:///a%20b/%E5%9B%B3.html#focus=a&amp;reach=upstream\""), "{p}");
         assert!(!jump(Path::new("/\"><script>.html"), "").contains("<script>"));
+    }
+
+    #[test]
+    fn the_jump_page_has_a_new_name_each_time_and_old_ones_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let stale = std::env::temp_dir().join(format!("diagwalk-open-stale-{}.html", std::process::id()));
+        std::fs::write(&stale, "").unwrap();
+        let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(hours_ago).unwrap();
+        let (a, b) = (leave(Path::new("/a.html"), "").unwrap(), leave(Path::new("/b.html"), "#x").unwrap());
+        assert_ne!(a, b);
+        assert!(std::fs::read_to_string(&b).unwrap().contains("file:///b.html#x"));
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!stale.exists());
+        for f in [a, b] {
+            std::fs::remove_file(f).unwrap();
+        }
     }
 
     #[test]
@@ -121,6 +166,21 @@ mod tests {
         assert!(!fresh(&json, &page));
         write(&page, "<p>mine</p>");
         assert!(!fresh(&json, &page));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn archify_isnt_looked_for_in_the_folder_diagwalk_was_started_in() {
+        // Tests run in the crate's folder: a relative HOME would find this script
+        let dir = format!("target/home-{}", std::process::id());
+        let script = Path::new(&dir).join(".claude/skills/archify/bin/archify.mjs");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        for home in [Some(""), Some(dir.as_str()), None] {
+            assert!(locate(None, home.map(OsString::from)).unwrap_err().contains("HOME"), "{home:?}");
+        }
+        let home = std::path::absolute(&dir).unwrap();
+        assert_eq!(locate(None, Some(home.clone().into())).unwrap().0, home.join(".claude/skills/archify/bin/archify.mjs"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

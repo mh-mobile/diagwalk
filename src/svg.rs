@@ -99,13 +99,14 @@ struct Level {
     skip: bool,
 }
 
+/// Only finite numbers: "NaN" or "1e999" would make the canvas loop without end.
 fn number(s: &str) -> Option<f64> {
-    s.trim().trim_end_matches("px").parse().ok()
+    s.trim().trim_end_matches("px").parse().ok().filter(|n: &f64| n.is_finite())
 }
 
 /// 「M 1 2 L 3 4」のような文字列の中の数。
 fn numbers(s: &str) -> Vec<f64> {
-    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).filter_map(|n| n.parse().ok()).collect()
+    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).filter_map(|n| n.parse().ok()).filter(|n: &f64| n.is_finite()).collect()
 }
 
 /// 名前のない、まっすぐな 1 本の線。
@@ -150,8 +151,9 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     } else if name == "script" && get("id") == "archify-source-evidence-data" {
                         proof = Some(String::new());
                     } else if name == "svg" && d.nodes.is_empty() {
-                        let v = numbers(get("viewbox"));
-                        if v.len() == 4 && v[2] > 200.0 {
+                        // The canvas keeps what is drawn near this area, so the area itself is kept to a sane size
+                        let v: Vec<f64> = numbers(get("viewbox")).into_iter().map(|n| n.clamp(-1e5, 1e5)).collect();
+                        if v.len() == 4 && v[2] > 200.0 && v[3] > 0.0 {
                             d.area = [v[0], v[1], v[2], v[3]];
                             depth = 1;
                             stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false }];
@@ -171,6 +173,11 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     || matches!(name.as_str(), "defs" | "style" | "script" | "title" | "desc" | "marker" | "pattern" | "symbol")
                     || at.contains_key("data-legend")
                     || at.contains_key("data-semantic-sigil")
+                    // Buttons of the tree's page: "Expand all", and the − / + on a branch (its count of children stays)
+                    || at.contains_key("data-tree-expand-all")
+                    || get("class").contains("tree-toggle-glyph")
+                    // The background-colored band under each line, not a line
+                    || get("data-graph-role") == "automatic-crossover-underlay"
                 {
                     now.skip = true;
                 }
@@ -213,13 +220,17 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                             if let Some(y) = number(get("y")) {
                                 t.y = y + now.dy;
                             }
-                        } else if at.contains_key("dy") || at.contains_key("y") {
+                        } else if at.contains_key("dy") || at.contains_key("y") || at.contains_key("x") {
                             let mut next = t.clone();
                             next.s.clear();
+                            if let Some(x) = number(get("x")) {
+                                next.x = x + now.dx;
+                            }
                             let dy = get("dy");
                             next.y = match number(get("y")) {
                                 Some(y) => y + now.dy,
-                                None => t.y + numbers(dy).first().copied().unwrap_or(0.0) * if dy.contains("em") { t.size } else { 1.0 },
+                                // "1.2em" without "em": numbers() would read "1.2e" and fail
+                                None => t.y + numbers(&dy.replace("em", "")).first().copied().unwrap_or(0.0) * if dy.contains("em") { t.size } else { 1.0 },
                             };
                             keep(&mut d.texts, std::mem::replace(t, next));
                         } else if number(get("dx")).is_some_and(|dx| dx > 0.0) && !t.s.ends_with(' ') {
@@ -493,6 +504,31 @@ pub mod tests {
     }
 
     #[test]
+    fn the_buttons_of_a_tree_are_not_part_of_it() {
+        let ui = r#"<g data-tree-expand-all="" role="button"><rect x="32" y="18" width="87" height="24"/><text x="44" y="34">Expand all</text></g>
+            <g data-tree-toggle="a"><path class="tree-toggle-glyph" d="M 519.85 123 H 526.15"/><path class="tree-toggle-glyph tree-toggle-plus" d="M 523 119.85 V 126.15"/>
+            <g class="tree-toggle-count"><rect x="533.5" y="115.5" width="17.2" height="15"/><text x="542.1" y="126.6">9</text></g></g>"#;
+        let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + ui))).unwrap();
+        assert!(d.lines.is_empty() && d.frames.is_empty(), "{:?}", d.lines);
+        assert_eq!(d.texts.iter().filter(|t| t.owner == Owner::Back).map(|t| t.s.as_str()).collect::<Vec<_>>(), ["9"]);
+    }
+
+    #[test]
+    fn the_band_under_a_line_is_not_a_line() {
+        let band = r#"<path data-graph-role="automatic-crossover-underlay" d="M 160 330 L 250 330" stroke="var(--mask)"/>"#;
+        assert!(read(&page(900, 400, &(boxed("a", 1, 1, "A") + band))).unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn a_tspan_goes_to_its_own_x_and_em_is_the_font_size() {
+        let texts = r#"<text x="100" y="300"><tspan x="100" y="300">left</tspan><tspan x="600" y="300">right</tspan></text>
+            <text x="100" y="350">a<tspan x="300">b</tspan></text><text x="20" y="200" font-size="10">上<tspan x="20" dy="1.5em">下</tspan></text>"#;
+        let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + texts))).unwrap();
+        let at = |s: &str| d.texts.iter().find(|t| t.s == s).map(|t| (t.x, t.y));
+        assert_eq!([at("left"), at("right"), at("a"), at("b"), at("下")], [(100.0, 300.0), (600.0, 300.0), (100.0, 350.0), (300.0, 350.0), (20.0, 215.0)].map(Some));
+    }
+
+    #[test]
     fn evidence_comes_before_the_diagram_or_after_it() {
         let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"repository":{"revision":"abc1234"},"nodes":{"a":[{"path":"f.rs","line":3,"label":"根拠 <b>"}]}}</script>"#;
         let body = page(900, 400, &boxed("a", 1, 1, "A"));
@@ -531,6 +567,18 @@ pub mod tests {
         let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs", "line": 1}]}]});
         assert_eq!(doubt(&read(&alone).unwrap(), &cited), Some("根拠のコードが読めない"));
         assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"nodes": [{"sources": []}]})), None);
+    }
+
+    #[test]
+    fn numbers_that_arent_finite_are_not_read() {
+        for s in ["NaN", "inf", "-Infinity", "1e999"] {
+            assert_eq!(number(s), None, "{s}");
+        }
+        assert_eq!(numbers("M 1e999 2 L NaN 4"), [2.0, 4.0]);
+        let d = read(&page(900, 400, &boxed("a", 1, 1, "A").replace(r#"width="160" height="60" class="c-backend""#, r#"width="NaN" height="60" class="c-backend""#))).unwrap();
+        assert!(d.nodes[0].rect.iter().all(|n| n.is_finite()), "{:?}", d.nodes[0].rect);
+        assert!(crate::canvas::Canvas::readable(&d).is_finite());
+        assert!(read(&page(900, 400, &boxed("a", 1, 1, "A")).replace("0 0 900 400", "0 0 1e999 400")).is_err());
     }
 
     #[test]
