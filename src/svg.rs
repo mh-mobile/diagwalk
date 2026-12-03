@@ -99,13 +99,14 @@ struct Level {
     skip: bool,
 }
 
+/// Only finite numbers: "NaN" or "1e999" would make the canvas loop without end.
 fn number(s: &str) -> Option<f64> {
-    s.trim().trim_end_matches("px").parse().ok()
+    s.trim().trim_end_matches("px").parse().ok().filter(|n: &f64| n.is_finite())
 }
 
 /// 「M 1 2 L 3 4」のような文字列の中の数。
 fn numbers(s: &str) -> Vec<f64> {
-    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).filter_map(|n| n.parse().ok()).collect()
+    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).filter_map(|n| n.parse().ok()).filter(|n: &f64| n.is_finite()).collect()
 }
 
 /// 名前のない、まっすぐな 1 本の線。
@@ -150,8 +151,9 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     } else if name == "script" && get("id") == "archify-source-evidence-data" {
                         proof = Some(String::new());
                     } else if name == "svg" && d.nodes.is_empty() {
-                        let v = numbers(get("viewbox"));
-                        if v.len() == 4 && v[2] > 200.0 {
+                        // The canvas keeps what is drawn near this area, so the area itself is kept to a sane size
+                        let v: Vec<f64> = numbers(get("viewbox")).into_iter().map(|n| n.clamp(-1e5, 1e5)).collect();
+                        if v.len() == 4 && v[2] > 200.0 && v[3] > 0.0 {
                             d.area = [v[0], v[1], v[2], v[3]];
                             depth = 1;
                             stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false }];
@@ -531,6 +533,18 @@ pub mod tests {
         let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs", "line": 1}]}]});
         assert_eq!(doubt(&read(&alone).unwrap(), &cited), Some("根拠のコードが読めない"));
         assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"nodes": [{"sources": []}]})), None);
+    }
+
+    #[test]
+    fn numbers_that_arent_finite_are_not_read() {
+        for s in ["NaN", "inf", "-Infinity", "1e999"] {
+            assert_eq!(number(s), None, "{s}");
+        }
+        assert_eq!(numbers("M 1e999 2 L NaN 4"), [2.0, 4.0]);
+        let d = read(&page(900, 400, &boxed("a", 1, 1, "A").replace(r#"width="160" height="60" class="c-backend""#, r#"width="NaN" height="60" class="c-backend""#))).unwrap();
+        assert!(d.nodes[0].rect.iter().all(|n| n.is_finite()), "{:?}", d.nodes[0].rect);
+        assert!(crate::canvas::Canvas::readable(&d).is_finite());
+        assert!(read(&page(900, 400, &boxed("a", 1, 1, "A")).replace("0 0 900 400", "0 0 1e999 400")).is_err());
     }
 
     #[test]

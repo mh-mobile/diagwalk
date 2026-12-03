@@ -47,7 +47,7 @@ pub fn square(per: f64) -> (f64, f64) {
 pub struct Canvas {
     /// 1 桁と 1 行あたりの長さ。縦横の比は守らない
     pub per: (f64, f64),
-    origin: (f64, f64),
+    area: [f64; 4],
     cells: HashMap<(i32, i32), Cell>,
     /// 線ごとの、始まりから終わりまでの升
     pub tracks: Vec<Vec<(i32, i32)>>,
@@ -59,9 +59,12 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(d: &Diagram, per: (f64, f64)) -> Canvas {
+        // A size that isn't a positive number (`--print NaN`) would pile everything on one cell
+        let fine = |n: f64| n.is_finite() && n > 0.0;
+        let per = if fine(per.0) && fine(per.1) { per } else { square(Canvas::readable(d)) };
         let mut c = Canvas {
             per,
-            origin: (d.area[0], d.area[1]),
+            area: d.area,
             cells: HashMap::new(),
             tracks: vec![],
             spans: vec![],
@@ -82,12 +85,15 @@ impl Canvas {
         self.cells.get(&(r, c))
     }
 
+    /// Places far outside the diagram (x="1e9") are kept within one area of it, or drawing would take minutes.
     pub fn col(&self, x: f64) -> i32 {
-        ((x - self.origin.0) / self.per.0).round() as i32
+        let [x0, _, w, _] = self.area;
+        ((x.max(x0 - w).min(x0 + 2.0 * w) - x0) / self.per.0).round() as i32
     }
 
     pub fn row(&self, y: f64) -> i32 {
-        ((y - self.origin.1) / self.per.1).round() as i32
+        let [_, y0, _, h] = self.area;
+        ((y.max(y0 - h).min(y0 + 2.0 * h) - y0) / self.per.1).round() as i32
     }
 
     fn set(&mut self, r: i32, c: i32, ch: char, owner: Owner, part: Part) {
@@ -576,6 +582,20 @@ mod tests {
             assert!(t.len() > 5);
             assert!(t.iter().all(|&(r, x)| !c.is_node(r, x)));
         }
+    }
+
+    #[test]
+    fn what_is_far_outside_stays_near_the_diagram() {
+        // A note at x=1e9 and a box 2e12 wide: archify's layout gone wrong, or a page made by hand
+        let body = boxed("a", 1, 1, "A") + r#"<text x="1e9" y="20">far</text><text x="-1e9" y="1e9">far</text><g data-node-id="w"><rect x="-1e12" y="100" width="2e12" height="60"/></g>"#;
+        let b = Canvas::new(&read(&page(900, 400, &body)).unwrap(), square(9.0)).bounds;
+        assert!(b.left >= -101 && b.right <= 205 && b.top >= -23 && b.bottom <= 45, "{b:?}");
+    }
+
+    #[test]
+    fn a_size_that_isnt_a_number_draws_at_the_readable_size() {
+        let c = Canvas::new(&three(), (f64::NAN, f64::NAN));
+        assert!(c.per.0.is_finite() && c.text().join("\n").contains("待ち受け"), "{:?}", c.text());
     }
 
     #[test]
