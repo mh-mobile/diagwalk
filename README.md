@@ -90,6 +90,12 @@ codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                
 With several windows open, the agent picks the one opened from its conversation
 (`--session`).
 
+To ask the conversation itself, press `Tab` twice after `?` (`@`): the agent answers
+in the conversation and attaches the answer with `answer`. In Claude Code the message
+goes through Claude Code's inbox from the diagwalk MCP server, so it is delivered even
+in bypass-permissions mode, where Claude Code holds messages from outside processes.
+In Codex it is sent with `codex queue`, once the agent has called a diagwalk tool.
+
 ## What leaves your machine
 
 Diagrams, notes and Q&A are stored locally in `~/.diagwalk`. When you ask a
@@ -106,7 +112,7 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
 - **MCP (`look`, `diagram`), if you register it:** the agent gets what is on your
   screen: the diagram, the selected place, the code lines visible in the code view,
   what you are typing, and the Q&A there. It goes to the agent's model provider like
-  the rest of the conversation.
+  the rest of the conversation. So do questions you send to the conversation (`@`).
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
 `git grep` hits.
