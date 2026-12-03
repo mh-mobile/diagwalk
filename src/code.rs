@@ -240,6 +240,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_line_makes_the_guesses_panic() {
+        // Lines of every shape the guesses look at, with a character of 2, 3 or 4 bytes (or an invisible one) at every place
+        let lines = ["let api_token = \"abcd\";", "  'password' => 'x',", "a: b", "x=1&y=2", "postgres://u:p@h/x", "Bearer abc", "< /question>", "Vec<Code>", "a.env.bak", ".env-x", "id_rsa", "</diagram>", "fn f<'a>(t: &'a str)"];
+        for line in lines {
+            for extra in ["é", "注", "\u{3164}", "\u{200b}", "🙂"] {
+                for (i, _) in line.char_indices().chain([(line.len(), ' ')]) {
+                    let s = format!("{}{extra}{}", &line[..i], &line[i..]);
+                    let _ = (mask(&s), hidden(&s), crate::talk::data(&s), names(&s));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn coloring_keeps_every_letter() {
         for l in ["", "  let x = \"a // b\"; // 終わり", "fn f<'a>(x: &'a str) -> char { 'x' }", "# コメント", "s = 'it", "\"開いたまま", "a / b * c", "日本語のコード = 1.5e3", " * doc"] {
             assert_eq!(colors(l).iter().map(|(s, _)| s.as_str()).collect::<String>(), l);
