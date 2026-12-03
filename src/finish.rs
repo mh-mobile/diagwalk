@@ -115,9 +115,9 @@ impl Finish {
         Finish { failed: true, ..Finish::ready("(Couldn't make a draft: x)") }
     }
 
-    /// Whether enter finishes with this draft: it is there, and isn't the note that none could be made (unless the person rewrote it).
+    /// Whether enter finishes with this draft: it is there, has text, and isn't the note that none could be made (unless the person rewrote it).
     pub fn can_finish(&self) -> bool {
-        self.done && (!self.failed || self.edited)
+        self.done && (!self.failed || self.edited) && !self.draft.trim().is_empty()
     }
 
     pub fn listen(&mut self) {
@@ -475,6 +475,9 @@ mod tests {
         f.draft.clear();
         assert!(resume(views, Some(f)).is_ok());
         assert!(Finish::ready("- x").can_finish());
+        // An empty draft would replace the checked summary with nothing
+        assert!(!Finish::ready(" \n").can_finish());
+        assert!(!Finish { failed: true, edited: true, ..Finish::ready("") }.can_finish(), "rewritten to nothing");
     }
 
     fn dir(name: &str) -> PathBuf {
