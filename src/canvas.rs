@@ -310,19 +310,26 @@ impl Canvas {
         }
         let mut row: Vec<&&Text> = row.iter().collect();
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let mut at: Vec<i32> = row
-            .iter()
-            .map(|t| {
-                let w = width(&t.s).min(room.saturating_sub(1));
-                self.start(t, w).min(right - w as i32 + 1).max(left)
-            })
-            .collect();
-        for i in 1..at.len() {
-            at[i] = at[i].max((at[i - 1] + 4).min(right - 1));
+        // If they don't all fit, the longest give way first, so a short one ("+", "PK", a member's name) stays whole
+        // (「-   as… Option<Askin…」 cut the name to 2 letters)
+        let full: Vec<usize> = row.iter().map(|t| width(&t.s)).collect();
+        let mut most = full.iter().copied().max().unwrap_or(0);
+        while most > 1 && full.iter().map(|&w| w.min(most)).sum::<usize>() + row.len() - 1 > room {
+            most -= 1;
+        }
+        let w: Vec<i32> = full.iter().map(|&w| w.min(most) as i32).collect();
+        // Where they were, moved apart only as far as needed to keep a space between them
+        let mut at: Vec<i32> = row.iter().zip(&w).map(|(t, &w)| self.start(t, w as usize)).collect();
+        for i in 0..at.len() {
+            at[i] = at[i].max(if i == 0 { left } else { at[i - 1] + w[i - 1] + 1 });
+        }
+        for i in (0..at.len()).rev() {
+            at[i] = at[i].min(at.get(i + 1).map_or(right + 1, |next| next - 1) - w[i]);
         }
         for i in 0..at.len() {
+            let c = at[i].max(left);
             let end = at.get(i + 1).map_or(right + 1, |next| next - 1);
-            self.write(r, at[i], &trim(&row[i].s, (end - at[i]).max(0) as usize), owner, Part::Name);
+            self.write(r, c, &trim(&row[i].s, (end - c).clamp(0, w[i]) as usize), owner, Part::Name);
         }
     }
 
@@ -519,6 +526,14 @@ mod tests {
         let d = read(&page(900, 400, &boxed("a", 5, 1, "L").replace("<text data-node-label", &format!("{row}<text data-node-label")).replace("y=\"31\"", "y=\"12\""))).unwrap();
         let all = Canvas::new(&d, square(6.0)).text().join("\n");
         assert!(all.contains("PK") && all.contains("customer") && all.contains("bigint"), "{all}");
+    }
+
+    #[test]
+    fn a_short_name_in_a_row_stays_whole_and_the_long_type_gives_way() {
+        let row = r#"<text x="12" y="30">+</text><text x="40" y="30">talk</text><text x="165" y="30" text-anchor="end">Vec&lt;Talk&gt;</text>"#;
+        let d = read(&page(900, 400, &boxed("a", 5, 1, "L").replace("<text data-node-label", &format!("{row}<text data-node-label")).replace("y=\"31\"", "y=\"12\""))).unwrap();
+        let all = Canvas::new(&d, (9.0, 10.0)).text().join("\n");
+        assert!(all.contains("+ talk Vec<Ta"), "{all}");
     }
 
     #[test]
