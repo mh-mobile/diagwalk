@@ -259,7 +259,8 @@ fn real(path: &Path) -> PathBuf {
         }
         match std::fs::read_link(&p) {
             Ok(to) => p = p.parent().map_or(to.clone(), |d| d.join(&to)),
-            Err(_) => return p,
+            // Into a folder that is gone (a drive taken out): the link itself is written over, as a file
+            Err(_) => return if p.parent().filter(|d| !d.as_os_str().is_empty()).is_none_or(Path::exists) { p } else { path.to_path_buf() },
         }
     }
     path.to_path_buf()
@@ -688,6 +689,12 @@ mod tests {
         v.talk[0].gone = true;
         keep(&v, false).unwrap();
         assert!(is_link(&dir.join("a.talk.json")) && !talk.exists());
+        // A link into a folder that is gone (a drive taken out): the questions are saved in place of the link
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone/vault.md"), &link).unwrap();
+        v.talk[0].gone = false;
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert!(!is_link(&link) && read(&link).contains("**問** x1"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
