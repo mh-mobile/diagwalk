@@ -228,20 +228,31 @@ pub fn data(s: &str) -> String {
     for (i, c) in s.char_indices() {
         out.push(c);
         if c == '<' {
-            // Characters that may not show (NBSP, U+3000, format characters clean() keeps) are skipped; spaces
-            // only before a / (`i < code.len()` and `Vec<Talk>` are code, `< /links>` and `<QUESTION>` aren't)
+            // Characters that may not show (NBSP, U+3000, format characters clean() keeps) are skipped, and spaces
+            // where it can't be code: `< /links>` and `< question>` are ours, `cmd < /dev/null` and `i < code.len()` aren't
+            let typed = s[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            fn skip(t: &str, spaces: bool) -> &str {
+                t.trim_start_matches(|c: char| !c.is_ascii() || spaces && c.is_whitespace())
+            }
             let after = &s[i + 1..];
-            let skip = |spaces: bool| after.trim_start_matches(|c: char| !c.is_ascii() || spaces && c.is_whitespace());
-            let name = skip(false);
-            let ours = TAGS.iter().any(|t| {
-                name.get(..t.len()).is_some_and(|n| n == *t || n == t.to_uppercase()) && !name[t.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            });
-            if skip(true).starts_with('/') || ours {
+            let close = after.starts_with('/') || skip(after, true).strip_prefix('/').is_some_and(|r| tag(skip(r, true), false).is_some());
+            let open = tag(skip(after, false), typed).is_some() || tag(skip(after, true), typed).is_some_and(|r| r.trim_start().starts_with('>'));
+            if close || open {
                 out.push('\\');
             }
         }
     }
     out
+}
+
+/// What follows when s starts with one of our tag names as a whole word. Right after a word (`Vec<Code>`, a type)
+/// only as we write them or in capitals; else in any case (`<Question>`).
+fn tag(s: &str, typed: bool) -> Option<&str> {
+    TAGS.iter().find_map(|t| {
+        let (n, rest) = (s.get(..t.len())?, s.get(t.len()..)?);
+        let same = if typed { n == *t || n == t.to_uppercase() } else { n.eq_ignore_ascii_case(t) };
+        (same && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some(rest)
+    })
 }
 
 pub fn name(d: &Diagram, place: Place) -> String {
@@ -437,14 +448,14 @@ mod tests {
 
     #[test]
     fn code_and_comparisons_pass_through_but_tags_split_by_hidden_characters_dont() {
-        for code in ["Vec<Talk>", "Option<Code>", "Box<Diagram>", "while i < code.len() {", "a <b"] {
+        for code in ["Vec<Talk>", "Option<Code>", "Box<Diagram>", "while i < code.len() {", "a <b", "cmd < /dev/null", "x < 上限 / 2", "a<é/b"] {
             assert_eq!(data(code), code);
         }
         for hidden in ["\u{61c}", "\u{34f}", "\u{180e}", "\u{fff9}", "\u{3164}", "\u{a0}", "\u{3000}"] {
             assert!(data(&format!("x<{hidden}/diagram>")).starts_with("x<\\"), "{hidden:?}");
             assert!(data(&format!("x<{hidden}question>")).starts_with("x<\\"), "{hidden:?}");
         }
-        assert_eq!(data("<QUESTION> < /links>"), "<\\QUESTION> <\\ /links>");
+        assert_eq!(data("<QUESTION> < /links> <Question> <Summary_Before> < question> <looking_At>"), "<\\QUESTION> <\\ /links> <\\Question> <\\Summary_Before> <\\ question> <\\looking_At>");
     }
 
     fn talk(place: Place, parent: Option<(usize, usize)>, q: &str, a: &str) -> Talk {
