@@ -157,7 +157,9 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
   the rest of the conversation. So do questions you send to the conversation (`@`).
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
-`git grep` hits.
+`git grep` hits. In the hits that are sent, the value is replaced with `***` where a
+line sets a name that looks like a secret, and in a password in a URL or a Bearer token.
+Both are guesses from names and shapes, not a guarantee.
 
 ## Credits
 
