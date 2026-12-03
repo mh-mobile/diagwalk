@@ -61,7 +61,8 @@ You can also open diagrams directly:
 
 ```sh
 ~/diagwalk/run diagram.json --repo path/to/repo   # build the HTML with archify and open it
-~/diagwalk/run                                    # open every diagram in ~/.diagwalk
+~/diagwalk/run path/to/folder                     # open the diagrams in a folder, in name order
+~/diagwalk/run                                    # open the topic folder in ~/.diagwalk with the newest diagram
 ~/diagwalk/run --help
 ```
 
@@ -98,7 +99,8 @@ In Codex it is sent with `codex queue`, once the agent has called a diagwalk too
 
 ## What leaves your machine
 
-Diagrams, notes and Q&A are stored locally in `~/.diagwalk`. When you ask a
+Diagrams, notes and Q&A are stored locally, in one folder per topic
+(`~/.diagwalk/<date>-<topic>/`). When you ask a
 question, diagwalk sends it to the agent that built the diagram (`claude -p` or
 `codex exec`), so it reaches that agent's model provider:
 

@@ -34,7 +34,8 @@ fn help() -> &'static str {
 
   diagwalk 図.json [別の図.json ...] [--repo リポジトリ]   archify で HTML にして開く（HTML は JSON の隣に残る）
   diagwalk 図.html [別の図.html ...] [--repo リポジトリ]   archify の HTML を開く
-  diagwalk                                                 ~/.diagwalk にある図を全部開く（tab で次の図）
+  diagwalk フォルダー [...] [--repo リポジトリ]            中の図を、名前の順に開く
+  diagwalk                                                 ~/.diagwalk で、いちばん新しい話題のフォルダーを開く（tab で次の図）
   diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
   diagwalk mcp                                             エージェントの MCP サーバー（stdio）。開いている窓で見ている所を
                                                            エージェントが見て、指し、答えを図に残せる
@@ -42,7 +43,7 @@ fn help() -> &'static str {
 --session id  図を作った Claude Code か Codex の会話。質問はその会話のエージェントに聞く。
               ? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
               もう一度 tab（会）で、その会話そのものに送る（diagwalk mcp を登録した会話が開いている間）。
---repo と --session は一度渡せば、次からは覚えている。
+--repo と --session は、図かフォルダーと一緒に一度渡せば、次からは覚えている。
 
 DIAGWALK_AGENT  会話が分からないときに聞くほう（claude か codex。既定は入っているほう、両方なら claude）
 DIAGWALK_MODEL  質問に答えるモデル（既定は、claude なら sonnet、codex なら codex の既定）
@@ -51,7 +52,8 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
 
   diagwalk a.json [b.json ...] [--repo REPO]   make the HTML with archify and open it (the HTML stays next to the JSON)
   diagwalk a.html [b.html ...] [--repo REPO]   open archify HTML
-  diagwalk                                     open every diagram in ~/.diagwalk (tab for the next one)
+  diagwalk FOLDER [...] [--repo REPO]          open the diagrams in it, in name order
+  diagwalk                                     open the newest topic folder in ~/.diagwalk (tab for the next one)
   diagwalk a.json --print [COLUMNS]            print as text (no moving)
   diagwalk mcp                                 MCP server for the agent (stdio): it sees what you look at in the
                                                open window, points at places, and leaves answers on the diagram
@@ -59,7 +61,7 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
 --session ID  The Claude Code or Codex conversation that made the diagram. Questions go to that agent.
               Press tab after ? to ask deep: it forks that conversation and reads the code in --repo to answer.
               Press tab again (@) to send it to that conversation itself (while it is open, with diagwalk mcp).
---repo and --session are remembered once given.
+--repo and --session are remembered once given with diagrams or a folder.
 
 DIAGWALK_AGENT  who answers when there is no conversation (claude or codex; default: the one installed, claude if both)
 DIAGWALK_MODEL  the model that answers (default: sonnet for claude, codex's own default for codex)
@@ -96,8 +98,6 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
             s => a.files.push(s.into()),
         }
     }
-    // *.json で一緒に渡される、archify の控えと、前の問答
-    a.files.retain(|f| is_diagram(f));
     Ok(a)
 }
 
@@ -106,28 +106,40 @@ fn is_id(s: &str) -> bool {
     s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+/// 図か。*.json で一緒に渡される、archify の控えとロック（.archify-delivery-lock.json などの隠しファイルも）、前の問答は外す。
 fn is_diagram(f: &Path) -> bool {
     let name = f.file_name().unwrap_or_default().to_string_lossy();
-    ![".delivery.json", ".delivery-pending.json", ".talk.json"].iter().any(|s| name.ends_with(s))
+    !name.starts_with('.') && ![".delivery.json", ".delivery-pending.json", ".delivery-lock.json", ".receipt.json", ".talk.json"].iter().any(|s| name.ends_with(s))
 }
 
-/// ~/.diagwalk と、その下の samples にある図。新しいものから、見本は最後に。
-fn shelf(dir: &Path) -> Vec<PathBuf> {
-    let list = |dir: &Path| -> Vec<PathBuf> {
-        let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json") && is_diagram(p))
-            .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
-            .collect();
-        all.sort();
-        all.into_iter().rev().map(|(_, p)| p).collect()
-    };
-    let mut samples = list(&dir.join("samples"));
-    samples.sort();
-    list(dir).into_iter().chain(samples).collect()
+/// フォルダーの直下にある図。名前の順に（順が大事な図は 1-、2- で始まる）。
+fn diagrams(dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> =
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json") && is_diagram(p)).collect();
+    all.sort();
+    all
+}
+
+/// 話題のフォルダー（home の直下）のうち、中の図の JSON がいちばん新しいもの。フォルダーの時刻は、問答やまとめを書いても変わるので見ない。
+fn newest(home: &Path) -> Option<PathBuf> {
+    let time = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    std::fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.is_dir()).filter_map(|d| Some((diagrams(&d).iter().filter_map(time).max()?, d))).max().map(|(_, d)| d)
+}
+
+/// 開く図。フォルダーは中の図に広げ、渡された順に並べる。何も渡されなければ、図がいちばん新しい話題のフォルダー。
+/// そのときは diagwalk が選んだ図なので、渡された --repo と --session は覚えさせない（前に覚えたものを読むだけ）。
+fn choose(a: &mut Args, home: &Path) -> Result<Vec<PathBuf>, String> {
+    if a.files.is_empty() {
+        (a.repo, a.session) = (None, None);
+        return newest(home).map(|d| diagrams(&d)).ok_or_else(|| {
+            if ja() {
+                format!("{} に話題のフォルダーがない。エージェントで /diagwalk <理解したいこと> と打つと作られる。図かフォルダーを渡しても開ける（diagwalk --help）。", home.display())
+            } else {
+                format!("No topic folder in {}. Type /diagwalk <what you want to understand> to your agent to make one, or pass a diagram or a folder (diagwalk --help).", home.display())
+            }
+        });
+    }
+    Ok(a.files.iter().flat_map(|f| if f.is_dir() { diagrams(f) } else { vec![f.clone()] }).filter(|f| is_diagram(f)).collect())
 }
 
 /// 図を作った会話の id を、図の隣に覚えておく。渡されなければ、前に覚えたもの。
@@ -200,13 +212,13 @@ fn start() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         return mcp::serve().map_err(|e| e.to_string());
     }
-    let a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
+    let mut a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {
         println!("{}", help());
         return Ok(());
     }
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".diagwalk");
-    let files = if a.files.is_empty() { shelf(&home) } else { a.files };
+    let files = choose(&mut a, &home)?;
     if files.is_empty() {
         return Err(format!("{}\n\n{}", tr!("開く図がない。", "No diagram to open."), help()));
     }
@@ -466,7 +478,6 @@ mod tests {
         for bad in ["--repo", "a.json --what"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(parse("a.json a.delivery.json a.delivery-pending.json a.talk.json").unwrap().files, [PathBuf::from("a.json")]);
         assert!(parse("").unwrap().files.is_empty());
         assert!(parse("--help").unwrap().help);
         let id = "3001a980-f25f-4182-beda-e82d8010abd5";
@@ -502,17 +513,75 @@ mod tests {
     }
 
     #[test]
-    fn what_is_on_the_shelf() {
-        let dir = std::env::temp_dir().join(format!("diagwalk-shelf-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("samples")).unwrap();
-        for f in ["old.json", "new.json", "new.talk.json", "new.delivery.json", "new.html", "new.notes.md", "samples/b.json", "samples/a.json", "samples/a.talk.json"] {
-            std::fs::write(dir.join(f), "{}").unwrap();
+    fn which_diagrams_open() {
+        let home = std::env::temp_dir().join(format!("diagwalk-shelf-{}", std::process::id()));
+        let names = |files: Vec<PathBuf>| -> Vec<String> { files.iter().map(|p| p.strip_prefix(&home).unwrap().display().to_string()).collect() };
+        let none = |a: &mut Args| choose(a, &home).unwrap_err();
+        assert!(none(&mut Args::default()).contains("/diagwalk"), "話題のフォルダーがなければ、作り方を言う");
+        // 名前と逆の順に書く（時刻の順と名前の順が違う）。古いほうの話題に、図でないものと、深い所の図を、あとから書く
+        for f in [
+            "run/relay/1.sock",
+            "b-old/m.json",
+            "b-old/z.json",
+            "b-old/a.json",
+            "a-new/2-b.json",
+            "a-new/3-c.json",
+            "a-new/1-a.json",
+            "a-new/1-a.html",
+            "a-new/1-a.notes.md",
+            "b-old/a.delivery.json",
+            "b-old/a.delivery-pending.json",
+            "b-old/a.delivery-lock.json",
+            "b-old/a.receipt.json",
+            "b-old/a.talk.json",
+            "b-old/.archify-delivery-lock.json",
+            "b-old/.x.json",
+            "b-old/.dot/d.json",
+            "b-old/deep/c.json",
+            "top.json",
+            "run/2.sock",
+        ] {
+            std::fs::create_dir_all(home.join(f).parent().unwrap()).unwrap();
+            std::fs::write(home.join(f), "{}").unwrap();
             std::thread::sleep(Duration::from_millis(15));
         }
-        let names: Vec<String> = shelf(&dir).iter().map(|p| p.strip_prefix(&dir).unwrap().display().to_string()).collect();
-        assert_eq!(names, ["new.json", "old.json", "samples/a.json", "samples/b.json"]);
-        assert!(shelf(&dir.join("nowhere")).is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let mut a = Args { repo: Some("/r".into()), session: Some("3001a980-f25f-4182-beda-e82d8010abd5".into()), ..Default::default() };
+        assert_eq!(names(choose(&mut a, &home).unwrap()), ["a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json"], "直下の図の JSON がいちばん新しい話題");
+        assert_eq!((a.repo, a.session), (None, None), "選んだ図には、渡された --repo と --session を覚えさせない");
+        let given = ["b-old", "x.json", "x.talk.json", "a-new/", "b-old/a.delivery.json", "b-old/.dot"].map(|f| home.join(f)).to_vec();
+        let opened = names(choose(&mut Args { files: given, repo: Some("/r".into()), ..Default::default() }, &home).unwrap());
+        assert_eq!(opened, ["b-old/a.json", "b-old/m.json", "b-old/z.json", "x.json", "a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json", "b-old/.dot/d.json"]);
+        for gone in ["a-new", "b-old"] {
+            std::fs::remove_dir_all(home.join(gone)).unwrap();
+        }
+        assert!(none(&mut Args::default()).contains("/diagwalk"), "直下の図と run/ は話題ではない");
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(none(&mut Args::default()).contains("/diagwalk"));
+    }
+
+    #[test]
+    fn picked_diagrams_are_not_remembered() {
+        let home = std::env::temp_dir().join(format!("diagwalk-picked-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("t/r")).unwrap();
+        let json = home.join("t/a.json");
+        std::fs::write(&json, "{}").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let proof = r#"<script id="archify-source-evidence-data" type="application/json">{}</script>"#;
+        std::fs::write(json.with_extension("html"), proof.to_string() + &svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"))).unwrap();
+        let id = "3001a980-f25f-4182-beda-e82d8010abd5";
+        let open = |files: Vec<PathBuf>| {
+            let mut a = Args { files, repo: Some(home.join("t/r")), session: Some(id.into()), ..Default::default() };
+            for f in choose(&mut a, &home).unwrap() {
+                load(&f, a.repo.as_deref(), a.session.as_deref()).unwrap();
+            }
+        };
+        open(vec![]);
+        assert!(!json.with_extension("repo").exists() && !json.with_extension("session").exists(), "引数なしで開いた図には書かない");
+        open(vec![home.join("t")]);
+        assert!(json.with_extension("repo").exists() && json.with_extension("session").exists(), "フォルダーを渡せば覚える");
+        let v = load(&choose(&mut Args::default(), &home).unwrap()[0], None, None).unwrap();
+        assert_eq!((v.repo, v.conversation.as_deref()), (Some(home.join("t/r")), Some(id)), "覚えたものは、引数なしでも読む");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

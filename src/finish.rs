@@ -95,11 +95,13 @@ fn before(file: &Path) -> Option<String> {
     })
 }
 
-/// 聞いた図の隣に残す（いくつもあれば、最初の）。draft は、確かめて終えたときだけある。
+/// 最初のタブの図の隣に残す（どの図で聞いても、まとめは 1 つ）。draft は、確かめて終えたときだけある。
 pub fn notes(views: &[View], draft: Option<&str>) -> std::io::Result<Option<PathBuf>> {
     let asked: Vec<&View> = views.iter().filter(|v| v.talk.iter().any(|t| !t.gone)).collect();
-    let Some(first) = asked.first() else { return Ok(None) };
-    let file = first.page.as_path();
+    if asked.is_empty() {
+        return Ok(None);
+    }
+    let file = views[0].page.as_path();
     let [confirmed, later, split] = marks(ja());
     let mut out = match draft {
         Some(d) => format!("{confirmed}\n\n{}\n{split}", d.trim()),
@@ -165,6 +167,24 @@ mod tests {
         v.talk[0].gone = true;
         keep(&v).unwrap();
         assert!(!dir.join("a.talk.json").exists(), "消した問答は残さない");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_notes_sit_next_to_the_first_tab() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut a, mut b) = (view(), view());
+        (a.page, b.page) = (dir.join("a.html"), dir.join("b.html"));
+        b.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
+        let views = [a, b];
+        let path = notes(&views, Some("- z")).unwrap().unwrap();
+        assert_eq!(path, dir.join("a.notes.md"), "聞いたのが 2 枚目だけでも、最初のタブの隣");
+        assert!(!dir.join("b.notes.md").exists());
+        assert_eq!(before(&views[0].page).as_deref(), Some("- z"));
+        notes(&views, None).unwrap();
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(s.contains("- z") && s.contains("**問** 問") && !dir.join("b.notes.md").exists(), "前のまとめを同じ所から読む\n{s}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
