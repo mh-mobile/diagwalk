@@ -177,10 +177,20 @@ impl Canvas {
         let mut notes: Vec<&Text> = d.texts.iter().filter(|t| t.owner == Owner::Back).collect();
         notes.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
+        let boxes: Vec<Span> = d.nodes.iter().map(|n| self.span(n.rect)).collect();
         for t in notes {
             let s = cut(&t.s, 60);
             let r = self.row(t.y - t.size / 3.0);
-            let c = self.start(t, width(&s)).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
+            let mut c = self.start(t, width(&s)).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
+            // 頭だけ箱にかかる名前は、箱の右へずらす（あとで描く箱に隠れて「loop」が「oop」になっていた）
+            // ずらした先がまた箱にかかるなら、ずらさない（名前が箱の両側に分かれる）
+            let w = width(&s) as i32;
+            let hit = |c: i32| boxes.iter().find(|b| b.top <= r && r <= b.bottom && b.left < c + w && c <= b.right);
+            if let Some(b) = hit(c).filter(|b| b.left <= c && c + w > b.right + 1)
+                && hit(b.right + 1).is_none()
+            {
+                c = b.right + 1;
+            }
             self.write(r, c, &s, Owner::Back, Part::Note);
             ends.insert(r, c + width(&s) as i32);
         }
@@ -525,6 +535,17 @@ mod tests {
         let c = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0));
         assert!(c.text().join("\n").contains("Agent Runtime"), "{}", c.text().join("\n"));
         assert!(c.tracks[0].len() > 8, "粒は、字の上も通る：{}", c.tracks[0].len());
+    }
+
+    #[test]
+    fn a_title_whose_head_is_under_a_box_moves_out_unless_another_box_is_there() {
+        let note = r#"<text x="150" y="40">Planning loop</text>"#;
+        let d = read(&page(900, 400, &(boxed("a", 20, 20, "A") + note))).unwrap();
+        let all = Canvas::new(&d, square(9.0)).text().join("\n");
+        assert!(all.contains("Planning loop"), "{all}");
+        let d = read(&page(900, 400, &(boxed("a", 20, 20, "A") + &boxed("b", 215, 20, "B") + note))).unwrap();
+        let all = Canvas::new(&d, square(9.0)).text().join("\n");
+        assert!(!all.contains("Planning loop") && !all.contains("│Pl"), "箱の間に分けない：{all}");
     }
 
     #[test]
