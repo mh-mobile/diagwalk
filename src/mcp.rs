@@ -20,6 +20,9 @@ const ENV: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_TH
 
 const TOOLS: [&str; 4] = ["look", "diagram", "show", "answer"];
 
+/// How long windows get to say hello (their listening thread answers it at once, even when the window is busy).
+const HELLO: Duration = Duration::from_secs(2);
+
 pub fn serve() -> std::io::Result<()> {
     let var = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
     let env: Vec<String> = ENV.iter().filter_map(|k| var(k)).collect();
@@ -233,9 +236,22 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
         })
         .collect();
     socks.sort();
+    // Ask them all at once, so a socket that doesn't answer costs wait once, not wait for each
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, (at, ino, p)) in socks.into_iter().rev().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let got = send(&p, &json!({"tool": "hello"}), wait);
+            let _ = tx.send((i, at, ino, p, got));
+        });
+    }
+    drop(tx);
+    let end = Instant::now() + wait;
+    let mut got: Vec<_> = std::iter::from_fn(|| rx.recv_timeout(end.saturating_duration_since(Instant::now())).ok()).collect();
+    got.sort_by_key(|g| g.0);
     let mut out = vec![];
-    for (at, ino, p) in socks.into_iter().rev() {
-        match send(&p, &json!({"tool": "hello"}), wait) {
+    for (_, at, ino, p, hello) in got {
+        match hello {
             Ok(hello) => out.push((p, hello)),
             // 応えないのに、同じ名前で開き直されていたら（pid が使い回された）、それは消さない
             // ponytail: 確かめてから消すまでの間に開き直されたものは、まだ消しうる（まれ）
@@ -244,7 +260,9 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
                     let _ = std::fs::remove_file(&p);
                 }
             }
-            Err(_) => {} // 忙しいだけかもしれない
+            // Accepts but doesn't answer: left alone, not used. Its process is alive (it holds the listener), maybe just
+            // stalled; removing the socket would cut a live window off for good
+            Err(_) => {}
         }
     }
     out
@@ -253,7 +271,7 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
 /// 頼む窓。渡された session、なければ分かっている id（known）と同じ会話で開いた窓（窓の pid でもよい）。
 /// 合うものがなく、窓が 1 つならそれ。いくつもあれば、選び方を返す。
 pub fn choose(dir: &Path, given: Option<&str>, known: &[&str]) -> Result<PathBuf, String> {
-    let all = windows(dir, Duration::from_secs(10));
+    let all = windows(dir, HELLO);
     let mine = |w: &Value, id: &str| w["pid"] == id.parse::<u64>().unwrap_or(0) || w["diagrams"].as_array().is_some_and(|d| d.iter().any(|d| d["session"] == id));
     for id in given.into_iter().chain(known.iter().copied()) {
         if let Some((p, _)) = all.iter().find(|(_, w)| mine(w, id)) {
@@ -385,6 +403,23 @@ not json
         drop(two);
         assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
         assert!(choose(&dir.join("nowhere"), None, &[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_are_asked_all_at_once_and_the_newest_comes_first() {
+        let dir = tmp("hello");
+        // sockets that accept (the kernel queues the connection) but never answer
+        let silent: Vec<_> = (0..4).map(|i| std::os::unix::net::UnixListener::bind(dir.join(format!("9{i}.sock"))).unwrap()).collect();
+        let old = listen(dir.join("1.sock"), json!({"pid": 1})).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let new = listen(dir.join("2.sock"), json!({"pid": 2})).unwrap();
+        let start = Instant::now();
+        let all: Vec<PathBuf> = windows(&dir, Duration::from_millis(500)).into_iter().map(|w| w.0).collect();
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        assert_eq!(all, [dir.join("2.sock"), dir.join("1.sock")]);
+        assert!(dir.join("90.sock").exists(), "a socket whose process holds it is left alone");
+        drop((silent, old, new));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
