@@ -9,7 +9,8 @@ use std::process::Command;
 const LONG: usize = 500;
 
 /// The file at that revision. Its path is inside the folder given as --repo (`./` makes git read from
-/// there, as git grep does when it is a subfolder), and never leaves it.
+/// there, as git grep does when it is a subfolder), and never leaves it. A bare repository (or a .git
+/// folder) has no working tree to be in: there the path is from the top.
 pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
     if rev.starts_with('-') || rev.is_empty() {
         return Err(tr!("版の名前が正しくない", "bad revision name").into());
@@ -17,12 +18,16 @@ pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
     if path.starts_with('/') || path.split('/').any(|c| c == "..") {
         return Err(if ja() { format!("{path} は --repo の外を指している") } else { format!("{path} points outside --repo") });
     }
-    let out = Command::new("git").arg("-C").arg(repo).arg("show").arg(format!("{rev}:./{path}")).output().map_err(|e| if ja() { format!("git を実行できません：{e}") } else { format!("can't run git: {e}") })?;
+    let git = |args: &[&str]| Command::new("git").arg("-C").arg(repo).args(args).output().map_err(|e| if ja() { format!("git を実行できません：{e}") } else { format!("can't run git: {e}") });
+    let mut out = git(&["show", &format!("{rev}:./{path}")])?;
+    if !out.status.success() && git(&["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| o.stdout.trim_ascii() == b"false") {
+        out = git(&["show", &format!("{rev}:{path}")])?;
+    }
     if !out.status.success() {
         let rev = &rev[..rev.len().min(8)];
-        // git's own last word says why (no such path, no such revision, not a repository)
+        // git's own last word says why (no such path, no such revision, not a repository). The path is on the pane's top row
         let why = String::from_utf8_lossy(&out.stderr).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(clean).unwrap_or_default();
-        return Err(if ja() { format!("{rev} の {path} を読めない：{why}") } else { format!("can't read {path} at {rev}: {why}") });
+        return Err(if ja() { format!("{rev} で読めない：{why}") } else { format!("can't read it at {rev}: {why}") });
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(|l| short(clean(&l.replace('\t', "    ")))).collect())
 }
@@ -49,24 +54,49 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
-/// Names a secret by its words (`api_token`, `apiKey`, `.npmrc`), not by a part of one (`tokenizer`).
-/// file: a path, where key files and env files count too.
-fn secret(s: &str, file: bool) -> bool {
+/// Names a secret by its words (`api_token`, `apiKey`), not by a part of one (`tokenizer`).
+fn secret(s: &str) -> bool {
     const NAMES: &[&str] = &["secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "credential", "credentials", "apikey"];
-    const FILES: &[&str] = &["env", "pem", "key", "keys", "npmrc", "netrc", "pgpass", "rsa", "ed25519", "p12", "pfx"];
     let w = words(s);
-    w.iter().any(|w| NAMES.contains(&w.as_str()) || file && FILES.contains(&w.as_str()))
-        || w.windows(2).any(|p| p[1] == "key" && ["api", "private", "access", "secret"].contains(&p[0].as_str()))
+    w.iter().any(|w| NAMES.contains(&w.as_str())) || w.windows(2).any(|p| p[1] == "key" && ["api", "private", "access", "secret"].contains(&p[0].as_str()))
 }
 
-/// A line that sets a secret keeps its name, not its value: what follows the first = or : is hidden.
+/// A file that holds secrets, by its name: env files, keys, credentials (not `token.rs` or `key_event.rs`).
+fn hidden(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |n| n.1);
+    name == ".env" || name.starts_with(".env.") || [".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials"].contains(&name.as_str())
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials", "secret"].iter().any(|p| name.starts_with(p))
+        || ["pem", "key", "p12", "pfx", "jks", "keystore"].contains(&ext)
+}
+
+/// A line that sets a secret to a value keeps its name, not the value: from that = or : on, it is hidden.
+/// Every = : := ?= is looked at; the name is the word just before it. The value counts when it is a string or
+/// a number, or a bare word as in .env and YAML (`password: hunter2`). Code isn't (`tokens: &[Token]`,
+/// `token = lexer.next_token()`).
 fn mask(text: &str) -> String {
     let b = text.as_bytes();
-    let set = |i: usize| matches!(b[i], b'=' | b':') && !matches!(b.get(i + 1), Some(b'=' | b':' | b'>')) && !(i > 0 && matches!(b[i - 1], b'=' | b':' | b'!' | b'<' | b'>'));
-    match (0..b.len()).find(|&i| set(i)) {
-        Some(i) if secret(&text[..i], false) => format!("{} ***", &text[..=i]),
-        _ => text.into(),
+    for (i, &c) in b.iter().enumerate() {
+        let (before, after) = (i.checked_sub(1).map(|j| b[j]), b.get(i + 1).copied());
+        let set = match c {
+            b'=' => !matches!(after, Some(b'=' | b'>' | b'~')) && !matches!(before, Some(b'=' | b'!' | b'<' | b'>')),
+            b':' => !matches!(after, Some(b':' | b'=')) && before != Some(b':'),
+            _ => false,
+        };
+        if !set {
+            continue;
+        }
+        let name = text[..i].trim_end_matches([':', '?']).trim_end().trim_end_matches(['"', '\'']);
+        let name = &name[name.rfind(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).map_or(0, |j| j + 1)..];
+        let value = text[i + 1..].trim();
+        let literal = value.starts_with(|c: char| c.is_ascii_digit() || "\"'`".contains(c))
+            || value.contains(['"', '`'])
+            || !value.is_empty() && !value.contains(|c: char| "()[]{}<>&,;".contains(c));
+        if literal && secret(name) {
+            return format!("{} ***", &text[..=i]);
+        }
     }
+    text.into()
 }
 
 /// Words that look like names (contain `_` or have a capital letter after the first). Ordinary English words aren't picked.
@@ -96,7 +126,7 @@ pub fn refs(repo: &Path, rev: &str, name: &str, max: usize) -> Vec<String> {
     for l in text.lines().filter_map(|l| l.strip_prefix(rev)?.strip_prefix(':')) {
         let mut parts = l.splitn(3, ':');
         let (path, n, code) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if secret(path, true) || seen.iter().filter(|&&p| p == path).count() >= 2 {
+        if hidden(path) || seen.iter().filter(|&&p| p == path).count() >= 2 {
             continue;
         }
         seen.push(path);
@@ -198,22 +228,53 @@ mod tests {
         for (rev, path) in [("HEAD", "no.rs"), ("nothere", "f.rs"), ("--help", "f.rs"), ("", "f.rs")] {
             assert!(file(&d, rev, path).is_err(), "{rev} {path}");
         }
+        // The .git folder (as a bare repository) has no working tree: the path is from the top
+        assert_eq!(file(&d.join(".git"), "HEAD", "f.rs").unwrap(), lines);
+        assert!(file(&d.join(".git"), "HEAD", "no.rs").is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn secrets_are_known_by_whole_words_and_a_line_setting_one_keeps_only_its_name() {
-        for (s, file, is) in [("tokenizer.rs", true, false), (".envoy.rs", true, false), ("monkey", false, false), (".env", true, true), ("config/.env.local", true, true), ("keys/id_rsa", true, true), (".npmrc", true, true), ("accessKey", false, true), ("PRIVATE_KEY", false, true), ("db_password", false, true)] {
-            assert_eq!(secret(s, file), is, "{s}");
+        for (s, is) in [("tokenizer", false), ("monkey", false), ("accessKey", true), ("PRIVATE_KEY", true), ("db_password", true)] {
+            assert_eq!(secret(s), is, "{s}");
+        }
+        // Files by their names, not by a word anywhere in the path
+        for (path, is) in [
+            ("tokenizer.rs", false), (".envoy.rs", false), ("src/lexer/token.rs", false), ("src/key_event.rs", false), ("ui/keys/mod.rs", false), ("src/env.rs", false),
+            ("auth/password_reset.rs", false), ("app/passwords_controller.rb", false),
+            (".env", true), ("config/.env.local", true), ("keys/id_rsa", true), (".npmrc", true), ("certs/server.pem", true), ("tls.key", true), ("docs/secrets.md", true), ("credentials.json", true),
+        ] {
+            assert_eq!(hidden(path), is, "{path}");
         }
         for (line, shown) in [
             ("let api_token = \"abcd1234\";", "let api_token = ***"),
             ("  apiKey: 'x',", "  apiKey: ***"),
+            ("let api_token = tokenize(\"abcd1234\");", "let api_token = ***"),
+            // Not the first separator, or one of two characters
+            ("const cfg = { apiKey: \"sk-live-123\" };", "const cfg = { apiKey: ***"),
+            ("{\"user\": \"a\", \"password\": \"hunter2\"}", "{\"user\": \"a\", \"password\": ***"),
+            ("let c = Client::new(api_token = \"abc\");", "let c = Client::new(api_token = ***"),
+            ("token := \"abc\"", "token := ***"),
+            ("API_TOKEN ?= abc", "API_TOKEN ?= ***"),
+            ("\"password\" : \"p\"", "\"password\" : ***"),
+            // A bare value, as in .env and YAML
+            ("password: hunter2", "password: ***"),
+            ("export API_TOKEN=abc", "export API_TOKEN= ***"),
+            ("passwd\t=\tp", "passwd\t= ***"),
+            // Code that only names one
             ("fn tokenize(x: u8) {}", "fn tokenize(x: u8) {}"),
             ("if token == other {", "if token == other {"),
             ("secrets => none", "secrets => none"),
+            ("fn parse(tokens: &[Token]) -> Ast {", "fn parse(tokens: &[Token]) -> Ast {"),
+            ("pub fn refresh_token(&self, client: &Client) -> Result<Token> {", "pub fn refresh_token(&self, client: &Client) -> Result<Token> {"),
+            ("fn check_password(input: &str, hash: &str) -> bool {", "fn check_password(input: &str, hash: &str) -> bool {"),
+            ("struct TokenStream { tokens: Vec<Token> }", "struct TokenStream { tokens: Vec<Token> }"),
+            ("let token = lexer.next_token();", "let token = lexer.next_token();"),
+            ("token: Token::Eof,", "token: Token::Eof,"),
+            ("    def verify_password(self, raw: str) -> bool:", "    def verify_password(self, raw: str) -> bool:"),
         ] {
-            assert_eq!(mask(line), shown);
+            assert_eq!(mask(line), shown, "{line}");
         }
     }
 
@@ -236,8 +297,9 @@ mod tests {
         for path in ["../out.rs", "/etc/hosts", "a/../../out.rs"] {
             assert!(file(&sub, "HEAD", path).unwrap_err().contains("--repo"), "{path}");
         }
-        // What git said comes after the colon
-        assert!(!file(&sub, "HEAD", "no.rs").unwrap_err().ends_with('：'));
+        // What git said comes after the colon. It names the path, which the pane's top row shows too: not a third time
+        let why = file(&sub, "HEAD", "no.rs").unwrap_err();
+        assert!(!why.ends_with('：') && why.matches("no.rs").count() == 1, "{why}");
         let mut hits = refs(&sub, "HEAD", "tokenize", 10);
         hits.sort();
         assert_eq!(hits, [".envoy.rs:1:tokenize", "in.rs:2:let api_token = ***", "in.rs:3:fn tokenize(x: u8) {}", "tokenizer.rs:1:tokenize"]);
