@@ -290,7 +290,7 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
         Ok(()) => String::new(),
         Err(e) => {
             v.dirty = true;
-            format!(" It couldn't be saved yet ({e}); diagwalk tries again shortly, and when it closes.")
+            format!(" It couldn't be saved yet ({e}); diagwalk tries again with the next change, and when it closes.")
         }
     };
     let at = match place {
