@@ -370,7 +370,9 @@ impl View {
     }
 
     pub fn waiting(&self) -> usize {
-        self.talk.iter().filter(|t| t.asking.is_some()).count() + self.starting.len()
+        // One deleted (or stopped) while its prompt is made isn't waited for: its agent is let go once started
+        let starting = self.starting.iter().filter(|s| !(self.talk[s.0].gone || self.talk[s.0].done)).count();
+        self.talk.iter().filter(|t| t.asking.is_some()).count() + starting
     }
 
     /// Where on the diagram is being viewed now. Questions attach here.
@@ -393,16 +395,18 @@ impl View {
         all.iter().flat_map(|&(i, _)| (0..=self.picks(i)).map(move |s| (i, s))).collect()
     }
 
-    /// How many sentences of an answer can be picked.
+    /// How many sentences of an answer can be picked. None of a failed one: why it failed is no answer to ask about.
     pub fn picks(&self, n: usize) -> usize {
         let t = &self.talk[n];
-        if t.done { t.sentences().len() } else { 0 }
+        if t.done && !t.failed { t.sentences().len() } else { 0 }
     }
 
     /// Candidates to light up: boxes whose names appear in the picked Q&A, else in the newest answer at this place.
+    /// A pick kept behind open code isn't on the panel, so it doesn't count.
     pub fn mentioned(&self) -> Vec<usize> {
-        let here = self.focus.map(|f| f.0).or_else(|| talk::thread(&self.talk, self.place()).iter().map(|t| t.0).max());
-        let Some(t) = here.and_then(|n| self.talk.get(n)).filter(|t| t.done) else { return vec![] };
+        let picked = self.focus.filter(|f| self.items().contains(f)).map(|f| f.0);
+        let here = picked.or_else(|| talk::thread(&self.talk, self.place()).iter().map(|t| t.0).max());
+        let Some(t) = here.and_then(|n| self.talk.get(n)).filter(|t| t.done && !t.failed) else { return vec![] };
         (0..self.d.nodes.len()).filter(|&n| self.d.nodes[n].label.chars().count() > 1 && t.a.contains(&self.d.nodes[n].label)).collect()
     }
 
@@ -530,8 +534,9 @@ impl View {
 
     /// Lets go of what no longer applies: a pick that isn't on the panel (the place moved on),
     /// and the sentence quoted and the playing to resume, once nothing is typed.
+    /// While code is open the pick waits behind it: closing the code brings back the place it was on.
     fn tidy(&mut self) {
-        if self.focus.is_some_and(|f| !self.items().contains(&f)) {
+        if self.code.is_none() && self.focus.is_some_and(|f| !self.items().contains(&f)) {
             self.focus = None;
         }
         if self.typing.is_none() {
@@ -604,7 +609,13 @@ impl View {
             if self.code_key(k.code) {
                 return true;
             }
+            let here = self.place();
             self.code = None;
+            // The keys that act on the place act on the code's box, which the panel showed (not on the line or
+            // the whole diagram behind it). n, b and the others go on from the step as they did
+            if matches!(k.code, KeyCode::Char('t' | 'a' | '[' | ']')) && self.place() != here {
+                self.go_to(here);
+            }
         }
         let last = self.d.edges.len().saturating_sub(1);
         let some = !self.d.edges.is_empty();
@@ -626,7 +637,8 @@ impl View {
                 self.mode = if self.mode == Mode::Reach(way) { Mode::Near } else { Mode::Reach(way) };
                 self.free = false;
             }
-            KeyCode::Char('r') => self.mode = Mode::Route(self.at, None),
+            // The arrows pick the route's end, not a sentence
+            KeyCode::Char('r') => (self.mode, self.focus) = (Mode::Route(self.at, None), None),
             KeyCode::Char('v') if self.d.views.is_empty() => self.say = tr!("見どころは HTML に入っていない。JSON から開くと出る", "The HTML has no views. Open the JSON to see them").into(),
             KeyCode::Char('v') => {
                 let n = if let Mode::View(n) = self.mode { (n + 1) % self.d.views.len() } else { 0 };
@@ -644,17 +656,18 @@ impl View {
                 }
             }
             KeyCode::Char('t') => {
-                // The step stays while its answers are read
-                if self.playing_serial() && self.play {
+                // The step stays while its answers are read (with nothing asked anywhere, it plays on)
+                if self.playing_serial() && self.play && !talk::places(&self.talk).is_empty() {
                     self.go(self.now().0);
                 }
                 if self.items().is_empty() {
                     self.next_place(true);
                 }
-                // From the first sentence of the newest answer
+                // From the first sentence of the newest answer (its question while it still comes)
                 let items = self.items();
                 let last = self.latest.filter(|n| items.iter().any(|i| i.0 == *n));
-                self.focus = items.iter().find(|i| last.is_none_or(|n| i.0 == n) && i.1 == 1).or(items.first()).copied();
+                let mine: Vec<(usize, usize)> = items.iter().copied().filter(|i| last.is_none_or(|n| i.0 == n)).collect();
+                self.focus = mine.iter().find(|i| i.1 == 1).or(mine.first()).copied();
             }
             KeyCode::Char('h') => self.help = true,
             KeyCode::Char(c @ ('[' | ']')) => self.next_place(c == ']'),
@@ -1228,8 +1241,9 @@ pub mod tests {
         let t = &v.talk[1];
         assert_eq!((t.gone, t.failed, t.a.as_str()), (false, true, "会話に送れなかった：会話が閉じている"));
         assert!(v.say.contains("「届かない」を会話に送れなかった") && v.dirty);
-        // It is there to read, and isn't given to the next question as an answer
-        assert!(v.items().contains(&(1, 1)));
+        // It is there to read, and isn't given to the next question as an answer. Its question can be picked
+        // (to delete it), not why it failed
+        assert!(v.items().contains(&(1, 0)) && !v.items().contains(&(1, 1)), "{:?}", v.items());
         assert!(!v.prompt("次", None, false).contains("会話が閉じている"));
         // Deleting what is selected forgets it everywhere
         v.from = Some((1, 0));
@@ -1564,7 +1578,7 @@ pub mod tests {
             }
             v.starting.push((n, rx));
         }
-        assert_eq!(v.waiting(), 5);
+        assert_eq!(v.waiting(), 3, "the deleted and the stopped one aren't waited for");
         v.listen();
         let t = |n: usize| (v.talk[n].a.as_str(), v.talk[n].done, v.talk[n].asking.is_some());
         assert_eq!(t(0), ("答え", true, false));
@@ -1890,6 +1904,103 @@ pub mod tests {
         v.point(Target::Node(2), "").unwrap();
         v.come_from("a", &Mode::Near);
         assert!(v.pointed.is_none());
+    }
+
+    fn src(v: &mut View, n: usize, path: &str) {
+        v.d.sources.insert(n, vec![crate::svg::Source { path: path.into(), line: 1, label: String::new() }]);
+    }
+
+    #[test]
+    fn t_and_a_from_code_opened_on_a_step_act_on_its_box() {
+        let from_code = || {
+            let mut v = serial(4);
+            src(&mut v, 1, "b.rs");
+            v.talk.push(said(Place::Edge(3), None, "別の線の問", "古い答え。"));
+            v.tick(BEAT + 0.1);
+            press(&mut v, "o");
+            v.code.as_mut().unwrap().lines = Ok(vec!["x".into(); 50]);
+            let (from, place, code) = v.asked_at();
+            v.talk.push(Talk { a: "AAA を呼ぶ。二つめ。".into(), done: true, ..Talk::new(place, from, code, "コードから".into()) });
+            v.latest = Some(1);
+            v
+        };
+        let mut v = from_code();
+        assert_eq!(v.items().first(), Some(&(1, 0)), "the panel shows the box's question");
+        press(&mut v, "t");
+        assert_eq!((v.code.is_none(), v.place(), v.focus), (true, Place::Node(1), Some((1, 1))));
+        let mut v = from_code();
+        press(&mut v, "a");
+        assert!(v.code.is_none() && v.say.is_empty() && v.lit().is_some_and(|l| l.0 == BTreeSet::from([0])), "{}", v.say);
+        // n still goes on from the step
+        let mut v = from_code();
+        press(&mut v, "n");
+        assert_eq!(v.step(), Some(2));
+    }
+
+    #[test]
+    fn a_pick_on_a_lines_answer_waits_behind_the_code() {
+        let mut v = view();
+        src(&mut v, 1, "b.rs");
+        v.talk.push(said(Place::Edge(0), None, "線", "待ち受けから。二つめ。三つめ。"));
+        press(&mut v, "nt↓o");
+        assert!(v.code.is_some() && v.mentioned().is_empty());
+        press(&mut v, "\x1b");
+        assert_eq!((v.code.is_none(), v.place(), v.focus), (true, Place::Edge(0), Some((0, 2))));
+    }
+
+    #[test]
+    fn t_while_the_newest_answer_comes_picks_its_question() {
+        use crate::ask::{Piece::*, given};
+        let mut v = view();
+        press(&mut v, "→");
+        v.talk.push(said(Place::Node(1), None, "古い問", "古い答え。二つめ。"));
+        let mut t = Talk::new(Place::Node(1), None, None, "新しい問".into());
+        t.asking = Some(given(vec![Text("いま来ている答え。".into())]));
+        v.talk.push(t);
+        v.latest = Some(1);
+        v.listen();
+        press(&mut v, "t");
+        assert_eq!(v.focus, Some((1, 0)));
+    }
+
+    #[test]
+    fn a_question_deleted_while_its_prompt_is_made_isnt_waited_for() {
+        let mut v = view();
+        v.talk.push(Talk::new(Place::Whole, None, None, "q".into()));
+        let (tx, rx) = channel::<Asking>();
+        v.starting.push((0, rx));
+        assert_eq!(v.waiting(), 1);
+        press(&mut v, "txx");
+        v.listen();
+        assert_eq!((v.talk[0].gone, v.waiting()), (true, 0));
+        press(&mut v, "\x1b");
+        v.listen();
+        assert_eq!((v.talk[0].gone, v.talk[0].failed, v.waiting()), (false, true, 0));
+        drop(tx);
+    }
+
+    #[test]
+    fn r_lets_go_of_the_pick_so_the_arrows_pick_the_routes_end() {
+        let mut v = view();
+        press(&mut v, "→");
+        v.talk.push(said(Place::Node(1), None, "問", "一つめ。二つめ。"));
+        press(&mut v, "tr");
+        assert_eq!((v.mode.clone(), v.focus), (Mode::Route(1, None), None));
+    }
+
+    #[test]
+    fn t_with_nothing_asked_lets_a_sequence_play_on() {
+        let mut v = serial(4);
+        v.tick(BEAT + 0.1);
+        press(&mut v, "t");
+        assert!(v.play && v.say.contains("まだ何も聞いていない"), "{}", v.say);
+    }
+
+    #[test]
+    fn why_a_question_failed_names_no_boxes_to_light_up() {
+        let mut v = view();
+        v.talk.push(Talk { failed: true, ..said(Place::Whole, None, "q", "待ち受けに送れなかった。") });
+        assert!(v.mentioned().is_empty());
     }
 
     #[test]
