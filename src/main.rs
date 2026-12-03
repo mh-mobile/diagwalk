@@ -345,10 +345,8 @@ fn start() -> Result<(), String> {
     let mut wrote = None;
     if new || draft.is_some() {
         match finish::notes(&views, draft.as_deref(), added) {
-            Ok(Some((path, moved))) => {
-                if let Some(m) = moved {
-                    notices.push(if ja() { format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), m.display()) } else { format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), m.display()) });
-                }
+            Ok(Some((path, said))) => {
+                notices.extend(said);
                 wrote = Some(path);
             }
             Ok(None) => {}
