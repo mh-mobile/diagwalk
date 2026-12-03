@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -127,7 +128,13 @@ pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
 pub fn queue(codex: &str, thread: &str, text: &str) -> Command {
     let mut cmd = Command::new(codex);
     cmd.args(["queue", &format!("--thread={thread}"), "--message", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // Its own process group, so what it starts is stopped with it on the deadline
+    cmd.process_group(0);
     cmd
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 /// 中継の頼みは tell だけ。文は [diagwalk] で始まるものだけ、端末を動かす字を落とし、長さを切って、この会話へ。
@@ -191,7 +198,8 @@ fn until(mut cmd: Command, end: Instant) -> Sent {
             }
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
             _ => {
-                let _ = child.kill();
+                // SAFETY: kill(2) only sends a signal. The child leads its group and isn't reaped yet, so -pid is still ours
+                unsafe { kill(-(child.id() as i32), 9) };
                 let _ = child.wait();
                 return Sent::Maybe(tr!("codex queue が間に合わなかった", "codex queue didn't finish in time").into());
             }
@@ -398,6 +406,23 @@ mod tests {
         assert!(matches!(&got, Sent::Maybe(w) if w.contains("間に合わなかった")), "{got:?}");
         assert!(start.elapsed() < WAIT, "{:?}", start.elapsed());
         drop(link);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_codex_stopped_on_the_deadline_takes_what_it_started_with_it() {
+        let dir = tmp("group");
+        let codex = fake(&dir, "codex", r#"sleep 30 & echo $! > "$0.kid"; wait"#);
+        let ask = json!({"tool": "tell", "text": MARK, "session": "t1"});
+        let got = tell(&To::Codex(codex.clone()), "t1", &ask, Instant::now() + Duration::from_millis(800));
+        assert!(matches!(&got, Sent::Maybe(_)), "{got:?}");
+        let kid = std::fs::read_to_string(format!("{codex}.kid")).unwrap();
+        let alive = || Command::new("kill").args(["-0", kid.trim()]).stderr(Stdio::null()).status().unwrap().success();
+        let start = Instant::now();
+        while alive() {
+            assert!(start.elapsed() < Duration::from_secs(2), "codex's child {} survived", kid.trim());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
