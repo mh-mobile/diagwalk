@@ -44,9 +44,30 @@ pub fn square(per: f64) -> (f64, f64) {
     (per, 2.0 * per)
 }
 
+/// The most cells the area and its boxes are drawn with. More takes long and much memory
+/// (`--print 1000` of a diagram 201 wide and 100000 tall took over 30 s and 1.5 GB).
+const CELLS: f64 = 2e6;
+
+/// per, made coarser (in the same ratio) when the area and its boxes, as far as they can reach (see col),
+/// would take more than CELLS cells.
+fn step(d: &Diagram, per: (f64, f64)) -> (f64, f64) {
+    let [x0, y0, w, h] = d.area;
+    let (mut l, mut t, mut r, mut b) = (x0, y0, x0 + w, y0 + h);
+    for &[x, y, nw, nh] in d.nodes.iter().map(|n| &n.rect) {
+        (l, t, r, b) = (l.min(x), t.min(y), r.max(x + nw), b.max(y + nh));
+    }
+    let cells = (r.min(x0 + 2.0 * w) - l.max(x0 - w)) / per.0 * ((b.min(y0 + 2.0 * h) - t.max(y0 - h)) / per.1);
+    let k = (cells / CELLS).sqrt().max(1.0);
+    (per.0 * k, per.1 * k)
+}
+
 pub struct Canvas {
-    /// The length per column and per row. The aspect ratio isn't kept
+    /// The length per column and per row asked for (View::canvas redraws when it changes). The aspect ratio isn't kept
     pub per: (f64, f64),
+    /// What it is drawn with: per, or coarser when that would take too many cells.
+    /// ponytail: the screen keeps its place by the ratio of per, so zooming in past this on a huge diagram may move
+    /// the view; make per the drawn size there if such diagrams become real
+    step: (f64, f64),
     area: [f64; 4],
     cells: HashMap<(i32, i32), Cell>,
     /// For each line, the cells from its start to its end
@@ -64,6 +85,7 @@ impl Canvas {
         let per = if fine(per.0) && fine(per.1) { per } else { square(Canvas::readable(d)) };
         let mut c = Canvas {
             per,
+            step: step(d, per),
             area: d.area,
             cells: HashMap::new(),
             tracks: vec![],
@@ -88,12 +110,12 @@ impl Canvas {
     /// Places far outside the diagram (x="1e9") are kept within one area of it, or drawing would take minutes.
     pub fn col(&self, x: f64) -> i32 {
         let [x0, _, w, _] = self.area;
-        ((x.max(x0 - w).min(x0 + 2.0 * w) - x0) / self.per.0).round() as i32
+        ((x.max(x0 - w).min(x0 + 2.0 * w) - x0) / self.step.0).round() as i32
     }
 
     pub fn row(&self, y: f64) -> i32 {
         let [_, y0, _, h] = self.area;
-        ((y.max(y0 - h).min(y0 + 2.0 * h) - y0) / self.per.1).round() as i32
+        ((y.max(y0 - h).min(y0 + 2.0 * h) - y0) / self.step.1).round() as i32
     }
 
     fn set(&mut self, r: i32, c: i32, ch: char, owner: Owner, part: Part) {
@@ -725,6 +747,23 @@ mod tests {
         let body = boxed("a", 1, 1, "A") + r#"<text x="1e9" y="20">far</text><text x="-1e9" y="1e9">far</text><g data-node-id="w"><rect x="-1e12" y="100" width="2e12" height="60"/></g>"#;
         let b = Canvas::new(&read(&page(900, 400, &body)).unwrap(), square(9.0)).bounds;
         assert!(b.left >= -101 && b.right <= 205 && b.top >= -23 && b.bottom <= 45, "{b:?}");
+    }
+
+    #[test]
+    fn a_huge_diagram_is_drawn_coarser_not_with_billions_of_cells() {
+        // 201 wide and 100000 tall at `--print 1000`: 2.5e8 cells as asked
+        let tall = read(&page(201, 100000, &boxed("a", 0, 0, "A"))).unwrap();
+        let per = square(201.0 / 1000.0);
+        let s = step(&tall, per);
+        assert!((201.0 / s.0) * (100000.0 / s.1) <= CELLS * 1.001 && s.1 == 2.0 * s.0, "{s:?}");
+        let c = Canvas::new(&tall, per);
+        assert!(c.per == per && c.spans[0].right - c.spans[0].left < 100, "the box 160 wide isn't 796 columns: {:?}", c.spans[0]);
+        // A box reaching far outside counts as far as it can be drawn: an area beyond each side
+        let far = read(&page(1000, 1000, r#"<g data-node-id="w"><rect x="-1e12" y="-1e12" width="3e12" height="3e12"/></g>"#)).unwrap();
+        let s = step(&far, (0.5, 1.0));
+        assert!((3000.0 / s.0) * (3000.0 / s.1) <= CELLS * 1.001, "{s:?}");
+        // What a normal diagram asks for is what it gets
+        assert_eq!(step(&three(), square(1.0)), square(1.0));
     }
 
     #[test]
