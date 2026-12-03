@@ -705,7 +705,8 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             }
             let file = s.path.rsplit('/').next().unwrap_or(&s.path);
             let on = v.code.as_ref().is_some_and(|c| c.source == i);
-            add(&mut out, &format!("{} {file}:{}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
+            let since = if v.changed.contains(&s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
+            add(&mut out, &format!("{} {file}:{}{since}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
         }
         // In a diagram about code, a box that cites none says so: what it says wasn't checked against the code
         if v.d.unsourced().contains(&v.at) {
@@ -857,7 +858,8 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let bar = mix(BG, LINE, 0.18);
     pen.fill(Rect { height: 1, ..r }, style(TEXT, bar));
     let rev = v.d.rev.as_deref().unwrap_or("");
-    let title = format!(" {}:{}  {}", s.path, s.line, &rev[..rev.len().min(8)]);
+    let since = if v.changed.contains(&s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
+    let title = format!(" {}:{}  {}{since}", s.path, s.line, &rev[..rev.len().min(8)]);
     pen.write(r.x, r.y, r.width, &trim(&title, r.width as usize), style(TEXT, bar).add_modifier(Modifier::BOLD));
     let lines = match &c.lines {
         Ok(l) => l,
@@ -1176,6 +1178,18 @@ mod tests {
         assert!(s.contains("根 拠 な し"), "{s}");
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
         assert!(!text(&screen(&mut v, 120, 30)).contains("根 拠 な し"), "box 0 cites code");
+    }
+
+    #[test]
+    fn a_source_whose_file_changed_since_the_diagram_says_so() {
+        let mut v = view();
+        v.mode = Mode::Near;
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false });
+        assert!(!text(&screen(&mut v, 140, 30)).contains("変 わ"));
+        v.changed.insert("a/b.rs".into());
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(s.contains("b.rs:3 図 の あ と で 変 更") && s.contains("今 の フ ァ イ ル は 変 わ っ て い る"), "{s}");
     }
 
     #[test]

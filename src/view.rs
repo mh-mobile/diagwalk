@@ -12,7 +12,7 @@ use crate::text::{flat, ja, trim};
 use crate::tr;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -116,6 +116,9 @@ pub struct View {
     shown: usize,
     pub help: bool,
     pub say: String,
+    /// The cited files that differ now from the diagram's revision, found once on opening, off this thread
+    pub changed: HashSet<String>,
+    changes: Option<Receiver<HashSet<String>>>,
     pub serial: bool,
     pub seen: Seen,
     canvas: Option<Canvas>,
@@ -200,6 +203,8 @@ impl View {
             shown: 0,
             help: false,
             say: String::new(),
+            changed: HashSet::new(),
+            changes: None,
             serial,
             seen: Seen::default(),
             canvas: None,
@@ -305,6 +310,25 @@ impl View {
             *cam = (cam.0 + (self.aim.0 - cam.0) * k, cam.1 + (self.aim.1 - cam.1) * k);
         }
         self.listen();
+        // What the check started on opening found is said once
+        if let Some(Ok(set)) = self.changes.as_ref().map(Receiver::try_recv) {
+            self.changes = None;
+            let n = self.d.sources.values().filter(|l| l.iter().any(|s| set.contains(&s.path))).count();
+            if n > 0 {
+                let m = if ja() { format!("図のあとで、根拠のファイルが変わった箱が {n} 個ある（右の欄に印）") } else { format!("{n} boxes cite files changed since the diagram (marked in the side pane)") };
+                self.say = if self.say.is_empty() { m } else { format!("{}  {m}", self.say) };
+            }
+            self.changed = set;
+        }
+    }
+
+    /// Starts finding which cited files changed since the diagram's revision (git runs once, on another thread).
+    pub fn check_sources(&mut self) {
+        let (Some(repo), Some(rev)) = (self.repo.clone(), self.d.rev.clone()) else { return };
+        let paths: Vec<String> = self.d.sources.values().flatten().map(|s| s.path.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(code::changed(&repo, &rev, &paths)));
+        self.changes = Some(rx);
     }
 
     /// Receives more of the answers.
@@ -1201,6 +1225,30 @@ pub mod tests {
             };
             v.key(KeyEvent::new(code, KeyModifiers::NONE)) && on
         })
+    }
+
+    #[test]
+    fn what_the_check_of_sources_found_is_said_once_with_the_boxes_counted() {
+        let mut v = view();
+        let src = |p: &str| crate::svg::Source { path: p.into(), line: 1, label: String::new() };
+        v.d.sources.insert(0, vec![src("a.rs"), src("b.rs")]);
+        v.d.sources.insert(1, vec![src("a.rs")]);
+        v.d.sources.insert(2, vec![src("c.rs")]);
+        v.say = "前から".into();
+        let (tx, rx) = channel();
+        v.changes = Some(rx);
+        v.tick(0.0);
+        assert!(v.changed.is_empty() && v.say == "前から", "nothing until it is found");
+        tx.send(HashSet::from(["a.rs".to_string()])).unwrap();
+        v.tick(0.0);
+        assert!(v.changed.contains("a.rs") && v.changes.is_none(), "{:?}", v.changed);
+        assert_eq!(v.say, "前から  図のあとで、根拠のファイルが変わった箱が 2 個ある（右の欄に印）");
+        // Nothing changed: nothing said
+        let (tx, rx) = channel();
+        (v.changes, v.say) = (Some(rx), String::new());
+        tx.send(HashSet::new()).unwrap();
+        v.tick(0.0);
+        assert!(v.say.is_empty() && v.changed.is_empty());
     }
 
     #[test]
