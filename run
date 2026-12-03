@@ -3,20 +3,36 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 bin="$here/target/release/diagwalk"
+# Messages follow the same rule as the app: the first non-empty of LC_ALL, LC_MESSAGES, LANG starting with "ja"
+say() {
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ja*) echo "$1" >&2 ;; *) echo "$2" >&2 ;; esac
+}
+# In a pane opened by beside, keep the pane open on failure, so the reason can be read
+if [ "${1:-}" = --pane ]; then
+    shift
+    "$here/run" "$@" && exit 0 || s=$?
+    stty sane 2>/dev/null || true
+    say "diagwalk は失敗しました（終了コード ${s}）。enter で閉じます。" "diagwalk failed (exit code ${s}). Press enter to close."
+    read -r _ || true
+    exit "$s"
+fi
 # 隣に開いた窓（Ghostty、Rex）は、シェルの設定を読まないので、rustup の置き場所を足す
-PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+PATH="${CARGO_HOME:-${HOME:-}/.cargo}/bin:$PATH"
 if command -v rustup >/dev/null 2>&1; then
     cargo="rustup run --install 1.95.0 cargo"  # 入っていなければ入れる
 elif command -v cargo >/dev/null 2>&1; then
     cargo=cargo
 elif [ -x "$bin" ]; then
-    echo "cargo が見つからないので、前にビルドしたものを開きます" >&2
+    say "cargo が見つからないので、前にビルドしたものを開きます" "cargo was not found; opening the previously built diagwalk"
     exec "$bin" "$@"
 else
-    echo "diagwalk のビルドに cargo が要ります（https://rustup.rs）" >&2
+    say "diagwalk のビルドに cargo が要ります（https://rustup.rs）" "diagwalk needs cargo to build (https://rustup.rs)"
     exit 1
 fi
 # 変わっていなければ、すぐ終わる。初めてのときは 1 分ほどかかる
-[ -x "$bin" ] || echo "diagwalk をビルドしています（初めてのときだけ）" >&2
-$cargo build --release --locked --quiet --manifest-path "$here/Cargo.toml"
+[ -x "$bin" ] || say "diagwalk をビルドしています（初めてのときだけ）" "Building diagwalk (only the first time)"
+if ! $cargo build --release --locked --quiet --manifest-path "$here/Cargo.toml"; then
+    [ -x "$bin" ] || exit 1
+    say "ビルドに失敗したので、前にビルドしたものを開きます" "The build failed; opening the previously built diagwalk"
+fi
 exec "$bin" "$@"
