@@ -189,6 +189,16 @@ impl Canvas {
         notes.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
         self.spans = d.nodes.iter().map(|n| self.span(n.rect)).collect();
+        // Bars from different heights that round to one row would run into one ("Look up inventory" vanished
+        // from a waterfall at `--print 80`): each goes at least a row below the bar above it
+        let mid = |n: usize| d.nodes[n].rect[1] + d.nodes[n].rect[3] / 2.0;
+        let mut bars: Vec<usize> = (0..d.nodes.len()).filter(|&n| self.spans[n].top == self.spans[n].bottom).collect();
+        bars.sort_by(|&a, &b| mid(a).total_cmp(&mid(b)));
+        for i in 1..bars.len() {
+            let (above, n) = (bars[i - 1], bars[i]);
+            let top = if mid(n) - mid(above) > 1.0 { self.spans[n].top.max(self.spans[above].top + 1) } else { self.spans[above].top };
+            (self.spans[n].top, self.spans[n].bottom) = (top, top);
+        }
         let boxes = self.spans.clone();
         for t in notes {
             let mut s = trim(&t.s, 60);
@@ -555,6 +565,20 @@ mod tests {
         let t = Canvas::new(&d, square(9.0)).text();
         assert_eq!(t.len(), 1);
         assert!(t[0].contains("名前") && t[0].contains('█'), "{t:?}");
+    }
+
+    #[test]
+    fn bars_that_round_to_one_row_each_keep_a_row() {
+        let bar = |id: &str, x: i32, y: i32, label: &str| {
+            format!(r#"<g data-node-id="{id}" data-node-label="{label}"><rect x="{x}" y="{y}" width="190" height="14"/><text data-node-label="" x="60" y="{}">{label}</text></g>"#, y + 11)
+        };
+        // The last one is on the same row as the one before it, further right
+        let body = bar("inv", 300, 143, "Look up inventory") + &bar("disc", 300, 168, "Discount") + &bar("tax", 700, 168, "");
+        let c = Canvas::new(&read(&page(1089, 308, &body)).unwrap(), square(1089.0 / 80.0));
+        let rows: Vec<i32> = c.spans.iter().map(|s| s.top).collect();
+        assert!(rows[0] < rows[1] && rows[1] == rows[2], "{rows:?}");
+        let all = c.text().join("\n");
+        assert!(all.contains("Look up inventory") && all.contains("Discount"), "{all}");
     }
 
     #[test]
