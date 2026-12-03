@@ -211,10 +211,30 @@ pub fn was(t: &Talk) -> Option<String> {
     })
 }
 
+/// The tags our prompts and the message to the conversation put material in.
+pub const TAGS: &[&str] = &["title", "boxes", "links", "views", "looking_at", "highlighted", "code", "before", "about_this_sentence", "question", "diagram", "talk", "summary_before"];
+
 /// Text from files (the diagram, code, earlier answers) going between tags in a prompt: a closing tag
-/// in it (`</code>`, `</diagram>`…) can't end that part and pass the rest off as instructions.
+/// in it (`</code>`, `</diagram>`…) can't end that part and pass the rest off as instructions, and one of
+/// our tags opened in it (`<question>`, `< /links>`) can't pass as ours. A `\` goes after such a `<`.
+/// Cleaned first: the relay cleans the message again, and an invisible character dropped then
+/// (`<` U+200B `/diagram>`) would join the tag back.
 pub fn data(s: &str) -> String {
-    s.replace("</", "<\\/")
+    let s = clean(s);
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        out.push(c);
+        if c == '<' {
+            let after = &s[i + 1..];
+            let rest = after.trim_start();
+            let name = rest.strip_prefix('/').map_or(rest, str::trim_start);
+            let ours = TAGS.iter().any(|t| name.get(..t.len()).is_some_and(|n| n.eq_ignore_ascii_case(t)) && !name[t.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+            if after.starts_with('/') || ours {
+                out.push('\\');
+            }
+        }
+    }
+    out
 }
 
 pub fn name(d: &Diagram, place: Place) -> String {
