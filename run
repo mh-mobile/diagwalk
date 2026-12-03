@@ -2,12 +2,21 @@
 # 要るときだけビルドして、diagwalk を開く。
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
+bin="$here/target/release/diagwalk"
+# 隣に開いた窓（Ghostty、Rex）は、シェルの設定を読まないので、rustup の置き場所を足す
+PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 if command -v rustup >/dev/null 2>&1; then
     cargo="rustup run 1.95.0 cargo"
-else
+elif command -v cargo >/dev/null 2>&1; then
     cargo=cargo
+elif [ -x "$bin" ]; then
+    echo "cargo が見つからないので、前にビルドしたものを開きます" >&2
+    exec "$bin" "$@"
+else
+    echo "diagwalk のビルドに cargo が要ります（https://rustup.rs）" >&2
+    exit 1
 fi
 # 変わっていなければ、すぐ終わる。初めてのときは 1 分ほどかかる
-[ -x "$here/target/release/diagwalk" ] || echo "diagwalk をビルドしています（初めてのときだけ）" >&2
+[ -x "$bin" ] || echo "diagwalk をビルドしています（初めてのときだけ）" >&2
 $cargo build --release --locked --quiet --manifest-path "$here/Cargo.toml"
-exec "$here/target/release/diagwalk" "$@"
+exec "$bin" "$@"
