@@ -407,9 +407,12 @@ impl View {
             }
             return true;
         }
+        // コードで使わないキーは、コードを閉じて図のキーとして効かせる（t、a など）
         if self.code.is_some() {
-            self.code_key(k.code);
-            return true;
+            if self.code_key(k.code) {
+                return true;
+            }
+            self.code = None;
         }
         let last = self.d.edges.len().saturating_sub(1);
         let some = !self.d.edges.is_empty();
@@ -533,10 +536,10 @@ impl View {
         self.code = Some(CodeView { source, lines, line: s.line, top });
     }
 
-    fn code_key(&mut self, k: KeyCode) {
+    fn code_key(&mut self, k: KeyCode) -> bool {
         let page = self.seen.code_rows.max(2) - 1;
         let half = (self.seen.code_rows / 2).max(1);
-        let Some(c) = &mut self.code else { return };
+        let Some(c) = &mut self.code else { return false };
         match k {
             KeyCode::Down | KeyCode::Char('j') => c.top += 1,
             KeyCode::Up | KeyCode::Char('k') => c.top = c.top.saturating_sub(1),
@@ -551,12 +554,13 @@ impl View {
                 self.open_code(next);
             }
             KeyCode::Esc | KeyCode::Char('q') => self.code = None,
-            KeyCode::Char('?') => return self.type_question(None),
-            _ => {}
+            KeyCode::Char('?') => self.type_question(None),
+            _ => return false,
         }
         if let Some(CodeView { lines: Ok(l), top, .. }) = &mut self.code {
             *top = (*top).min(l.len().saturating_sub(1));
         }
+        true
     }
 
     // --- 質問 -------------------------------------------------------------
@@ -991,6 +995,9 @@ pub mod tests {
         assert_eq!(v.code.as_ref().unwrap().top, 10);
         press(&mut v, "u");
         assert_eq!(v.code.as_ref().unwrap().top, 5);
+        // コードで使わないキーは、コードを閉じて図のキーになる
+        press(&mut v, "a");
+        assert!(v.code.is_none() && v.say.contains("箱の名前"), "{}", v.say);
     }
 
     #[test]
