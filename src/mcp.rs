@@ -264,7 +264,7 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
     for (i, (at, ino, p)) in socks.into_iter().rev().enumerate() {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let got = send(&p, &json!({"tool": "hello"}), wait);
+            let got = send(&p, &json!({"tool": "hello", "key": link::key_of(&p)}), wait);
             let _ = tx.send((i, at, ino, p, got));
         });
     }
@@ -281,6 +281,7 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
             Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
                 if std::fs::metadata(&p).is_ok_and(|m| m.ino() == ino && m.modified().ok() == Some(at)) {
                     let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::remove_file(p.with_extension("key"));
                 }
             }
             // Accepts but doesn't answer: left alone, not used. Its process is alive (it holds the listener), maybe just
@@ -401,12 +402,12 @@ not json
     #[test]
     fn the_window_of_this_conversation_is_chosen() {
         let dir = tmp("choose");
-        let window = |name: &str, pid: u32, session: Option<&str>| listen(dir.join(name), json!({"pid": pid, "diagrams": [{"title": format!("図{pid}"), "session": session}]})).unwrap();
+        let window = |name: &str, pid: u32, session: Option<&str>| listen(dir.join(name), json!({"pid": pid, "diagrams": [{"title": format!("図{pid}"), "session": session}]}), None).unwrap();
         let one = window("1.sock", 11, Some(T));
         let two = window("2.sock", 22, None);
         // 会話の中継の口（relay/ の中）は、窓ではない
         std::fs::create_dir_all(dir.join("relay")).unwrap();
-        let _relay = listen(dir.join("relay/99.sock"), json!({"session": "s1"})).unwrap();
+        let _relay = listen(dir.join("relay/99.sock"), json!({"session": "s1"}), None).unwrap();
         // 落ちた窓のソケット：ファイルだけ残っている
         drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
         dead(&dir.join("3.sock"));
@@ -475,9 +476,9 @@ not json
         let dir = tmp("hello");
         // sockets that accept (the kernel queues the connection) but never answer
         let silent: Vec<_> = (0..4).map(|i| std::os::unix::net::UnixListener::bind(dir.join(format!("9{i}.sock"))).unwrap()).collect();
-        let old = listen(dir.join("1.sock"), json!({"pid": 1})).unwrap();
+        let old = listen(dir.join("1.sock"), json!({"pid": 1}), None).unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        let new = listen(dir.join("2.sock"), json!({"pid": 2})).unwrap();
+        let new = listen(dir.join("2.sock"), json!({"pid": 2}), None).unwrap();
         let start = Instant::now();
         let all: Vec<PathBuf> = windows(&dir, Duration::from_millis(500)).into_iter().map(|w| w.0).collect();
         assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
@@ -510,7 +511,7 @@ not json
 
     /// エージェントの頼み（Codex の会話の id 付き）を、窓の代わりで 1 つずつ受ける。受けたときに口が開いている会話を返す。
     fn open_while_asked(dir: &Path, threads: &[&str], claude: Option<Link>) -> Vec<Vec<&'static str>> {
-        let window = listen(dir.join("1.sock"), json!({"pid": 11, "diagrams": []})).unwrap();
+        let window = listen(dir.join("1.sock"), json!({"pid": 11, "diagrams": []}), None).unwrap();
         let input: Vec<String> = threads
             .iter()
             .map(|t| format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"look","arguments":{{}},"_meta":{{"x-codex-turn-metadata":{{"thread_id":"{t}"}}}}}}}}"#))

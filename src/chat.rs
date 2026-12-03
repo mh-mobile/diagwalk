@@ -68,7 +68,7 @@ pub fn id() -> String {
 pub fn send(sock: PathBuf, session: String, text: String) -> Receiver<Sent> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let _ = tx.send(post(&sock, &json!({"tool": "tell", "session": session, "text": text})));
+        let _ = tx.send(post(&sock, &json!({"tool": "tell", "session": session, "text": text, "key": link::key_of(&sock)})));
     });
     rx
 }
@@ -104,8 +104,10 @@ pub enum To {
 
 /// 中継の口を開く。session は、この MCP サーバーを起こした会話の id。
 /// 返した Link がなくなると（標準入力が閉じて MCP サーバーが終わると）、口も消える。
+/// It is keyed: a request (hello too) must carry the key from relay/<pid>.key (0600), so only who can read that file
+/// (the user's windows) can put text into the conversation or learn its id.
 pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
-    let mut link = link::open(&run.join("relay"), json!({"session": session}))?;
+    let mut link = link::open_keyed(&run.join("relay"), json!({"session": session}))?;
     let asks = std::mem::replace(&mut link.rx, channel().1);
     // 頼みは 1 つずつ。どれも、窓が「手を離せない」と受け取る前に返し終える
     std::thread::spawn(move || {
@@ -289,17 +291,27 @@ mod tests {
         let mine = run.join(format!("relay/{}.sock", std::process::id()));
         assert!(mine.exists());
         assert_eq!(std::fs::metadata(run.join("relay")).unwrap().permissions().mode() & 0o777, 0o700);
-        // hello は会話の id だけ
-        assert_eq!(mcp::send(&mine, &json!({"tool": "hello"}), Duration::from_secs(5)).unwrap(), json!({"session": "s1"}));
+        // only who can read the key (0600, beside the socket) gets an answer; hello then says only the conversation's id
+        let key = mine.with_extension("key");
+        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        let k = link::key_of(&mine).unwrap();
+        assert!(k.len() == 32 && k.chars().all(|c| c.is_ascii_hexdigit()), "{k}");
+        let ask = |req: Value| mcp::send(&mine, &req, Duration::from_secs(5)).unwrap();
+        assert_eq!(ask(json!({"tool": "hello", "key": k})), json!({"session": "s1"}));
+        for req in [json!({"tool": "hello"}), json!({"tool": "hello", "key": "0".repeat(32)}), json!({"tool": "tell", "session": "s1", "text": format!("{MARK} 0")})] {
+            let r = ask(req.clone());
+            assert!(r["ok"] == false && r["text"].as_str().unwrap().contains("鍵") && r.get("session").is_none(), "{req} {r}");
+        }
         assert_eq!(find(&run.join("relay"), "s2"), None);
         assert_eq!(find(&run.join("relay"), "s1"), Some(mine.clone()));
         assert_eq!(find(&dir.join("nowhere"), "s1"), None);
         // 中継の口は、窓とは数えない
         assert!(mcp::windows(&run, Duration::from_secs(1)).is_empty());
         assert_eq!(sent(send(mine.clone(), "s1".into(), format!("{MARK} 1"))), Sent::Yes);
-        assert!(got.join().unwrap()[0].contains("\"session_id\":\"s1\""));
+        let lines = got.join().unwrap();
+        assert!(lines.len() == 1 && lines[0].contains("\"session_id\":\"s1\"") && lines[0].contains(&format!("{MARK} 1")), "{lines:?}");
         drop(link);
-        assert!(!mine.exists(), "MCP サーバーが終わったら、口は残さない");
+        assert!(!mine.exists() && !key.exists(), "MCP サーバーが終わったら、口は残さない");
         assert!(says(&sent(send(mine, "s1".into(), format!("{MARK} 2"))), "会話が閉じている"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -340,7 +352,7 @@ mod tests {
         let mine = dir.join(format!("run/relay/{}.sock", std::process::id()));
         assert_eq!(find(&dir.join("run/relay"), "t1"), Some(mine.clone()));
         // 頼みに別の thread が書いてあっても、入れるのは、この MCP サーバーの会話
-        let r = mcp::send(&mine, &json!({"tool": "tell", "text": format!("{MARK} q\u{1b}[2J"), "thread": "t9", "session": "t1"}), Duration::from_secs(10)).unwrap();
+        let r = mcp::send(&mine, &json!({"tool": "tell", "text": format!("{MARK} q\u{1b}[2J"), "thread": "t9", "session": "t1", "key": link::key_of(&mine)}), Duration::from_secs(10)).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(std::fs::read_to_string(&args).unwrap(), format!("queue\n--thread=t1\n--message\n{MARK} q[2J\n"));
         // 別の会話あて（窓が覚えていた口が使い回された）や、印のない文では、codex を走らせない
@@ -394,7 +406,7 @@ mod tests {
         let dir = tmp("gaveup");
         let codex = fake(&dir, "codex", r#"printf '%s\n' "$@" > "$0.args""#);
         // 中継の口が、手前の頼みで手を離せなかった
-        let link = link::listen(dir.join("r.sock"), json!({"session": "t1"})).unwrap();
+        let link = link::listen(dir.join("r.sock"), json!({"session": "t1"}), None).unwrap();
         let got = sent(send(dir.join("r.sock"), "t1".into(), format!("{MARK} 1")));
         assert!(matches!(got, Sent::No(_)), "{got:?}");
         // 手が空いても、もう送らない（窓は送れなかったと言った。あとで届くと、やり直しと二重になる）

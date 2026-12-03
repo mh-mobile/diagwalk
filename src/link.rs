@@ -12,7 +12,7 @@ use crate::chat::MARK;
 use crate::view::{Mode, Target, View, chat, deep};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,6 +64,7 @@ impl Drop for Link {
         self.stop.store(true, Ordering::Relaxed);
         let _ = UnixStream::connect(&self.sock);
         let _ = std::fs::remove_file(&self.sock);
+        let _ = std::fs::remove_file(self.sock.with_extension("key")); // a keyed link's key (none for a window)
     }
 }
 
@@ -74,12 +75,34 @@ pub fn dir() -> PathBuf {
 
 /// run の中に <pid>.sock を作って待つ。run には本人しか入れない（0700）。
 pub fn open(run: &Path, hello: Value) -> std::io::Result<Link> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(run)?;
-    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700))?;
-    listen(run.join(format!("{}.sock", std::process::id())), hello)
+    listen(sock_in(run)?, hello, None)
 }
 
-pub fn listen(sock: PathBuf, hello: Value) -> std::io::Result<Link> {
+/// Like open, and every request (hello too) must carry the key ("key"). The key is written first, to <pid>.key (0600)
+/// beside the socket, where only the owner (the window) can read it.
+pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
+    let sock = sock_in(run)?;
+    let path = sock.with_extension("key");
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let _ = std::fs::remove_file(&path); // left by an earlier process with the same pid
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(key.as_bytes())?;
+    listen(sock, hello, Some(key))
+}
+
+/// The key a keyed socket wants (from its .key file), if it has one.
+pub fn key_of(sock: &Path) -> Option<String> {
+    std::fs::read_to_string(sock.with_extension("key")).ok()
+}
+
+fn sock_in(run: &Path) -> std::io::Result<PathBuf> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(run)?;
+    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700))?;
+    Ok(run.join(format!("{}.sock", std::process::id())))
+}
+
+pub fn listen(sock: PathBuf, hello: Value, key: Option<String>) -> std::io::Result<Link> {
     let _ = std::fs::remove_file(&sock); // 同じ pid で前に落ちた窓のもの
     let listener = UnixListener::bind(&sock)?;
     let (tx, rx) = channel();
@@ -91,19 +114,21 @@ pub fn listen(sock: PathBuf, hello: Value) -> std::io::Result<Link> {
             if stopped.load(Ordering::Relaxed) {
                 break;
             }
-            let (hello, tx) = (hello.clone(), tx.clone());
-            std::thread::spawn(move || serve(s, &hello, &tx));
+            let (hello, key, tx) = (hello.clone(), key.clone(), tx.clone());
+            std::thread::spawn(move || serve(s, &hello, key.as_deref(), &tx));
         }
     });
     Ok(Link { sock, stop, rx })
 }
 
-fn serve(s: UnixStream, hello: &Value, tx: &Sender<Ask>) -> std::io::Result<()> {
+fn serve(s: UnixStream, hello: &Value, key: Option<&str>, tx: &Sender<Ask>) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut out = s.try_clone()?;
     for line in BufReader::new(s.take(1 << 20)).lines() {
         let req: Value = serde_json::from_str(&line?).unwrap_or_default();
-        let reply = if req["tool"] == "hello" {
+        let reply = if key.is_some_and(|k| req["key"] != k) {
+            no(tr!("中継の鍵が合わない", "the relay's key doesn't match"))
+        } else if req["tool"] == "hello" {
             hello.clone()
         } else {
             let (back, answer) = channel();
@@ -472,7 +497,7 @@ pub mod tests {
     #[test]
     fn what_the_window_was_too_busy_for_is_not_done_later() {
         let dir = tmp("late");
-        let link = listen(dir.join("1.sock"), json!({})).unwrap();
+        let link = listen(dir.join("1.sock"), json!({}), None).unwrap();
         let ask = |q: &str| {
             let (sock, req) = (dir.join("1.sock"), json!({"tool": "answer", "args": {"question": q, "answer": "a"}}));
             std::thread::spawn(move || crate::mcp::send(&sock, &req, Duration::from_secs(10)).unwrap()["text"].as_str().unwrap().to_string())
@@ -495,7 +520,7 @@ pub mod tests {
     #[test]
     fn a_closed_link_lets_go_of_its_listener() {
         let dir = tmp("close");
-        let link = listen(dir.join("1.sock"), json!({})).unwrap();
+        let link = listen(dir.join("1.sock"), json!({}), None).unwrap();
         // a second name for the same socket: it still connects as long as anyone listens
         std::fs::hard_link(dir.join("1.sock"), dir.join("2.sock")).unwrap();
         drop(UnixStream::connect(dir.join("2.sock")).unwrap());
@@ -596,7 +621,7 @@ pub mod tests {
         let mut views = [view()];
         views[0].page = dir.join("a.html");
         (views[0].conversation, views[0].relays) = (Some("s1".into()), relays.clone());
-        let relay = listen(relays.join("1.sock"), json!({"session": "s1"})).unwrap();
+        let relay = listen(relays.join("1.sock"), json!({"session": "s1"}), None).unwrap();
         press(&mut views[0], "→");
         ask_chat(&mut views[0], "なぜ？\n");
         assert!(views[0].typing.is_none() && views[0].say.contains("隣の会話に送った"), "{}", views[0].say);
@@ -656,7 +681,7 @@ pub mod tests {
         for (v, name) in views.iter_mut().zip(["a", "b"]) {
             (v.conversation, v.relays, v.page) = (Some("s1".into()), relays.clone(), dir.join(format!("{name}.html")));
         }
-        let relay = listen(relays.join("1.sock"), json!({"session": "s1"})).unwrap();
+        let relay = listen(relays.join("1.sock"), json!({"session": "s1"}), None).unwrap();
         press(&mut views[0], "→");
         for q in ["なぜ？\n", "消す\n"] {
             ask_chat(&mut views[0], q);
