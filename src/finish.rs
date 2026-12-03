@@ -248,11 +248,28 @@ fn is_check(l: &str) -> bool {
     l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The file a path stands for: through symbolic links, even to a file not there yet (it is written there, and the
+/// link stays). The path itself when it can't be followed.
+fn real(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    // A bound, for links that point at each other
+    for _ in 0..40 {
+        if let Ok(c) = std::fs::canonicalize(&p) {
+            return c;
+        }
+        match std::fs::read_link(&p) {
+            Ok(to) => p = p.parent().map_or(to.clone(), |d| d.join(&to)),
+            Err(_) => return p,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Writes through a temp file beside the target, then renames it over the target,
 /// so a crash or a full disk never leaves half a file behind. Through a symbolic link, the file it points to is
 /// written (the link stays), and the file keeps its permissions.
 pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = real(path);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
@@ -265,7 +282,9 @@ pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Moves a file aside to `<name>.bak` (`.bak.1`, `.bak.2`… when taken; rename would overwrite). Returns where it went.
+/// Through a symbolic link, the file it points to is moved (the link stays, to be written through again).
 pub fn aside(path: &Path) -> std::io::Result<PathBuf> {
+    let path = &real(path);
     let to = (0..)
         .map(|i| {
             let mut s = path.as_os_str().to_owned();
@@ -333,8 +352,9 @@ pub fn keep(v: &View) -> std::io::Result<()> {
     })?;
     let list = talk::merge(&v.d, &v.talk, &disk);
     if list.is_empty() {
+        // Through a link, the file it points to (else its old questions would stay there)
         if path.exists() {
-            std::fs::remove_file(&path)?;
+            std::fs::remove_file(real(&path))?;
         }
     } else {
         put(&path, &serde_json::to_string_pretty(&serde_json::Value::Array(list.clone())).unwrap_or_default())?;
@@ -622,6 +642,43 @@ mod tests {
         assert!(std::fs::symlink_metadata(dir.join("a.notes.md")).unwrap().file_type().is_symlink());
         assert!(std::fs::read_to_string(&real).unwrap().contains("**問** x1"));
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_stays_a_link_when_its_file_is_moved_aside_or_removed() {
+        let dir = dir("link-aside");
+        let (link, real) = (dir.join("a.notes.md"), dir.join("vault.md"));
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).unwrap().file_type().is_symlink();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        // Changed by hand: the old file is kept aside beside the file, and the link is written through again
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        notes(std::slice::from_ref(&v), Some("- sum"), true).unwrap();
+        std::fs::write(&real, read(&real).replace("- sum", "- by hand")).unwrap();
+        let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
+        assert!(said.contains("vault.md.bak"), "{said}");
+        assert!(is_link(&link) && read(&dir.join("vault.md.bak")).contains("- by hand") && read(&real).contains("**問** x1"));
+        // Not diagwalk's
+        std::fs::write(&real, "my own notes\n").unwrap();
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert!(is_link(&link) && read(&dir.join("vault.md.bak.1")) == "my own notes\n" && read(&real).contains("**問** x1"));
+        // A link to a file not there yet: the file is made
+        std::fs::remove_file(&real).unwrap();
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert!(is_link(&link) && read(&real).contains("**問** x1"));
+        // Every question deleted: the talk file's old questions don't stay behind the link
+        let talk = dir.join("talk-real.json");
+        std::fs::write(&talk, "[]").unwrap();
+        std::os::unix::fs::symlink(&talk, dir.join("a.talk.json")).unwrap();
+        keep(&v).unwrap();
+        assert!(read(&talk).contains("x1"));
+        v.talk[0].gone = true;
+        keep(&v).unwrap();
+        assert!(is_link(&dir.join("a.talk.json")) && !talk.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
