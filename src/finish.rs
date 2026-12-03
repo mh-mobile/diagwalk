@@ -160,6 +160,8 @@ const OURS: &str = "<!-- diagwalk";
 /// The summary checked before, in a notes file's text, and whether questions were asked after it.
 /// The marks are looked for anywhere (a line may have been added on top), in either language.
 fn earlier(old: &str) -> Option<(String, bool)> {
+    // Line by line: CRLF (an editor may write it) ends a line too. No check line: with the questions part cut by hand, it would be taken as summary
+    let old: String = old.lines().filter(|l| !is_check(l)).map(|l| format!("{l}\n")).collect();
     [ja(), !ja()].into_iter().find_map(|ja| {
         let [confirmed, later, split] = marks(ja);
         let rest = &old[old.find(confirmed)? + confirmed.len()..];
@@ -202,7 +204,7 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
             let n = ours.len().saturating_sub(check("").len());
             let changed = ours.get(..n).is_none_or(|b| check(b) != ours[n..]);
             // No check line anywhere: written by a diagwalk from before there was one (it may not have been changed)
-            let checked = ours.lines().any(|l| l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit())));
+            let checked = ours.lines().any(is_check);
             let why = if checked { "hand" } else { "older" };
             (s[..at].to_string(), earlier(ours), if changed { Some((aside(&path)?, why)) } else { None })
         }
@@ -239,6 +241,11 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
 fn check(body: &str) -> String {
     let h = body.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     format!("{OURS} {h:016x} -->\n")
+}
+
+/// Whether a line is a check line.
+fn is_check(l: &str) -> bool {
+    l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Writes through a temp file beside the target, then renames it over the target,
@@ -572,6 +579,31 @@ mod tests {
         let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
         assert!(said.contains("a.notes.md.bak.1") && said.contains("前の版の diagwalk") && !said.contains("手で変えられていた"), "{said}");
         assert!(std::fs::read_to_string(&path).unwrap().contains("- 前の版"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_summary_stays_the_same_without_the_questions_part_or_with_crlf() {
+        let dir = dir("cut");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        let path = dir.join("a.notes.md");
+        notes(std::slice::from_ref(&v), Some("- sum"), true).unwrap();
+        // The questions part cut by hand, twice: the check line never becomes summary
+        for _ in 0..2 {
+            let s = std::fs::read_to_string(&path).unwrap();
+            let (cut, tail) = (s.find("\n---\n").unwrap(), s.rfind("<!-- diagwalk ").unwrap());
+            std::fs::write(&path, format!("{}\n{}", &s[..cut], &s[tail..])).unwrap();
+            assert_eq!(before(&v.page), Some(("- sum".into(), false)));
+            notes(std::slice::from_ref(&v), None, false).unwrap();
+        }
+        // Line ends made CRLF by an editor: the questions part isn't summary either
+        let s = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, s.replace('\n', "\r\n")).unwrap();
+        assert_eq!(before(&v.page), Some(("- sum".into(), false)));
+        notes(std::slice::from_ref(&v), None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("**問** x1").count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
