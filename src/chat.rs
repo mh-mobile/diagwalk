@@ -208,6 +208,12 @@ fn until(mut cmd: Command, end: Instant) -> Sent {
 }
 
 /// Claude Code の受信箱へ書く行。token があれば先に auth の行。あとから来た文として、いまの番が終わってから読ませる（later）。
+///
+/// session_id is the CLAUDE_CODE_SESSION_ID the MCP server started with. Read from the Claude Code 2.1.335 binary, not
+/// tried with a running one: the inbox drops a line whose session_id isn't the current session ("[uds-messaging] Dropping
+/// ... session_id mismatch"), and /clear gives the conversation a new session id. So unless /clear restarts the MCP server
+/// (unverified), a question relayed after /clear is dropped silently while the window shows it as sent. Leaving
+/// session_id out isn't clearly better: in some modes the inbox socket's path is derived from the session too.
 pub fn envelope(session: &str, token: Option<&str>, text: &str) -> String {
     let auth = token.map_or(String::new(), |t| format!("{}\n", json!({"type": "auth", "token": t})));
     format!("{auth}{}\n", json!({"type": "user", "priority": "later", "session_id": session, "message": {"role": "user", "content": text}}))
