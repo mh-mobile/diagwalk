@@ -1,13 +1,22 @@
 //! archify の HTML を作る、開く。
 
+use crate::text::ja;
+use crate::tr;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-const MISSING: &str = "archify が見つからない（JSON を HTML にするのに使う）。入れるには：
+fn missing() -> &'static str {
+    tr!(
+        "archify が見つからない（JSON を HTML にするのに使う）。入れるには：
   npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
-ほかの場所にあるなら、ARCHIFY に bin/archify.mjs の場所を入れる。";
+ほかの場所にあるなら、ARCHIFY に bin/archify.mjs の場所を入れる。",
+        "archify isn't installed (it turns the JSON into HTML). To install it:
+  npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
+If it is somewhere else, set ARCHIFY to the path of bin/archify.mjs."
+    )
+}
 
 static ARCHIFY: OnceLock<Result<(PathBuf, Option<String>), String>> = OnceLock::new();
 
@@ -28,7 +37,7 @@ fn find() -> Result<(PathBuf, Option<String>), String> {
         // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
         None => [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file()),
     }
-    .ok_or(MISSING)?;
+    .ok_or(missing())?;
     let release = script.parent().and_then(Path::parent).map(|d| d.join("skill-release.json"));
     let version = release.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["version"].as_str().map(String::from));
     Ok((script, version))
@@ -38,19 +47,20 @@ fn find() -> Result<(PathBuf, Option<String>), String> {
 pub fn deliver(json: &Path, data: &Value, repo: Option<&Path>) -> Result<PathBuf, String> {
     let page = json.with_extension("html");
     if page.exists() && !std::fs::read(&page).is_ok_and(|b| String::from_utf8_lossy(&b).contains("archify-source-evidence-data")) {
-        return Err(format!("{} は archify の HTML ではない。消さないよう、止めました", page.display()));
+        return Err(if ja() { format!("{} は archify の HTML ではない。消さないよう、止めました", page.display()) } else { format!("{} isn't archify HTML. Stopped so as not to overwrite it", page.display()) });
     }
-    let kind = data["diagram_type"].as_str().filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic())).ok_or("diagram_type がない")?;
+    let kind = data["diagram_type"].as_str().filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic())).ok_or(tr!("diagram_type がない", "no diagram_type"))?;
     let mut cmd = Command::new("node");
     cmd.arg(archify()?).args(["deliver", kind]).arg(json).arg(&page).arg("--no-update-notice");
     if let Some(repo) = repo {
         cmd.arg("--repo-root").arg(repo);
     }
-    let out = cmd.output().map_err(|e| format!("node を実行できません（archify には Node 18 以上が要る）：{e}"))?;
+    let out = cmd.output().map_err(|e| if ja() { format!("node を実行できません（archify には Node 18 以上が要る）：{e}") } else { format!("can't run node (archify needs Node 18 or later): {e}") })?;
     if !out.status.success() {
         let why = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
         let tail: Vec<char> = crate::text::clean(why.trim()).chars().collect();
-        return Err(format!("archify で HTML にできない：\n{}", tail[tail.len().saturating_sub(1200)..].iter().collect::<String>()));
+        let tail: String = tail[tail.len().saturating_sub(1200)..].iter().collect();
+        return Err(if ja() { format!("archify で HTML にできない：\n{tail}") } else { format!("archify couldn't make the HTML:\n{tail}") });
     }
     Ok(page)
 }
@@ -69,7 +79,7 @@ pub fn quote(s: &str) -> String {
 /// 移るだけのページ。open は file:// の # から後ろを落とすことがあるため。
 pub fn jump(page: &Path, mark: &str) -> String {
     let url = format!("file://{}{mark}", quote(&page.to_string_lossy())).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-    format!(r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={url}"><a href="{url}">開く</a>"#)
+    format!(r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={url}"><a href="{url}">{}</a>"#, tr!("開く", "Open"))
 }
 
 pub fn open(page: &Path, mark: &str) -> Result<(), String> {
@@ -80,7 +90,7 @@ pub fn open(page: &Path, mark: &str) -> Result<(), String> {
     std::fs::write(&file, jump(&page, mark)).map_err(|e| e.to_string())?;
     let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let done = Command::new(program).arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if done.is_ok_and(|s| s.success()) { Ok(()) } else { Err(format!("開けません：{}", page.display())) }
+    if done.is_ok_and(|s| s.success()) { Ok(()) } else { Err(if ja() { format!("開けません：{}", page.display()) } else { format!("can't open {}", page.display()) }) }
 }
 
 #[cfg(test)]

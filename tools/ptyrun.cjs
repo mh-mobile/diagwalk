@@ -8,7 +8,7 @@ const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 // node の pipe はソケットで script が受けつけないので、cat で本物の pipe にする
 const inner = `stty cols ${+cols} rows ${+rows}; sleep .2; exec ${cmd.map(q).join(' ')}`;
 const p = spawn('sh', ['-c', `cat | script -q /dev/null sh -c ${q(inner)}`], {
-  env: { ...process.env, TERM: term, LANG: 'ja_JP.UTF-8', COLORTERM: 'truecolor' },
+  env: { ...process.env, TERM: term, LANG: process.env.LANG || 'ja_JP.UTF-8', COLORTERM: 'truecolor' }, // LANG を渡せば、その言葉で
   stdio: ['pipe', 'pipe', 'inherit'],
   detached: true, // 終わるとき、script と中身もまとめて止める
 });

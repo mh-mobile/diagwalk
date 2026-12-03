@@ -1,6 +1,7 @@
 //! archify の HTML から、図の箱・線・文字を、座標と持ち主つきで取り出す。
 
 use crate::text::{clean, flat};
+use crate::tr;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -329,7 +330,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
         }
     }
     if d.nodes.is_empty() || boxes.iter().any(Option::is_none) {
-        return Err("archify の図として読めません（data-node-id の箱がない）".into());
+        return Err(tr!("archify の図として読めません（data-node-id の箱がない）", "can't read it as an archify diagram (no boxes with data-node-id)").into());
     }
     for (node, rect) in d.nodes.iter_mut().zip(&boxes) {
         node.rect = rect.unwrap_or_default();
@@ -397,10 +398,10 @@ pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
         }
     }
     if lines(data) && !d.edges.iter().any(|e| !e.points.is_empty()) {
-        return Some("線が読めない");
+        return Some(tr!("線が読めない", "can't read the lines"));
     }
     if cited(data) && d.sources.is_empty() {
-        return Some("根拠のコードが読めない");
+        return Some(tr!("根拠のコードが読めない", "can't read the cited code"));
     }
     None
 }

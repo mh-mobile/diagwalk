@@ -21,9 +21,12 @@ use std::io::{IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use text::ja;
 use view::View;
 
-const HELP: &str = "archify の図を、ターミナルで動かして読む。
+fn help() -> &'static str {
+    tr!(
+        "archify の図を、ターミナルで動かして読む。
 
   diagwalk 図.json [別の図.json ...] [--repo リポジトリ]   archify で HTML にして開く（HTML は JSON の隣に残る）
   diagwalk 図.html [別の図.html ...] [--repo リポジトリ]   archify の HTML を開く
@@ -36,7 +39,23 @@ const HELP: &str = "archify の図を、ターミナルで動かして読む。
 
 DIAGWALK_AGENT  会話が分からないときに聞くほう（claude か codex。既定は入っているほう、両方なら claude）
 DIAGWALK_MODEL  質問に答えるモデル（既定は、claude なら sonnet、codex なら codex の既定）
-ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）";
+ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）",
+        "Read archify diagrams in the terminal, and watch them move.
+
+  diagwalk a.json [b.json ...] [--repo REPO]   make the HTML with archify and open it (the HTML stays next to the JSON)
+  diagwalk a.html [b.html ...] [--repo REPO]   open archify HTML
+  diagwalk                                     open every diagram in ~/.diagwalk (tab for the next one)
+  diagwalk a.json --print [COLUMNS]            print as text (no moving)
+
+--session ID  The Claude Code or Codex conversation that made the diagram. Questions go to that agent.
+              Press tab after ? to ask deep: it forks that conversation and reads the code in --repo to answer.
+--repo and --session are remembered once given.
+
+DIAGWALK_AGENT  who answers when there is no conversation (claude or codex; default: the one installed, claude if both)
+DIAGWALK_MODEL  the model that answers (default: sonnet for claude, codex's own default for codex)
+ARCHIFY         where archify.mjs is (default: bin/archify.mjs in ~/.claude/skills/archify or ~/.agents/skills/archify)"
+    )
+}
 
 #[derive(Default, Debug, PartialEq)]
 struct Args {
@@ -53,7 +72,7 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
     while let Some(s) = list.next() {
         match s.as_str() {
             "-h" | "--help" => a.help = true,
-            "--repo" => a.repo = Some(list.next().ok_or("--repo の後に、リポジトリの場所が要る")?.into()),
+            "--repo" => a.repo = Some(list.next().ok_or(tr!("--repo の後に、リポジトリの場所が要る", "--repo needs the repository's path after it"))?.into()),
             // 置き換わらなかった ${CLAUDE_SESSION_ID} などは、黙って捨てる（なくても開ける）
             "--session" => a.session = list.next().filter(|s| is_id(s)),
             "--print" => {
@@ -63,7 +82,7 @@ fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 a.print = Some(cols.unwrap_or(100.0).clamp(20.0, 1000.0));
             }
-            s if s.starts_with('-') => return Err(format!("{s} は分からない")),
+            s if s.starts_with('-') => return Err(if ja() { format!("{s} は分からない") } else { format!("unknown option: {s}") }),
             s => a.files.push(s.into()),
         }
     }
@@ -122,7 +141,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     let mut page = file.to_path_buf();
     if file.extension().is_some_and(|e| e == "json") {
         let json = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-        let json: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("JSON として読めない：{e}"))?;
+        let json: serde_json::Value = serde_json::from_str(&json).map_err(|e| if ja() { format!("JSON として読めない：{e}") } else { format!("not valid JSON: {e}") })?;
         page = file.with_extension("html");
         if !page::fresh(file, &page) {
             page = page::deliver(file, &json, repo)?;
@@ -135,7 +154,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     }
     let doubt = data.as_ref().and_then(|data| svg::doubt(&d, data)).map(|what| {
         let version = page::version().map(|v| format!(" {v}")).unwrap_or_default();
-        format!("archify{version} の HTML の形が変わったかもしれない（{what}）")
+        if ja() { format!("archify{version} の HTML の形が変わったかもしれない（{what}）") } else { format!("archify{version} may have changed its HTML ({what})") }
     });
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
     // 会話の記録があるエージェントに聞く（写せる）。記録がなければ、入っているほうに、写さずに聞く
@@ -144,7 +163,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     v.session = session.filter(|_| agent.is_some());
     v.agent = agent.unwrap_or_else(Agent::guess);
     if let Some(w) = doubt {
-        eprintln!("{}：{w}", file.display());
+        eprintln!("{}{}{w}", file.display(), tr!("：", ": "));
         v.say = w;
     }
     // 前に聞いたこと
@@ -165,22 +184,22 @@ fn main() -> ExitCode {
 }
 
 fn start() -> Result<(), String> {
-    let a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{HELP}"))?;
+    let a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {
-        println!("{HELP}");
+        println!("{}", help());
         return Ok(());
     }
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".diagwalk");
     let files = if a.files.is_empty() { shelf(&home) } else { a.files };
     if files.is_empty() {
-        return Err(format!("開く図がない。\n\n{HELP}"));
+        return Err(format!("{}\n\n{}", tr!("開く図がない。", "No diagram to open."), help()));
     }
     let mut views = vec![];
     let mut bad = vec![];
     for f in &files {
         match load(f, a.repo.as_deref(), a.session.as_deref()) {
             Ok(v) => views.push(v),
-            Err(why) => bad.push(format!("{} を開けません：{why}", f.display())),
+            Err(why) => bad.push(if ja() { format!("{} を開けません：{why}", f.display()) } else { format!("can't open {}: {why}", f.display()) }),
         }
     }
     // 1 つがだめでも、ほかは開く
@@ -189,7 +208,7 @@ fn start() -> Result<(), String> {
     }
     if !bad.is_empty() {
         eprintln!("{}", bad.join("\n"));
-        views[0].say = format!("開けなかった図が {} 枚ある（終わると理由が出る）", bad.len());
+        views[0].say = if ja() { format!("開けなかった図が {} 枚ある（終わると理由が出る）", bad.len()) } else { format!("{} diagrams couldn't be opened (why is shown when you quit)", bad.len()) };
     }
     if let Some(cols) = a.print {
         let mut out = stdout().lock();
@@ -202,7 +221,7 @@ fn start() -> Result<(), String> {
         return Ok(());
     }
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
-        return Err("端末で開いてください（--print なら文字で出せます）".into());
+        return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
     }
     let asked_before: Vec<usize> = views.iter().map(|v| v.talk.len()).collect();
     let done = run(&mut views);
@@ -211,14 +230,18 @@ fn start() -> Result<(), String> {
             t.listen();
             t.asking = None; // 待っている claude を止める
         }
-        finish::keep(v).map_err(|e| format!("問答を残せません：{e}"))?;
+        finish::keep(v).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") })?;
     }
-    let draft = done.map_err(|e| format!("画面を出せません：{e}"))?;
+    let draft = done.map_err(|e| if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") })?;
     // 開いて見ただけなら、前のまとめをそのまま残す
     let new = views.iter().zip(asked_before).any(|(v, n)| v.talk.len() > n || v.talk.iter().any(|t| t.gone));
     if (new || draft.is_some())
-        && let Some(path) = finish::notes(&views, draft.as_deref()).map_err(|e| format!("まとめを書けません：{e}"))? {
-            println!("{}：{}", if draft.is_some() { "まとめを書きました" } else { "聞いたことを書きました" }, path.display());
+        && let Some(path) = finish::notes(&views, draft.as_deref()).map_err(|e| if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") })? {
+            let what = match draft {
+                Some(_) => tr!("まとめを書きました", "Wrote the summary"),
+                None => tr!("聞いたことを書きました", "Wrote what you asked"),
+            };
+            println!("{what}{}{}", tr!("：", ": "), path.display());
         }
     Ok(())
 }
@@ -308,11 +331,11 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool) ->
                     },
                     (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => {
                         if views.iter().any(|v| v.waiting() > 0) {
-                            views[at].say = "答えを待っている。来てから Q でまとめる".into();
+                            views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
                         } else if views.iter().any(|v| v.talk.iter().any(|t| !t.gone)) {
                             finish = Some(Finish::start(views));
                         } else {
-                            views[at].say = "まだ何も聞いていない。q で終わる".into();
+                            views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
                         }
                     }
                     (Event::Key(k), None) if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && views.len() > 1 && views[at].typing.is_none() && views[at].code.is_none() => {

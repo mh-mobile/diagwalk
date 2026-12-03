@@ -1,6 +1,35 @@
-//! 文字の幅、色、AI が書いた文字列の手入れ。
+//! 文字の幅、色、AI が書いた文字列の手入れ。画面の言葉（日本語か英語か）。
 
 use unicode_width::UnicodeWidthChar;
+
+/// 日本語なら前、ほかは後ろ。`tr!("日本語", "English")`
+#[macro_export]
+macro_rules! tr {
+    ($ja:expr, $en:expr) => {
+        if $crate::text::ja() { $ja } else { $en }
+    };
+}
+
+/// LC_ALL、LC_MESSAGES、LANG のうち、空でない最初のものが ja で始まれば日本語。
+pub fn japanese(lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&str>) -> bool {
+    [lc_all, lc_messages, lang].into_iter().flatten().find(|s| !s.is_empty()).is_some_and(|s| s.starts_with("ja"))
+}
+
+/// 画面を日本語で出すか。調べるのは一度だけ。
+#[cfg(not(test))]
+pub fn ja() -> bool {
+    static JA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *JA.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).ok();
+        japanese(var("LC_ALL").as_deref(), var("LC_MESSAGES").as_deref(), var("LANG").as_deref())
+    })
+}
+
+/// テストは、端末の設定によらず日本語で。
+#[cfg(test)]
+pub fn ja() -> bool {
+    true
+}
 
 pub type Rgb = (u8, u8, u8);
 pub const BG: Rgb = (13, 19, 33);
@@ -112,6 +141,19 @@ pub fn wrap(s: &str, room: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_language_follows_the_locale() {
+        assert!(japanese(None, None, Some("ja_JP.UTF-8")));
+        assert!(japanese(Some("ja_JP.UTF-8"), None, Some("en_US.UTF-8")));
+        assert!(!japanese(Some("en_US.UTF-8"), None, Some("ja_JP.UTF-8")), "LC_ALL が先");
+        assert!(japanese(Some(""), Some(""), Some("ja_JP.UTF-8")), "空は飛ばす");
+        assert!(!japanese(None, Some("C"), Some("ja_JP.UTF-8")));
+        for other in ["C", "POSIX", "en_US.UTF-8"] {
+            assert!(!japanese(None, None, Some(other)), "{other}");
+        }
+        assert!(!japanese(None, None, None));
+    }
 
     #[test]
     fn widths_count_full_width_letters() {

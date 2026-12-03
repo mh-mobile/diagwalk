@@ -2,7 +2,8 @@
 
 use crate::ask::{Asking, Piece};
 use crate::svg::Diagram;
-use crate::text::{clean, flat};
+use crate::text::{clean, flat, ja};
+use crate::tr;
 use serde_json::{Value, json};
 
 /// 一度に待つ答えの数。
@@ -155,17 +156,18 @@ pub fn before(all: &[Talk], place: Place, parent: Option<(usize, usize)>) -> Str
         list = (0..all.len()).filter(|&i| !all[i].gone && all[i].place == place).collect();
         list = list.split_off(list.len().saturating_sub(4));
     }
-    list.iter().map(|&i| format!("問：{}\n答：{}\n", all[i].q, all[i].a)).collect()
+    let (q, a) = tr!(("問：", "答："), ("Q: ", "A: "));
+    list.iter().map(|&i| format!("{q}{}\n{a}{}\n", all[i].q, all[i].a)).collect()
 }
 
 pub fn name(d: &Diagram, place: Place) -> String {
     match place {
-        Place::Whole => "全体".into(),
+        Place::Whole => tr!("全体", "Whole diagram").into(),
         Place::Node(n) => d.nodes[n].label.clone(),
         Place::Edge(n) => {
             let e = &d.edges[n];
             let who = format!("{} → {}", d.nodes[e.from].label, d.nodes[e.to].label);
-            if e.label.is_empty() { who } else { format!("{who}：{}", e.label) }
+            if e.label.is_empty() { who } else { format!("{who}{}{}", tr!("：", ": "), e.label) }
         }
     }
 }
@@ -181,9 +183,9 @@ pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
                 && let Some(quote) = all[p].sentences().get(s) {
                     out += &format!("> {quote}\n\n");
                 }
-            let code = t.code.as_ref().map_or(String::new(), |c| format!("（{c}）")) + if t.deep { "（コードを読んで答えた）" } else { "" };
-            let cut = if t.done { "" } else { "（答えの途中で終わった）" };
-            out += &format!("**問** {}{code}\n\n{}{cut}\n\n", t.q, t.a);
+            let code = t.code.as_ref().map_or(String::new(), |c| if ja() { format!("（{c}）") } else { format!(" ({c})") }) + if t.deep { tr!("（コードを読んで答えた）", " (answered after reading the code)") } else { "" };
+            let cut = if t.done { "" } else { tr!("（答えの途中で終わった）", " (stopped before the answer was done)") };
+            out += &format!("**{}** {}{code}\n\n{}{cut}\n\n", tr!("問", "Q"), t.q, t.a);
         }
     }
     out

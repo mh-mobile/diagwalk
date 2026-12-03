@@ -7,51 +7,88 @@ use crate::finish::Finish;
 use crate::svg::Owner;
 use crate::talk::{self, Place};
 use crate::text::*;
+use crate::tr;
 use crate::view::{Mode, View};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-const KEYS: &[(&str, &str)] = &[
-    ("矢印", "選ぶ"),
-    ("space", "再生"),
-    ("n/b", "1手"),
-    ("?", "質問"),
-    ("t", "会話"),
-    ("]", "次の質問"),
-    ("o", "コード"),
-    ("/", "検索"),
-    ("tab", "次の図"),
-    ("H", "HTML"),
-    ("Q", "まとめて終わる"),
-    ("h", "ほかのキー"),
-];
-const TALK_KEYS: &[(&str, &str)] = &[("↑↓", "文を選ぶ"), ("enter", "その文について聞く"), ("a", "出てきた箱"), ("x", "消す"), ("]", "次の質問"), ("esc", "図へ戻る")];
-const FINISH_KEYS: &[(&str, &str)] = &[("enter", "これで終わる"), ("e", "エディタで直す"), ("↑↓", "動かす"), ("q", "まとめずに終わる"), ("esc", "図へ戻る")];
-const HELP: &[(&str, &str)] = &[
-    ("矢印・クリック", "箱や線を選ぶ（シーケンス図の ↑↓ は 1 手ずつ）"),
-    ("space", "再生、停止"),
-    ("n / b", "次の手、前の手"),
-    ("u / d", "上流、下流をたどる"),
-    ("r", "ここからの経路（矢印かクリックで行き先）"),
-    ("/", "箱や線を探す"),
-    ("v", "見どころ（JSON から開いたとき）"),
-    ("o", "根拠のコードを読む"),
-    ("?", "いま見ている箱や手について聞く（4 つまで同時に）"),
-    ("t", "答えの文を選び、その文について聞く"),
-    ("] / [", "質問のある場所を順に見る"),
-    ("a", "答えに出てきた箱を光らせる"),
-    ("+ / - / 0", "大きさ"),
-    ("f", "全体を見る"),
-    ("ドラッグ", "図を動かす（ホイールも）"),
-    ("PgUp / PgDn", "右の欄を動かす（ホイールも）"),
-    ("tab / shift-tab", "次の図、前の図"),
-    ("H", "いまの状態で HTML を開く"),
-    ("Q", "分かったことをまとめて終わる"),
-    ("q", "まとめずに終わる（問答は残る）"),
-    ("esc", "全体の再生に戻る"),
-];
-const CODE_KEYS: &[(&str, &str)] = &[("↑/↓ u/d space/b", "動かす"), ("g", "根拠の行に戻る"), ("o", "次の根拠"), ("?", "ここを質問"), ("esc", "図へ戻る")];
+type Keys = Vec<(&'static str, &'static str)>;
+
+fn main_keys() -> Keys {
+    vec![
+        (tr!("矢印", "arrows"), tr!("選ぶ", "select")),
+        ("space", tr!("再生", "play")),
+        ("n/b", tr!("1手", "step")),
+        ("?", tr!("質問", "ask")),
+        ("t", tr!("会話", "talk")),
+        ("]", tr!("次の質問", "next question")),
+        ("o", tr!("コード", "code")),
+        ("/", tr!("検索", "search")),
+        ("tab", tr!("次の図", "next diagram")),
+        ("H", "HTML"),
+        ("Q", tr!("まとめて終わる", "wrap up")),
+        ("h", tr!("ほかのキー", "more keys")),
+    ]
+}
+
+fn talk_keys() -> Keys {
+    vec![
+        ("↑↓", tr!("文を選ぶ", "pick a sentence")),
+        ("enter", tr!("その文について聞く", "ask about it")),
+        ("a", tr!("出てきた箱", "boxes named")),
+        ("x", tr!("消す", "delete")),
+        ("]", tr!("次の質問", "next question")),
+        ("esc", tr!("図へ戻る", "back")),
+    ]
+}
+
+fn finish_keys() -> Keys {
+    vec![
+        ("enter", tr!("これで終わる", "finish")),
+        ("e", tr!("エディタで直す", "edit")),
+        ("↑↓", tr!("動かす", "scroll")),
+        ("q", tr!("まとめずに終わる", "quit without summary")),
+        ("esc", tr!("図へ戻る", "back")),
+    ]
+}
+
+fn help_keys() -> Keys {
+    vec![
+        (tr!("矢印・クリック", "arrows, click"), tr!("箱や線を選ぶ（シーケンス図の ↑↓ は 1 手ずつ）", "pick a box or line (↑↓ step in a sequence)")),
+        ("space", tr!("再生、停止", "play, pause")),
+        ("n / b", tr!("次の手、前の手", "next step, previous step")),
+        ("u / d", tr!("上流、下流をたどる", "follow upstream, downstream")),
+        ("r", tr!("ここからの経路（矢印かクリックで行き先）", "route from here (arrows or a click for the end)")),
+        ("/", tr!("箱や線を探す", "search boxes and lines")),
+        ("v", tr!("見どころ（JSON から開いたとき）", "views (when opened from JSON)")),
+        ("o", tr!("根拠のコードを読む", "read the cited code")),
+        ("?", tr!("いま見ている箱や手について聞く（4 つまで同時に）", "ask about the box or step in view (4 at once)")),
+        ("t", tr!("答えの文を選び、その文について聞く", "pick a sentence in an answer and ask about it")),
+        ("] / [", tr!("質問のある場所を順に見る", "go through the places with questions")),
+        ("a", tr!("答えに出てきた箱を光らせる", "light up the boxes named in the answer")),
+        ("+ / - / 0", tr!("大きさ", "zoom")),
+        ("f", tr!("全体を見る", "see the whole diagram")),
+        (tr!("ドラッグ", "drag"), tr!("図を動かす（ホイールも）", "move the diagram (wheel too)")),
+        ("PgUp / PgDn", tr!("右の欄を動かす（ホイールも）", "scroll the side panel (wheel too)")),
+        ("tab / shift-tab", tr!("次の図、前の図", "next diagram, previous diagram")),
+        ("H", tr!("いまの状態で HTML を開く", "open the HTML in this state")),
+        ("Q", tr!("分かったことをまとめて終わる", "sum up what you learned and quit")),
+        ("q", tr!("まとめずに終わる（問答は残る）", "quit without a summary (questions are kept)")),
+        ("esc", tr!("全体の再生に戻る", "back to playing the whole diagram")),
+    ]
+}
+
+fn code_keys() -> Keys {
+    vec![
+        ("↑/↓ u/d space/b", tr!("動かす", "scroll")),
+        ("g", tr!("根拠の行に戻る", "back to the cited line")),
+        ("o", tr!("次の根拠", "next source")),
+        ("?", tr!("ここを質問", "ask about this")),
+        ("esc", tr!("図へ戻る", "back")),
+    ]
+}
+
 /// 罫線を全角で出す端末では、ASCII にする。
 const PLAIN: &[(char, char)] = &[
     ('─', '-'), ('╌', '-'), ('┄', '-'), ('━', '='), ('│', '|'), ('╎', '|'), ('┊', ':'), ('┌', '+'), ('┐', '+'), ('└', '+'), ('┘', '+'), ('╭', '+'), ('╮', '+'), ('╰', '+'), ('╯', '+'),
@@ -118,17 +155,17 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     v.seen.caret = None;
     if all.width < 50 || all.height < 14 {
         pen.fill(all, style(TEXT, BG));
-        pen.write(1, 0, all.width.saturating_sub(1), "50x14 以上に広げてください", style(TEXT, BG));
+        pen.write(1, 0, all.width.saturating_sub(1), tr!("50x14 以上に広げてください", "Make the window at least 50x14"), style(TEXT, BG));
         return;
     }
     pen.fill(all, style(TEXT, BG));
     let list = match () {
-        _ if finish.is_some() => FINISH_KEYS,
-        _ if v.code.is_some() => CODE_KEYS,
-        _ if v.focus.is_some() => TALK_KEYS,
-        _ => KEYS,
+        _ if finish.is_some() => finish_keys(),
+        _ if v.code.is_some() => code_keys(),
+        _ if v.focus.is_some() => talk_keys(),
+        _ => main_keys(),
     };
-    let foot = keys(list, titles.len() > 1, all.width);
+    let foot = keys(&list, titles.len() > 1, all.width);
     let body = Rect { x: 0, y: 1, width: all.width, height: all.height - 1 - foot.len() as u16 };
     head(pen, titles, at, all.width);
     for (i, line) in foot.iter().enumerate() {
@@ -186,12 +223,13 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
 }
 
 fn help_pane(pen: &mut Pen, body: Rect) {
-    let (w, h) = (74.min(body.width), (HELP.len() as u16 + 4).min(body.height));
+    let help = help_keys();
+    let (w, h) = (74.min(body.width), (help.len() as u16 + 4).min(body.height));
     let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
     let bg = mix(BG, LINE, 0.16);
     pen.fill(r, style(TEXT, bg));
-    pen.write(r.x + 2, r.y + 1, w - 4, "キー（何か押すと閉じる）", style(MUTE, bg));
-    for (i, (key, what)) in HELP.iter().enumerate().take(h.saturating_sub(3) as usize) {
+    pen.write(r.x + 2, r.y + 1, w - 4, tr!("キー（何か押すと閉じる）", "Keys (press any key to close)"), style(MUTE, bg));
+    for (i, (key, what)) in help.iter().enumerate().take(h.saturating_sub(3) as usize) {
         let y = r.y + 3 + i as u16;
         if y < r.bottom() {
             pen.write(r.x + 2, y, 16, key, style(MARK, bg).add_modifier(Modifier::BOLD));
@@ -204,7 +242,10 @@ fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish, clock: f64) {
     let w = (r.width as usize - 4).min(100);
     let x = r.x + (r.width - w as u16) / 2;
     let dots = ".".repeat((clock * 2.0) as usize % 4);
-    let title = if f.done { "分かったこと（確かめて、enter で終わる）".into() } else { format!("問答をまとめています{dots}") };
+    let title = match f.done {
+        true => tr!("分かったこと（確かめて、enter で終わる）", "What you learned (check it, then enter to finish)").into(),
+        false => format!("{}{dots}", tr!("問答をまとめています", "Summing up the questions")),
+    };
     pen.write(x, r.y + 1, w as u16, &title, style(MARK, BG).add_modifier(Modifier::BOLD));
     let lines: Vec<(String, bool)> = f.draft.lines().flat_map(|l| wrap(l, w).into_iter().map(move |s| (s, l.starts_with('#')))).collect();
     let room = r.height.saturating_sub(4) as usize;
@@ -541,6 +582,7 @@ struct Row {
 fn lines(v: &View, w: usize) -> Vec<Row> {
     let thread = talk::thread(&v.talk, v.place());
     let name = |n: usize| v.d.nodes[n].label.as_str();
+    let colon = tr!("：", ": ");
     let mut out: Vec<(String, Look)> = vec![];
     let add = |out: &mut Vec<(String, Look)>, s: &str, look: Look| out.extend(wrap(s, w).into_iter().map(|l| (l, look)));
     let link = |n: usize| {
@@ -563,25 +605,25 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         }
         (Mode::View(n), _) => {
             let view = &v.d.views[*n];
-            out.push((format!("見どころ {} / {}", n + 1, v.d.views.len()), Look::Dim));
+            out.push((format!("{} {} / {}", tr!("見どころ", "View"), n + 1, v.d.views.len()), Look::Dim));
             add(&mut out, &view.label, Look::Bold);
             add(&mut out, &view.note, Look::Plain);
         }
         (Mode::Route(a, b), _) => {
-            out.push(("経路".into(), Look::Dim));
+            out.push((tr!("経路", "Route").into(), Look::Dim));
             match b {
                 None => {
                     add(&mut out, &format!("{} →", name(*a)), Look::Bold);
-                    out.push(("矢印かクリックで、行き先を選ぶ".into(), Look::Dim));
+                    out.push((tr!("矢印かクリックで、行き先を選ぶ", "pick where to go with the arrows or a click").into(), Look::Dim));
                 }
                 Some(b) => {
                     add(&mut out, &format!("{} → {}", name(*a), name(*b)), Look::Bold);
                     match graph::route(&v.d, *a, *b) {
-                        None => out.push(("線をたどって行けない".into(), Look::Mark)),
+                        None => out.push((tr!("線をたどって行けない", "no way there along the lines").into(), Look::Mark)),
                         Some((_, edges)) => {
                             for n in edges {
                                 let (who, label) = link(n);
-                                add(&mut out, &if label.is_empty() { who } else { format!("{who}：{label}") }, Look::Plain);
+                                add(&mut out, &if label.is_empty() { who } else { format!("{who}{colon}{label}") }, Look::Plain);
                             }
                         }
                     }
@@ -590,9 +632,9 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         }
         (mode, _) => {
             match mode {
-                Mode::Found(list, what) => out.push((format!("{what} {} 個", list.len()), Look::Dim)),
-                Mode::Reach(Way::Up) => out.push(("上流：ここへ来るもの".into(), Look::Dim)),
-                Mode::Reach(Way::Down) => out.push(("下流：ここから行くもの".into(), Look::Dim)),
+                Mode::Found(list, what) => out.push((if ja() { format!("{what} {} 個", list.len()) } else { format!("{what}: {}", list.len()) }, Look::Dim)),
+                Mode::Reach(Way::Up) => out.push((tr!("上流：ここへ来るもの", "Upstream: what comes here").into(), Look::Dim)),
+                Mode::Reach(Way::Down) => out.push((tr!("下流：ここから行くもの", "Downstream: where it goes").into(), Look::Dim)),
                 _ => {}
             }
             let n = &v.d.nodes[v.at];
@@ -601,7 +643,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             for (i, e) in v.d.edges.iter().enumerate().filter(|(_, e)| e.from == v.at || e.to == v.at) {
                 let _ = i;
                 let other = if e.from == v.at { format!("→ {}", name(e.to)) } else { format!("← {}", name(e.from)) };
-                add(&mut out, &if e.label.is_empty() { other } else { format!("{other}：{}", e.label) }, Look::Plain);
+                add(&mut out, &if e.label.is_empty() { other } else { format!("{other}{colon}{}", e.label) }, Look::Plain);
             }
         }
     }
@@ -610,7 +652,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         for (i, s) in list.into_iter().flatten().enumerate() {
             if i == 0 {
                 out.push((String::new(), Look::Plain));
-                out.push(("根拠（o で読む）".into(), Look::Dim));
+                out.push((tr!("根拠（o で読む）", "Sources (o to read)").into(), Look::Dim));
             }
             let file = s.path.rsplit('/').next().unwrap_or(&s.path);
             let on = v.code.as_ref().is_some_and(|c| c.source == i);
@@ -633,12 +675,12 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         if let Some(quote) = t.parent.and_then(|(p, s)| v.talk[p].sentences().get(s).cloned()) {
             add(&mut rows, &format!("└ {}", trim(&quote, room.saturating_sub(2))), Look::Dim, None);
         }
-        add(&mut rows, &format!("{} {}", if t.deep { crate::view::DEEP } else { '?' }, t.q), Look::Mark, Some((n, 0)));
+        add(&mut rows, &format!("{} {}", if t.deep { crate::view::deep() } else { '?' }, t.q), Look::Mark, Some((n, 0)));
         if let Some(code) = &t.code {
             add(&mut rows, code, Look::Dim, None);
         }
         if t.a.is_empty() && !t.done {
-            let what = if t.reading.is_empty() { "考えています".into() } else { format!("読んでいます：{}", v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
+            let what = if t.reading.is_empty() { tr!("考えています", "Thinking").into() } else { format!("{}{}", tr!("読んでいます：", "Reading: "), v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
             add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
@@ -648,13 +690,13 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
     let m = v.mentioned();
     if !m.is_empty() && !matches!(v.mode, Mode::Found(..)) {
         plain(&mut rows, String::new(), Look::Plain);
-        plain(&mut rows, format!("t 文を選ぶ   a 出てきた箱 {} 個", m.len()), Look::Dim);
+        plain(&mut rows, if ja() { format!("t 文を選ぶ   a 出てきた箱 {} 個", m.len()) } else { format!("t sentences   a boxes named: {}", m.len()) }, Look::Dim);
     }
     let here = v.place();
     let others: usize = talk::places(&v.talk).into_iter().filter(|&p| p != here).map(|p| talk::count(&v.talk, p).0).sum();
     if others > 0 {
         plain(&mut rows, String::new(), Look::Plain);
-        plain(&mut rows, format!("ほかの場所に質問 {others} 件（] で移る）"), Look::Dim);
+        plain(&mut rows, if ja() { format!("ほかの場所に質問 {others} 件（] で移る）") } else { format!("{others} questions elsewhere (] to go)") }, Look::Dim);
     }
     rows
 }
@@ -668,9 +710,9 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         }
         under.extend(wrap(&format!("{what} {s}▏"), r.width as usize).into_iter().map(|l| (l, Look::Mark)));
         let hint = match *what {
-            '/' => "enter 探す  esc やめる",
-            crate::view::DEEP => "enter 深く聞く（コードを読む。数十秒と、多めの利用枠）  tab ふつうに  esc やめる",
-            _ => "enter 聞く  tab 深く聞く  esc やめる",
+            '/' => tr!("enter 探す  esc やめる", "enter search  esc cancel"),
+            c if c == crate::view::deep() => tr!("enter 深く聞く（コードを読む。数十秒と、多めの利用枠）  tab ふつうに  esc やめる", "enter ask deep (reads the code; tens of seconds, more usage)  tab quick  esc cancel"),
+            _ => tr!("enter 聞く  tab 深く聞く  esc やめる", "enter ask  tab ask deep  esc cancel"),
         };
         under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, Look::Dim)));
     } else if !v.say.is_empty() {

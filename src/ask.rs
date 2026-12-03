@@ -6,6 +6,7 @@
 //! - Codex：道具を外せないので、読むだけのサンドボックスで動かす（書けないが、読むのは場所を選ばない）。
 //!   図を作った会話があれば `exec fork` で写して続ける（`--ephemeral` で写しは残さない）。
 
+use crate::tr;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,7 +103,7 @@ fn piece(line: &str) -> Option<Piece> {
     match v["type"].as_str()? {
         // Claude
         "stream_event" if v["event"]["delta"]["type"] == "text_delta" => Some(Piece::Text(v["event"]["delta"]["text"].as_str()?.into())),
-        "result" if v["is_error"] == true => Some(Piece::Failed(v["result"].as_str().unwrap_or("claude が失敗しました").into())),
+        "result" if v["is_error"] == true => Some(Piece::Failed(v["result"].as_str().unwrap_or(tr!("claude が失敗しました", "claude failed")).into())),
         "result" => Some(Piece::Done),
         "assistant" => v["message"]["content"].as_array()?.iter().find(|c| c["type"] == "tool_use").map(|c| {
             let i = &c["input"];
@@ -117,8 +118,8 @@ fn piece(line: &str) -> Option<Piece> {
             Some(Piece::Reading(command.split_once(" -lc ").map_or(command, |c| c.1.trim_matches('\'')).into()))
         }
         "turn.completed" => Some(Piece::Done),
-        "turn.failed" => Some(Piece::Failed(v["error"]["message"].as_str().unwrap_or("codex が失敗しました").into())),
-        "error" => Some(Piece::Failed(v["message"].as_str().unwrap_or("codex が失敗しました").into())),
+        "turn.failed" => Some(Piece::Failed(v["error"]["message"].as_str().unwrap_or(tr!("codex が失敗しました", "codex failed")).into())),
+        "error" => Some(Piece::Failed(v["message"].as_str().unwrap_or(tr!("codex が失敗しました", "codex failed")).into())),
         _ => None,
     }
 }
@@ -126,10 +127,19 @@ fn piece(line: &str) -> Option<Piece> {
 /// 答え方。数で縛らず、問いに合わせる（ほかの道具も、Claude Code 2.0 も Codex の新しい版もそうしている）。
 /// 最初の文で答えるのは、途中で読むのをやめても要点が伝わるように。60 字は「公用文作成の考え方」の目安。
 /// 「どこ」は目安だけだと 4〜5 文になった（呼び出し元や断り書きを足す）。例を 1 つ見せると 1 文で止まる（3 回とも）。
-pub const HOW: &str = "最初の 1 文で、問いに直接答える。「どこ」「どれ」「はい・いいえ」の問いは、その 1 文で終える\
-     （例：問「X はどこで定義されてる？」→ 答「a/b.rs:10 で定義されています。」）。\
-     聞かれていないこと（呼び出し元、見えていない部分の断り書きなど）は足さない。「なぜ」「どう動く」は 3〜5 文まで。詳しくと頼まれたら長くてよい。\
-     1 文に 1 つのことを、60 字くらいまでで書く。箇条書きにせず、文で書く。";
+/// 英語では、60 字の代わりに 20 語くらい。
+pub fn how() -> &'static str {
+    tr!(
+        "最初の 1 文で、問いに直接答える。「どこ」「どれ」「はい・いいえ」の問いは、その 1 文で終える\
+         （例：問「X はどこで定義されてる？」→ 答「a/b.rs:10 で定義されています。」）。\
+         聞かれていないこと（呼び出し元、見えていない部分の断り書きなど）は足さない。「なぜ」「どう動く」は 3〜5 文まで。詳しくと頼まれたら長くてよい。\
+         1 文に 1 つのことを、60 字くらいまでで書く。箇条書きにせず、文で書く。",
+        "Answer the question directly in the first sentence. For \"where\", \"which\" and yes/no questions, stop after that one sentence \
+         (e.g. Q \"Where is X defined?\" → A \"It is defined at a/b.rs:10.\"). \
+         Don't add what wasn't asked (callers, caveats about parts you can't see). For \"why\" and \"how does it work\", use 3 to 5 sentences. If asked for detail, it can be longer. \
+         Put one point in each sentence, about 20 words per sentence. Write prose, not bullet lists."
+    )
+}
 
 /// 深く聞くとき：読んでよい場所と、写す会話。
 pub struct Deep {
@@ -152,7 +162,7 @@ fn command(agent: Agent, deep: Option<Deep>) -> Command {
             cmd.arg("-p");
             if let Some(d) = &deep {
                 // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
-                cmd.args(["--effort", "low", "--append-system-prompt", HOW]);
+                cmd.args(["--effort", "low", "--append-system-prompt", how()]);
                 if let Some(s) = &d.session {
                     cmd.args(["--resume", s, "--fork-session"]);
                 }
@@ -194,7 +204,7 @@ pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(Piece::Failed(format!("{} を実行できません：{e}", agent.name())));
+            let _ = tx.send(Piece::Failed(if crate::text::ja() { format!("{} を実行できません：{e}", agent.name()) } else { format!("can't run {}: {e}", agent.name()) }));
             return Asking { rx, child: None };
         }
     };
@@ -215,7 +225,7 @@ pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
         if !over {
             let mut why = String::new();
             let _ = stderr.into_iter().next().expect("piped").take(2000).read_to_string(&mut why);
-            let _ = tx.send(Piece::Failed(format!("答えを得られませんでした。{}", why.trim())));
+            let _ = tx.send(Piece::Failed(format!("{}{}", tr!("答えを得られませんでした。", "No answer came. "), why.trim())));
         }
     });
     Asking { rx, child: Some(Arc::new(Mutex::new(child))) }

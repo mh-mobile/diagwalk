@@ -8,7 +8,8 @@ archify diagram, and opens it beside your conversation.
 
 ![diagwalk showing a sequence diagram in the terminal](docs/screenshot.png)
 
-> The interface is in Japanese for now. An English interface is planned.
+> The interface is in English, or in Japanese when the first set of `LC_ALL`,
+> `LC_MESSAGES` and `LANG` starts with `ja`.
 
 ## What you can do
 

@@ -1,16 +1,18 @@
 //! 根拠のコードを、その版のファイルから読む。手元の変更は見ない。
 
-use crate::text::{MUTE, Rgb, TEXT, clean};
+use crate::text::{MUTE, Rgb, TEXT, clean, ja};
+use crate::tr;
 use std::path::Path;
 use std::process::Command;
 
 pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
     if rev.starts_with('-') || rev.is_empty() {
-        return Err("版の名前が正しくない".into());
+        return Err(tr!("版の名前が正しくない", "bad revision name").into());
     }
-    let out = Command::new("git").arg("-C").arg(repo).arg("show").arg(format!("{rev}:{path}")).output().map_err(|e| format!("git を実行できません：{e}"))?;
+    let out = Command::new("git").arg("-C").arg(repo).arg("show").arg(format!("{rev}:{path}")).output().map_err(|e| if ja() { format!("git を実行できません：{e}") } else { format!("can't run git: {e}") })?;
     if !out.status.success() {
-        return Err(format!("{path} が、{} にない", &rev[..rev.len().min(8)]));
+        let rev = &rev[..rev.len().min(8)];
+        return Err(if ja() { format!("{path} が、{rev} にない") } else { format!("{path} isn't in {rev}") });
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(|l| clean(&l.replace('\t', "    "))).collect())
 }
