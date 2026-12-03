@@ -102,6 +102,12 @@ impl Finish {
         Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, failed: false, stamp: vec![] }
     }
 
+    /// A draft that couldn't be made.
+    #[cfg(test)]
+    pub fn unmade() -> Finish {
+        Finish { failed: true, ..Finish::ready("(Couldn't make a draft: x)") }
+    }
+
     /// Whether enter finishes with this draft: it is there, and isn't the note that none could be made (unless the person rewrote it).
     pub fn can_finish(&self) -> bool {
         self.done && (!self.failed || self.edited)

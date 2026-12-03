@@ -582,19 +582,9 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                     MouseEventKind::ScrollDown => f.scroll += 3,
                     _ => {}
                 },
-                (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => {
-                    if views.iter().any(|v| v.waiting() > 0) {
-                        views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
-                    } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
-                        finish = Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
-                    } else {
-                        views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
-                    }
-                }
+                (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => finish = summary(views, at, &mut parked),
                 (Event::Key(k), None) if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && views.len() > 1 && views[at].typing.is_none() && views[at].code.is_none() => {
-                    let (id, mode) = (views[at].d.nodes[views[at].at].id.clone(), views[at].mode.clone());
-                    at = (at + if k.code == KeyCode::Tab { 1 } else { views.len() - 1 }) % views.len();
-                    views[at].come_from(&id, &mode);
+                    at = switch(views, at, k.code == KeyCode::BackTab);
                 }
                 (Event::Key(k), None)
                     if !views[at].key(k) => {
@@ -615,6 +605,30 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         catch_up(views);
         pass(&mut views[at], finish.as_mut(), dt);
     }
+}
+
+/// Q: the summary (a parked one, else a new draft) once something was answered and nothing is awaited; else the view says why not.
+/// An x or esc pressed before means nothing after it (they count only as the very next key).
+fn summary(views: &mut [View], at: usize, parked: &mut Option<Finish>) -> Option<Finish> {
+    views[at].forget_x();
+    if views.iter().any(|v| v.waiting() > 0) {
+        views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
+    } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
+        return Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
+    } else {
+        views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
+    }
+    None
+}
+
+/// tab (back: shift-tab): the next diagram, at the same box where it has it. Returns where it went.
+fn switch(views: &mut [View], at: usize, back: bool) -> usize {
+    // The diagram left forgets an x or esc pressed in it; come_from does the same for the one entered
+    views[at].forget_x();
+    let (id, mode) = (views[at].d.nodes[views[at].at].id.clone(), views[at].mode.clone());
+    let to = (at + if back { views.len() - 1 } else { 1 }) % views.len();
+    views[to].come_from(&id, &mode);
+    to
 }
 
 /// Time passes for what is on the screen: the summary being drafted, else the diagram
@@ -639,6 +653,10 @@ fn pan(v: &mut View, dx: f64, dy: f64) {
 
 fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
     let wheel = |up: bool| if up { -3i32 } else { 3 };
+    // Using the mouse comes between x and the next key (only moving it doesn't)
+    if kind != MouseEventKind::Moved {
+        v.forget_x();
+    }
     match kind {
         // Only over the diagram (a sideways swipe over the right panel or code doesn't move it)
         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if v.code.is_none() && v.seen.map.contains(p) => pan(v, if kind == MouseEventKind::ScrollLeft { -6.0 } else { 6.0 }, 0.0),
@@ -870,6 +888,35 @@ mod tests {
         catch_up(&mut views);
         assert!(!dir.join("a.talk.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_x_before_q_or_the_mouse_doesnt_count_after_it() {
+        use view::tests::press;
+        let asked = || {
+            let mut v = view::tests::view();
+            v.talk.push(view::tests::said(talk::Place::Node(0), None, "問", "文。"));
+            v
+        };
+        let gone = |v: &View| v.talk[0].gone;
+        // Q (refused here: another diagram still awaits an answer)
+        let mut waiting = view::tests::view();
+        waiting.talk.push(talk::Talk { asking: Some(ask::never()), ..talk::Talk::new(talk::Place::Whole, None, None, "待つ".into()) });
+        let mut views = [asked(), waiting];
+        press(&mut views[0], "]tx");
+        assert!(summary(&mut views, 0, &mut None).is_none());
+        press(&mut views[0], "x");
+        assert!(!gone(&views[0]), "Q came between");
+        // (tab: coming back to a diagram goes through come_from, which forgets it too)
+        // The wheel, but not just moving the mouse
+        let mut v = asked();
+        press(&mut v, "]tx");
+        mouse(&mut v, MouseEventKind::ScrollDown, (5, 5).into());
+        press(&mut v, "x");
+        assert!(!gone(&v), "the wheel came between");
+        mouse(&mut v, MouseEventKind::Moved, (5, 5).into());
+        press(&mut v, "x");
+        assert!(gone(&v));
     }
 
     #[test]
