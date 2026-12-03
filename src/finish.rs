@@ -201,9 +201,12 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
             let ours = &s[at..];
             let n = ours.len().saturating_sub(check("").len());
             let changed = ours.get(..n).is_none_or(|b| check(b) != ours[n..]);
-            (s[..at].to_string(), earlier(ours), if changed { Some((aside(&path)?, false)) } else { None })
+            // No check line anywhere: written by a diagwalk from before there was one (it may not have been changed)
+            let checked = ours.lines().any(|l| l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit())));
+            let why = if checked { "hand" } else { "older" };
+            (s[..at].to_string(), earlier(ours), if changed { Some((aside(&path)?, why)) } else { None })
         }
-        Some(_) => (String::new(), None, Some((aside(&path)?, true))),
+        Some(_) => (String::new(), None, Some((aside(&path)?, "theirs"))),
     };
     let [confirmed, later, split] = marks(ja());
     let mut body = match (draft, before) {
@@ -220,11 +223,13 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
     // The questions and answers (agents' too) can't open a comment: one would hide the rest of the notes, or pass for a mark
     body += &qa.replace("<!--", "<\\!--");
     put(&path, &(head + &body + &check(&body)))?;
-    let said = moved.map(|(to, theirs)| match (theirs, ja()) {
-        (true, true) => format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), to.display()),
-        (true, false) => format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), to.display()),
-        (false, true) => format!("{} の diagwalk が書く所が手で変えられていたので、前のものを {} に残した", path.display(), to.display()),
-        (false, false) => format!("{} had been changed by hand where diagwalk writes, so the old one was kept as {}", path.display(), to.display()),
+    let said = moved.map(|(to, why)| match (why, ja()) {
+        ("theirs", true) => format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), to.display()),
+        ("theirs", false) => format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), to.display()),
+        ("hand", true) => format!("{} の diagwalk が書く所が手で変えられていたので、前のものを {} に残した", path.display(), to.display()),
+        ("hand", false) => format!("{} had been changed by hand where diagwalk writes, so the old one was kept as {}", path.display(), to.display()),
+        (_, true) => format!("{} は前の版の diagwalk が書いたもので、手で変えたかどうか分からないので、前のものを {} に残した", path.display(), to.display()),
+        (_, false) => format!("{} was written by an earlier diagwalk and may have been changed by hand, so the old one was kept as {}", path.display(), to.display()),
     });
     Ok(Some((path, said)))
 }
@@ -554,10 +559,16 @@ mod tests {
         let s = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{s}\n自分の追記\n")).unwrap();
         let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
-        assert!(said.contains("a.notes.md.bak"), "{said}");
+        assert!(said.contains("a.notes.md.bak") && said.contains("手で変えられていた"), "{said}");
         assert!(std::fs::read_to_string(dir.join("a.notes.md.bak")).unwrap().contains("自分の追記"));
         let s = std::fs::read_to_string(&path).unwrap();
         assert!(s.starts_with("上のメモ\n") && s.contains("- x") && s.contains("**問** x1") && !s.contains("自分の追記"), "{s}");
+        // Written by a diagwalk from before the check line: kept too, but not said to be changed by hand
+        let [c, _, split] = marks(true);
+        std::fs::write(&path, format!("{c}\n\n- 前の版\n{split}## t\n")).unwrap();
+        let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
+        assert!(said.contains("a.notes.md.bak.1") && said.contains("前の版の diagwalk") && !said.contains("手で変えられていた"), "{said}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("- 前の版"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
