@@ -386,11 +386,14 @@ fn plain() -> bool {
 }
 
 /// Saves a view's questions. A talk file that can't be read is moved aside on the first try (Ok(Some) says so),
-/// and the second try writes a new one.
+/// and the second try writes a new one. Any other failure is an error.
 fn save(v: &View) -> Result<Option<String>, String> {
+    let fail = |e: std::io::Error| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") };
     match finish::keep(v) {
         Ok(()) => Ok(None),
-        Err(first) => finish::keep(v).map(|()| Some(first.to_string())).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") }),
+        // Moved aside: it is no longer there
+        Err(first) if !v.page.with_extension("talk.json").exists() => finish::keep(v).map(|()| Some(first.to_string())).map_err(fail),
+        Err(e) => Err(fail(e)),
     }
 }
 
