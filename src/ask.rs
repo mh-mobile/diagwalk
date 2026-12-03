@@ -9,6 +9,7 @@
 use crate::tr;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -86,10 +87,16 @@ pub struct Asking {
     child: Option<Arc<Mutex<Child>>>,
 }
 
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 impl Drop for Asking {
-    /// 待っている間に閉じられたら、エージェントも止める。
+    /// If closed while waiting, stop the agent and everything it started (its tools and shells share its process group).
     fn drop(&mut self) {
         if let Some(Ok(mut c)) = self.child.as_ref().map(|c| c.lock()) {
+            // The pid can't be reused before wait(), so this group is still the agent's. 9 = SIGKILL.
+            unsafe { kill(-(c.id() as i32), 9) };
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -199,8 +206,12 @@ fn command(agent: Agent, deep: Option<Deep>) -> Command {
 }
 
 pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
+    start(command(agent, deep), prompt, agent)
+}
+
+fn start(mut cmd: Command, prompt: String, agent: Agent) -> Asking {
     let (tx, rx) = channel();
-    let child = command(agent, deep).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = cmd.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -209,6 +220,17 @@ pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
         }
     };
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    // Drain stderr all along, or an agent that writes a lot there blocks on the full pipe. Keep the end for the error.
+    let tail = std::thread::spawn(move || {
+        let (mut last, mut buf) = (Vec::new(), [0; 4096]);
+        if let Some(mut e) = stderr {
+            while let Ok(n @ 1..) = e.read(&mut buf) {
+                last.extend_from_slice(&buf[..n]);
+                last.drain(..last.len().saturating_sub(2000));
+            }
+        }
+        String::from_utf8_lossy(&last).trim().to_string()
+    });
     std::thread::spawn(move || {
         if let Some(mut s) = stdin {
             let _ = s.write_all(prompt.as_bytes());
@@ -223,9 +245,8 @@ pub fn ask(prompt: String, agent: Agent, deep: Option<Deep>) -> Asking {
             }
         }
         if !over {
-            let mut why = String::new();
-            let _ = stderr.into_iter().next().expect("piped").take(2000).read_to_string(&mut why);
-            let _ = tx.send(Piece::Failed(format!("{}{}", tr!("答えを得られませんでした。", "No answer came. "), why.trim())));
+            let why = tail.join().unwrap_or_default();
+            let _ = tx.send(Piece::Failed(format!("{}{why}", tr!("答えを得られませんでした。", "No answer came. "))));
         }
     });
     Asking { rx, child: Some(Arc::new(Mutex::new(child))) }
@@ -275,6 +296,49 @@ mod tests {
         assert_eq!(Agent::found(&claude, &codex, "ccc"), None);
         assert_eq!(Agent::found(&claude, &codex, "b"), None, "id の終わりだけでは合わない");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn sh(script: &str) -> Asking {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        start(cmd, "question".into(), Agent::Claude)
+    }
+
+    #[test]
+    fn an_agent_that_writes_a_lot_to_stderr_still_answers() {
+        let a = sh(r#"cat >/dev/null; head -c 300000 /dev/zero | tr '\0' x >&2; echo '{"type":"result","is_error":false}'"#);
+        assert!(matches!(a.rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Piece::Done)));
+    }
+
+    #[test]
+    fn a_failure_shows_the_end_of_stderr() {
+        let a = sh("cat >/dev/null; i=0; while [ $i -lt 200 ]; do echo noise noise noise >&2; i=$((i+1)); done; echo 'the real error' >&2; exit 1");
+        assert!(matches!(a.rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Piece::Failed(t)) if t.ends_with("the real error")));
+    }
+
+    #[test]
+    fn closing_a_waiting_question_stops_what_the_agent_started() {
+        let file = std::env::temp_dir().join(format!("diagwalk-group-{}", std::process::id()));
+        let a = sh(&format!("cat >/dev/null; sleep 30 & echo $! > '{}'; wait", file.display()));
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                break p;
+            }
+            assert!(started.elapsed().as_secs() < 10, "the agent didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(a);
+        let _ = std::fs::remove_file(&file);
+        // The orphan is reaped by init a moment later
+        let gone = (0..150).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            unsafe { kill(pid, 0) != 0 }
+        });
+        if !gone {
+            unsafe { kill(pid, 9) };
+        }
+        assert!(gone, "the agent's child {pid} is still running");
     }
 
     /// 実際に codex exec --json が出した行（2026-12-02、codex-cli 0.167.0）。
