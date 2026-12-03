@@ -2,6 +2,7 @@
 
 mod ask;
 mod canvas;
+mod chat;
 mod code;
 mod finish;
 mod graph;
@@ -40,6 +41,7 @@ fn help() -> &'static str {
 
 --session id  図を作った Claude Code か Codex の会話。質問はその会話のエージェントに聞く。
               ? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
+              もう一度 tab（会）で、その会話そのものに送る（diagwalk mcp を登録した会話が開いている間）。
 --repo と --session は一度渡せば、次からは覚えている。
 
 DIAGWALK_AGENT  会話が分からないときに聞くほう（claude か codex。既定は入っているほう、両方なら claude）
@@ -56,6 +58,7 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
 
 --session ID  The Claude Code or Codex conversation that made the diagram. Questions go to that agent.
               Press tab after ? to ask deep: it forks that conversation and reads the code in --repo to answer.
+              Press tab again (@) to send it to that conversation itself (while it is open, with diagwalk mcp).
 --repo and --session are remembered once given.
 
 DIAGWALK_AGENT  who answers when there is no conversation (claude or codex; default: the one installed, claude if both)
@@ -167,6 +170,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     // 会話の記録があるエージェントに聞く（写せる）。記録がなければ、入っているほうに、写さずに聞く
     let session = remember(file, session);
     v.conversation = session.clone();
+    v.relays = link::dir().join("relay");
     let agent = session.as_deref().and_then(Agent::of);
     v.session = session.filter(|_| agent.is_some());
     v.agent = agent.unwrap_or_else(Agent::guess);

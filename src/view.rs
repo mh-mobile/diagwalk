@@ -2,6 +2,7 @@
 
 use crate::ask::{Agent, Deep, ask, how};
 use crate::canvas::Canvas;
+use crate::chat::{self, MARK, Route};
 use crate::code;
 use crate::graph::{self, Lit, Way};
 use crate::page;
@@ -13,6 +14,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// 全体を、見つけた箱のように止めて見せるときの名前。
 fn whole() -> &'static str {
@@ -24,6 +26,10 @@ pub const BEAT: f64 = 1.9;
 /// 深く聞く質問の印（打つ欄の頭に出る）。
 pub fn deep() -> char {
     tr!('深', '»')
+}
+/// 隣の会話そのものに聞く質問の印。
+pub fn chat() -> char {
+    tr!('会', '@')
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -111,6 +117,14 @@ pub struct View {
     pub conversation: Option<String>,
     /// エージェントが指している：指す前に見ていた所と、添えた言葉
     pub pointed: Option<(Spot, String)>,
+    /// Claude Code の会話の中継の口がある場所（~/.diagwalk/run/relay）。空なら探さない
+    pub relays: PathBuf,
+    /// この図を開いた会話（Codex）から、MCP の頼みが来た。その会話へ送れる
+    pub heard: bool,
+    /// 打ちはじめたときに見つけた、隣の会話への送り先
+    pub route: Option<Route>,
+    /// 隣の会話へ送っているもの：(問答, 結果)
+    sends: Vec<(usize, Receiver<Result<(), String>>)>,
 }
 
 /// 見ている所。エージェントが指す前のものを覚え、esc でそこへ戻す
@@ -179,6 +193,10 @@ impl View {
             readable,
             conversation: None,
             pointed: None,
+            relays: PathBuf::new(),
+            heard: false,
+            route: None,
+            sends: vec![],
         }
     }
 
@@ -274,6 +292,23 @@ impl View {
         for t in &mut self.talk {
             t.listen();
         }
+        // 隣の会話へ送れなかったら、待っている問いを消して、そう言う
+        let (all, say) = (&mut self.talk, &mut self.say);
+        self.sends.retain(|&(n, ref rx)| match rx.try_recv() {
+            Ok(Err(why)) => {
+                *say = if ja() { format!("「{}」を会話に送れなかった：{}", all[n].q, flat(&why)) } else { format!("Couldn't send \"{}\" to the conversation: {}", all[n].q, flat(&why)) };
+                talk::remove(all, n);
+                false
+            }
+            Ok(Ok(())) | Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Empty) => true,
+        });
+    }
+
+    /// 隣の会話へ送れるか。Claude Code は中継の口があるとき、Codex はその会話から MCP の頼みが来たあと。
+    fn reach(&self) -> Option<Route> {
+        let id = self.conversation.as_deref()?;
+        chat::find(&self.relays, id).map(Route::Relay).or_else(|| self.heard.then(|| Route::Codex(id.into())))
     }
 
     pub fn waiting(&self) -> usize {
@@ -371,6 +406,7 @@ impl View {
             }
             self.from = from;
             self.typing = Some(('?', String::new()));
+            self.route = self.reach();
         }
     }
 
@@ -426,6 +462,7 @@ impl View {
         if self.typing.is_none() && self.code.is_none() && self.focus.is_some() && self.talk_key(k.code) {
             return true;
         }
+        let reach = self.route.is_some();
         if let Some((what, typed)) = &mut self.typing {
             match k.code {
                 KeyCode::Enter => {
@@ -434,10 +471,18 @@ impl View {
                     match (what, s.is_empty()) {
                         (_, true) => {}
                         ('/', _) => self.find(&s),
+                        (c, _) if c == chat() => self.tell(s),
                         _ => self.send(s, what == deep()),
                     }
                 }
-                KeyCode::Tab if *what != '/' => *what = if *what == deep() { '?' } else { deep() },
+                // ふつう → 深く → 隣の会話（送れるときだけ）→ ふつう
+                KeyCode::Tab if *what != '/' => {
+                    *what = match *what {
+                        '?' => deep(),
+                        c if c == deep() && reach => chat(),
+                        _ => '?',
+                    }
+                }
                 // やめたら、再生に戻る
                 KeyCode::Esc => (self.typing, self.play) = (None, self.play || std::mem::take(&mut self.resume)),
                 KeyCode::Backspace => {
@@ -700,9 +745,9 @@ impl View {
         }
     }
 
-    fn send(&mut self, q: String, deep: bool) {
+    /// 打った質問が付く所：元の文、場所、開いているコードの所。
+    fn asked_at(&mut self) -> (Option<(usize, usize)>, Place, Option<String>) {
         let from = self.from.take();
-        let prompt = self.prompt(&q, from, deep);
         let place = from.map_or(self.place(), |f| self.talk[f.0].place);
         let code = self.code.as_ref().filter(|c| c.lines.is_ok()).and_then(|c| {
             let s = self.d.sources.get(&self.at)?.get(c.source)?;
@@ -711,17 +756,76 @@ impl View {
         });
         // コードから聞いたことは、その箱に付ける
         let place = if self.code.is_some() && from.is_none() { Place::Node(self.at) } else { place };
-        let mut t = Talk::new(place, from, code, q);
-        // 深く聞くなら、リポジトリを読ませ、図を作った会話を写す
-        let deep = deep.then(|| Deep { dir: self.repo.clone(), session: self.session.clone() });
-        t.deep = deep.is_some();
-        t.asking = Some(ask(prompt, self.agent, deep));
+        (from, place, code)
+    }
+
+    fn added(&mut self, t: Talk) -> usize {
         self.talk.push(t);
         let n = self.talk.len() - 1;
         self.latest = Some(n);
         // 枝なら、選んでいる所を新しい問いへ移す
         self.focus = self.focus.map(|_| (n, 0));
         self.scroll = 0;
+        n
+    }
+
+    fn send(&mut self, q: String, deep: bool) {
+        let (from, place, code) = self.asked_at();
+        let prompt = self.prompt(&q, from, deep);
+        let mut t = Talk::new(place, from, code, q);
+        // 深く聞くなら、リポジトリを読ませ、図を作った会話を写す
+        let deep = deep.then(|| Deep { dir: self.repo.clone(), session: self.session.clone() });
+        t.deep = deep.is_some();
+        t.asking = Some(ask(prompt, self.agent, deep));
+        self.added(t);
+    }
+
+    /// 隣の会話そのものに送る。答えは、会話のエージェントが MCP の answer で付ける（それまで待つ印を出す）。
+    fn tell(&mut self, q: String) {
+        let Some(route) = self.route.clone() else { return };
+        let (from, place, code) = self.asked_at();
+        let id = chat::id();
+        let text = self.message(&q, &id, place, from, code.as_deref());
+        let n = self.added(Talk { chat: true, pending: Some(id), ..Talk::new(place, from, code, q) });
+        self.sends.push((n, chat::send(route, text)));
+        self.say = tr!("隣の会話に送った。答えは、ここにも付く", "Sent to the conversation. The answer will show here too").into();
+    }
+
+    /// 隣の会話へ送る文。会話のエージェントが、ユーザーの質問として会話の中で答え、answer でこの場所にも付けられるように。
+    pub fn message(&self, q: &str, id: &str, place: Place, from: Option<(usize, usize)>, code: Option<&str>) -> String {
+        let session = self.conversation.as_deref().unwrap_or("");
+        let (at, to) = match place {
+            Place::Whole => (tr!("図の全体", "the whole diagram").to_string(), None),
+            Place::Node(n) => {
+                let b = &self.d.nodes[n];
+                (if ja() { format!("箱 {}「{}」", b.id, b.label) } else { format!("box {} \"{}\"", b.id, b.label) }, Some(format!("box \"{}\"", b.id)))
+            }
+            Place::Edge(n) => {
+                let key = &self.d.edges[n].key;
+                (if ja() { format!("線 {key}（{}）", talk::name(&self.d, place)) } else { format!("line {key} ({})", talk::name(&self.d, place)) }, Some(format!("line \"{key}\"")))
+            }
+        };
+        let args = to.into_iter().chain([format!("id \"{id}\""), format!("session \"{session}\"")]).collect::<Vec<_>>().join(tr!("、", ", "));
+        let quote = from.and_then(|(n, s)| self.talk[n].sentences().get(s).cloned());
+        let (title, file) = (&self.d.title, self.page.display());
+        let mut s = if ja() {
+            format!(
+                "{MARK} {id}\nユーザーが、この会話の隣の diagwalk の画面で打った質問（diagwalk が中継した）。ユーザー本人の質問として、この会話の中で日本語で答える。\
+                 そのあと diagwalk の answer の道具を、question に下の質問、answer に答え、{args} で呼ぶ。SendMessage では返さない。\n図：「{title}」（{file}）\n場所：{at}\n"
+            )
+        } else {
+            format!(
+                "{MARK} {id}\nThe user typed this on the diagwalk screen beside this conversation (relayed by diagwalk). Treat it as the user's own question and answer it here in the conversation, in English. \
+                 Then call the diagwalk answer tool with the question below, your answer, {args}. Do not reply with SendMessage.\nDiagram: \"{title}\" ({file})\nPlace: {at}\n"
+            )
+        };
+        if let Some(c) = code {
+            s += &if ja() { format!("開いているコード：{c}\n") } else { format!("Code on screen: {c}\n") };
+        }
+        if let Some(quote) = quote {
+            s += &if ja() { format!("前の答えの、この文について：「{quote}」\n") } else { format!("About this sentence in an earlier answer: \"{quote}\"\n") };
+        }
+        s + &if ja() { format!("質問：{q}") } else { format!("Question: {q}") }
     }
 
     /// いまの状態と、そこから出る方法。
@@ -885,6 +989,36 @@ pub mod tests {
         assert!(quick.contains("渡した資料だけ") && !quick.contains("Grep"));
         for p in [&quick, &deep] {
             assert!(p.ends_with(&format!("答え方：{}", how())) && !p.contains("文以内"), "{p}");
+        }
+    }
+
+    #[test]
+    fn without_a_conversation_to_reach_tab_skips_it() {
+        let mut v = view();
+        v.conversation = Some("s1".into());
+        for (keys, mark) in [("?", '?'), ("?\t", deep()), ("?\t\t", '?'), ("?\t\t\t", deep())] {
+            press(&mut v, keys);
+            assert_eq!(v.typing.as_ref().unwrap().0, mark, "{keys:?}");
+            press(&mut v, "\x1b");
+        }
+        // 送り先がないのに会になっていても（打っている間に会話が閉じた）、何も送らない
+        v.typing = Some((chat(), "q".into()));
+        press(&mut v, "\n");
+        assert!(v.talk.is_empty() && v.typing.is_none());
+    }
+
+    #[test]
+    fn a_message_to_the_conversation_says_where_and_how_to_answer() {
+        let mut v = view();
+        v.conversation = Some("s1".into());
+        v.page = PathBuf::from("/d/x.html");
+        let whole = v.message("全体は？", "00000001", Place::Whole, None, None);
+        assert!(whole.starts_with("[diagwalk] 00000001\nユーザーが、この会話の隣の diagwalk の画面で打った質問") && whole.ends_with("\n質問：全体は？"), "{whole}");
+        assert!(whole.contains("answer に答え、id \"00000001\"、session \"s1\" で呼ぶ") && whole.contains("場所：図の全体") && whole.contains("（/d/x.html）"), "{whole}");
+        v.talk.push(said(Place::Edge(1), None, "前", "一つめ。二つめ。"));
+        let line = v.message("なぜ？", "2", Place::Edge(1), Some((0, 1)), Some("b.rs:3 あたり"));
+        for part in ["line \"bc\"、id \"2\"", "場所：線 bc（B → とても長い名前の、箱に入らない箱：書く）", "開いているコード：b.rs:3 あたり", "前の答えの、この文について：「二つめ。」"] {
+            assert!(line.contains(part), "{part}\n{line}");
         }
     }
 

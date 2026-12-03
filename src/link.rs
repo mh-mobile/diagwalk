@@ -8,7 +8,8 @@ use crate::graph::Way;
 use crate::talk::{self, Place, Talk};
 use crate::text::{clean, flat, ja};
 use crate::tr;
-use crate::view::{Mode, Target, View, deep};
+use crate::chat::MARK;
+use crate::view::{Mode, Target, View, chat, deep};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -107,6 +108,12 @@ pub fn hello(views: &[View]) -> Value {
 
 /// 本体で答える。at は見ている図、summing は Q のまとめを開いているか。
 pub fn answer(views: &mut [View], at: usize, summing: bool, req: &Value) -> Value {
+    // Codex の会話から頼まれた：その会話で開いた図からは、? の tab で会話へ質問を送れる
+    if let Some(thread) = req["thread"].as_str() {
+        for v in views.iter_mut().filter(|v| v.conversation.as_deref() == Some(thread)) {
+            v.heard = true;
+        }
+    }
     let args = &req["args"];
     match req["tool"].as_str().unwrap_or("") {
         "look" => ok(look(views, at, summing)),
@@ -178,17 +185,35 @@ fn target(v: &View, args: &Value) -> Result<Target, String> {
 }
 
 /// 会話の答えを、場所に付けて残す。? で聞いた問答と同じ形で、会話から来た印を付ける。
+/// 画面から会話へ送って待っている問いがあれば（id か、同じ場所の同じ問い）、それに入れる。
 fn keep(v: &mut View, args: &Value) -> Value {
     let (q, a) = (flat(args["question"].as_str().unwrap_or("")), clean(args["answer"].as_str().unwrap_or("")).replace('`', "").trim().to_string());
     if q.is_empty() || a.is_empty() {
         return no("Both question and answer are needed.");
     }
-    let place = match place(v, args) {
-        Ok(p) => p,
-        Err(why) => return no(why),
+    let waiting = |t: &Talk| !t.gone && !t.done && t.pending.is_some();
+    let id = args["id"].as_str().filter(|s| !s.is_empty());
+    let n = match v.talk.iter().position(|t| waiting(t) && t.pending.as_deref() == id) {
+        // id で分かれば、場所は送ったときの所（box や line が違っていても）
+        Some(n) => n,
+        None => {
+            let place = match place(v, args) {
+                Ok(p) => p,
+                Err(why) => return no(why),
+            };
+            match v.talk.iter().position(|t| waiting(t) && t.place == place && flat(&t.q) == q) {
+                Some(n) => n,
+                None => {
+                    v.talk.push(Talk { chat: true, ..Talk::new(place, None, None, q) });
+                    v.talk.len() - 1
+                }
+            }
+        }
     };
-    v.talk.push(Talk { a, done: true, chat: true, ..Talk::new(place, None, None, q) });
-    v.latest = Some(v.talk.len() - 1);
+    let t = &mut v.talk[n];
+    (t.a, t.done, t.pending) = (a, true, None);
+    let place = t.place;
+    v.latest = Some(n);
     let name = talk::name(&v.d, place);
     v.say = if ja() { format!("会話からの答えが付いた：{name}") } else { format!("An answer from the conversation was added: {name}") };
     // 落ちても消えないよう、すぐ残す
@@ -268,6 +293,7 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
         }
     match &v.typing {
         Some(('/', s)) => out += &format!("typing: a search: \"{s}\"\n"),
+        Some((c, s)) if *c == chat() => out += &format!("typing: a question about the selected place, to send to this conversation: \"{s}\"\n"),
         Some((c, s)) => out += &format!("typing: a {}question about the selected place: \"{s}\"\n", if *c == deep() { "deep " } else { "" }),
         None => {}
     }
@@ -287,7 +313,12 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
                 out += &format!("{pad}(about \"{quote}\")\n");
             }
             let tag = if t.chat { " (from the conversation)" } else if t.deep { " (deep: read the code)" } else { "" };
-            out += &format!("{pad}Q{tag}: {}\n{pad}A: {}\n", t.q, if t.done { t.a.replace('\n', " ") } else { "(waiting for the answer)".into() });
+            let a = match (&t.pending, t.done) {
+                (_, true) => t.a.replace('\n', " "),
+                (Some(id), false) => format!("(sent to this conversation as {MARK} {id}; waiting for your answer)"),
+                (None, false) => "(waiting for the answer)".into(),
+            };
+            out += &format!("{pad}Q{tag}: {}\n{pad}A: {a}\n", t.q);
         }
     }
     let others: Vec<Place> = talk::places(&v.talk).into_iter().filter(|&p| p != here).collect();
@@ -458,6 +489,102 @@ pub mod tests {
         }
         assert!(call(&mut views, "show", json!({"box": "a", "source": 1})).0);
         assert!(views[0].code.as_ref().is_some_and(|c| c.source == 0) && views[0].at == 0);
+    }
+
+    /// 窓の側で受けた頼み（中継の口に届いた tell）を待つ。
+    fn told(relay: &Link) -> Ask {
+        relay.rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// 送った結果を受け取るまで、listen を回す。
+    fn settle(v: &mut View, until: impl Fn(&View) -> bool) {
+        for _ in 0..500 {
+            v.listen();
+            if until(v) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("didn't settle: {}", v.say);
+    }
+
+    #[test]
+    fn a_question_sent_to_the_conversation_waits_there_and_is_filled_by_its_answer() {
+        let dir = tmp("sent");
+        let relays = dir.join("relay");
+        std::fs::create_dir_all(&relays).unwrap();
+        let mut views = [view()];
+        views[0].page = dir.join("a.html");
+        (views[0].conversation, views[0].relays) = (Some("s1".into()), relays.clone());
+        let relay = listen(relays.join("1.sock"), json!({"session": "s1"})).unwrap();
+        press(&mut views[0], "→?\t\tなぜ？\n");
+        assert!(views[0].typing.is_none() && views[0].say.contains("隣の会話に送った"), "{}", views[0].say);
+        let ask = told(&relay);
+        let text = ask.req["text"].as_str().unwrap().to_string();
+        let id = views[0].talk[0].pending.clone().unwrap();
+        for part in [format!("[diagwalk] {id}\n"), "box \"b\"、id".into(), format!("id \"{id}\"、session \"s1\""), "SendMessage では返さない".into(), "日本語で答える".into(), "場所：箱 b「B」".into(), "質問：なぜ？".into()] {
+            assert!(text.contains(&part), "{part}\n{text}");
+        }
+        ask.reply.send(json!({"ok": true, "text": "sent"})).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        views[0].listen();
+        let t = &views[0].talk[0];
+        assert_eq!((t.place, t.chat, t.done, t.gone), (Place::Node(1), true, false, false));
+        // look には、待っている id が出る
+        assert!(look(&views, 0, false).contains(&format!("A: (sent to this conversation as [diagwalk] {id}; waiting for your answer)")));
+        // 待っている間は残さない（? の答えの途中と同じ）
+        crate::finish::keep(&views[0]).unwrap();
+        assert!(!dir.join("a.talk.json").exists());
+        // id で分かれば、box が違っていても、待っている問いに入れる（重ねない）
+        let (ok, said) = call(&mut views, "answer", json!({"question": "なぜ？（言い換え）", "answer": "B が待つから。", "box": "c", "id": id}));
+        assert!(ok && said.contains("Attached to box b"), "{said}");
+        let t = &views[0].talk;
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].q.as_str(), t[0].a.as_str(), t[0].done, t[0].pending.is_none()), ("なぜ？", "B が待つから。", true, true));
+        // id がなくても、同じ場所の同じ問いなら入れる。どちらでもなければ、新しく付ける
+        press(&mut views[0], "?\t\tどこ？\n");
+        told(&relay).reply.send(json!({"ok": true})).unwrap();
+        assert!(call(&mut views, "answer", json!({"question": "どこ？", "answer": "b.rs です。", "box": "b"})).0);
+        assert!(call(&mut views, "answer", json!({"question": "どこ？", "answer": "二度目。", "box": "b", "id": "nobody"})).0);
+        let got: Vec<_> = views[0].talk.iter().map(|t| (t.q.as_str(), t.a.as_str(), t.chat)).collect();
+        assert_eq!(got, [("なぜ？", "B が待つから。", true), ("どこ？", "b.rs です。", true), ("どこ？", "二度目。", true)]);
+        let saved = talk::load(&views[0].d, &serde_json::from_str(&std::fs::read_to_string(dir.join("a.talk.json")).unwrap()).unwrap());
+        assert_eq!(saved.iter().map(|t| (t.place, t.q.as_str(), t.a.as_str(), t.chat)).collect::<Vec<_>>(), [(Place::Node(1), "なぜ？", "B が待つから。", true), (Place::Node(1), "どこ？", "b.rs です。", true), (Place::Node(1), "どこ？", "二度目。", true)]);
+        // 送れなかったら、待つ印を消して、わけを言う
+        press(&mut views[0], "?\t\t届かない\n");
+        told(&relay).reply.send(json!({"ok": false, "text": "受信箱がない"})).unwrap();
+        settle(&mut views[0], |v| v.talk[3].gone);
+        assert!(views[0].say.contains("「届かない」を会話に送れなかった：受信箱がない"), "{}", views[0].say);
+        // 中継の口がなくなったら、会はもう出ない
+        drop(relay);
+        press(&mut views[0], "?\t\t");
+        assert_eq!(views[0].typing.as_ref().unwrap().0, '?');
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_codex_conversation_is_asked_only_after_it_has_called_this_window() {
+        let mut views = [view(), view()];
+        views[0].conversation = Some("t1".into());
+        views[1].conversation = Some("t2".into());
+        let tab = |v: &mut View| {
+            press(v, "?\t\t");
+            let mark = v.typing.as_ref().unwrap().0;
+            press(v, "\x1b");
+            mark
+        };
+        assert_eq!(tab(&mut views[0]), '?');
+        // ほかの会話からの頼み、id のない頼み（Claude Code）では、まだ送らない
+        answer(&mut views, 0, false, &json!({"tool": "look", "args": {}, "thread": "t9"}));
+        answer(&mut views, 0, false, &json!({"tool": "look", "args": {}, "thread": null}));
+        assert_eq!(tab(&mut views[0]), '?');
+        answer(&mut views, 1, false, &json!({"tool": "look", "args": {}, "thread": "t1"}));
+        assert_eq!((tab(&mut views[0]), tab(&mut views[1])), (crate::view::chat(), '?'), "その会話で開いた図だけ");
+        assert_eq!(views[0].route, Some(crate::chat::Route::Codex("t1".into())));
+        press(&mut views[0], "?\tなに");
+        assert!(look(&views, 0, false).contains("typing: a deep question"));
+        press(&mut views[0], "\t");
+        assert!(look(&views, 0, false).contains("typing: a question about the selected place, to send to this conversation: \"なに\""));
     }
 
     #[test]

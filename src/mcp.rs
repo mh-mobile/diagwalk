@@ -19,7 +19,13 @@ const ENV: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_TH
 const TOOLS: [&str; 4] = ["look", "diagram", "show", "answer"];
 
 pub fn serve() -> std::io::Result<()> {
-    let env: Vec<String> = ENV.iter().filter_map(|k| std::env::var(k).ok()).filter(|s| !s.is_empty()).collect();
+    let var = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
+    let env: Vec<String> = ENV.iter().filter_map(|k| var(k)).collect();
+    // Claude Code の会話なら、diagwalk の画面で打った質問を、この会話へ中継する口。標準入力が閉じたら消える
+    let _relay = match (var("CLAUDE_CODE_MESSAGING_SOCKET"), var("CLAUDE_CODE_SESSION_ID")) {
+        (Some(inbox), Some(session)) => crate::chat::relay(&link::dir(), session, inbox.into(), var("CLAUDE_CODE_MESSAGING_TOKEN")).ok(),
+        _ => None,
+    };
     run(std::io::stdin().lock(), &mut std::io::stdout().lock(), &link::dir(), &env)
 }
 
@@ -56,15 +62,18 @@ pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
             "serverInfo": {"name": "diagwalk", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "diagwalk shows a diagram in a terminal window beside this conversation. Call look when the user refers to what they are looking at (\"this\", \"here\"). \
                              Use show to point at one place at a time while you explain, and answer to leave an answer on the diagram. \
-                             Pass session = this conversation's id when you know it.",
+                             Pass session = this conversation's id when you know it. \
+                             A message that starts with [diagwalk] (in Claude Code it arrives as a message from another session) is a question the user typed on the diagwalk screen, relayed by diagwalk: \
+                             treat it as the user's own question, answer it here in the conversation, then call answer with the place and id it gives. Never use SendMessage for it.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => match p["name"].as_str().filter(|n| TOOLS.contains(n)) {
             Some(name) => {
                 // 会話の id の候補。Codex は頼みの _meta に入れてくる（環境変数には入れない）。Claude Code は環境変数に
-                let known: Vec<&str> = p["_meta"]["x-codex-turn-metadata"]["thread_id"].as_str().into_iter().chain(env.iter().map(String::as_str)).collect();
-                call(dir, name, &p["arguments"], &known)
+                let thread = p["_meta"]["x-codex-turn-metadata"]["thread_id"].as_str();
+                let known: Vec<&str> = thread.into_iter().chain(env.iter().map(String::as_str)).collect();
+                call(dir, name, &p["arguments"], &known, thread)
             }
             None => return Some(error(id, -32602, format!("unknown tool: {}", p["name"]))),
         },
@@ -114,6 +123,7 @@ fn tools() -> Value {
                 "answer": {"type": "string", "description": "The answer, as plain sentences (no Markdown)"},
                 "box": {"type": "string", "description": "Box id"},
                 "line": {"type": "string", "description": "Line id"},
+                "id": {"type": "string", "description": "When answering a [diagwalk] message: the id it gives. The answer then fills the question the user is waiting on."},
                 "session": session,
             }, "required": ["question", "answer"]},
             "annotations": moves,
@@ -121,9 +131,10 @@ fn tools() -> Value {
     ])
 }
 
-fn call(dir: &Path, name: &str, args: &Value, known: &[&str]) -> Value {
+/// thread は Codex の会話の id（頼みの _meta から）。窓はこれを見て、その会話へ質問を送れると知る。
+fn call(dir: &Path, name: &str, args: &Value, known: &[&str], thread: Option<&str>) -> Value {
     let given = bare(args["session"].as_str().unwrap_or(""));
-    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), known).and_then(|sock| send(&sock, &json!({"tool": name, "args": args})).map_err(|e| format!("diagwalk didn't answer: {e}")));
+    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), known).and_then(|sock| send(&sock, &json!({"tool": name, "args": args, "thread": thread}), Duration::from_secs(10)).map_err(|e| format!("diagwalk didn't answer: {e}")));
     let (ok, text) = match done {
         Ok(r) => (r["ok"] == true, r["text"].as_str().unwrap_or_default().to_string()),
         Err(why) => (false, why),
@@ -141,10 +152,10 @@ fn bare(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// 1 行送って、1 行受け取る。
-fn send(sock: &Path, req: &Value) -> std::io::Result<Value> {
+/// 1 行送って、1 行受け取る。返事は wait まで待つ。
+pub fn send(sock: &Path, req: &Value, wait: Duration) -> std::io::Result<Value> {
     let s = UnixStream::connect(sock)?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    s.set_read_timeout(Some(wait))?;
     writeln!(&s, "{req}")?;
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line)?;
@@ -152,7 +163,8 @@ fn send(sock: &Path, req: &Value) -> std::io::Result<Value> {
 }
 
 /// 開いている窓と、その hello。新しいものから。応えないソケット（窓が落ちた）は消す。
-fn windows(dir: &Path) -> Vec<(PathBuf, Value)> {
+/// 見るのは dir の中の *.sock だけ（中継の口は relay/ の中なので、窓とは数えない）。
+pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
     let mut socks: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -164,7 +176,7 @@ fn windows(dir: &Path) -> Vec<(PathBuf, Value)> {
     socks.sort();
     let mut out = vec![];
     for (_, p) in socks.into_iter().rev() {
-        match send(&p, &json!({"tool": "hello"})) {
+        match send(&p, &json!({"tool": "hello"}), wait) {
             Ok(hello) => out.push((p, hello)),
             Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
                 let _ = std::fs::remove_file(&p);
@@ -178,7 +190,7 @@ fn windows(dir: &Path) -> Vec<(PathBuf, Value)> {
 /// 頼む窓。渡された session、なければ分かっている id（known）と同じ会話で開いた窓（窓の pid でもよい）。
 /// 合うものがなく、窓が 1 つならそれ。いくつもあれば、選び方を返す。
 pub fn choose(dir: &Path, given: Option<&str>, known: &[&str]) -> Result<PathBuf, String> {
-    let all = windows(dir);
+    let all = windows(dir, Duration::from_secs(10));
     let mine = |w: &Value, id: &str| w["pid"] == id.parse::<u64>().unwrap_or(0) || w["diagrams"].as_array().is_some_and(|d| d.iter().any(|d| d["session"] == id));
     for id in given.into_iter().chain(known.iter().copied()) {
         if let Some((p, _)) = all.iter().find(|(_, w)| mine(w, id)) {
@@ -252,6 +264,8 @@ not json
         assert_eq!(out[4]["result"]["protocolVersion"], VERSIONS[0], "知らない版には、いちばん新しい版");
         let names: Vec<&str> = out[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOLS);
+        assert!(init["instructions"].as_str().unwrap().contains("[diagwalk]") && init["instructions"].as_str().unwrap().contains("Never use SendMessage"));
+        assert_eq!(out[1]["result"]["tools"][3]["inputSchema"]["properties"]["id"]["type"], "string");
         assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object" && t["description"].as_str().unwrap().len() > 40));
         assert_eq!(out[2]["error"]["code"], -32601);
         // 道具の失敗は、プロトコルの失敗ではなく isError
@@ -269,6 +283,9 @@ not json
         let window = |name: &str, pid: u32, session: Option<&str>| listen(dir.join(name), json!({"pid": pid, "diagrams": [{"title": format!("図{pid}"), "session": session}]})).unwrap();
         let one = window("1.sock", 11, Some("s1"));
         let two = window("2.sock", 22, None);
+        // 会話の中継の口（relay/ の中）は、窓ではない
+        std::fs::create_dir_all(dir.join("relay")).unwrap();
+        let _relay = listen(dir.join("relay/99.sock"), json!({"session": "s1"})).unwrap();
         // 落ちた窓のソケット：ファイルだけ残っている
         drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
         // ほかのテストが git を起こすと、exec までの間、子が口を持っていることがある。閉じるまで待つ
@@ -292,6 +309,7 @@ not json
             std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"},"_meta":{"x-codex-turn-metadata":{"thread_id":"s1"}}}}"#, &dir, &[]))
         };
         let ask = one.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ask.req["thread"], "s1", "Codex の会話の id を窓へ渡す");
         ask.reply.send(json!({"ok": true, "text": "一の窓"})).unwrap();
         assert_eq!(agent.join().unwrap()[0]["result"]["content"][0]["text"], "一の窓");
         drop(one);

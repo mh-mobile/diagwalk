@@ -64,6 +64,7 @@ fn help_keys() -> Keys {
         ("v", tr!("見どころ（JSON から開いたとき）", "views (when opened from JSON)")),
         ("o", tr!("根拠のコードを読む", "read the cited code")),
         ("?", tr!("いま見ている箱や手について聞く（4 つまで同時に）", "ask about the box or step in view (4 at once)")),
+        ("? tab", tr!("深く聞く。もう一度 tab で、隣の会話に聞く（diagwalk mcp のある会話が開いているとき）", "ask deep; tab again asks the conversation (while it is open, with diagwalk mcp)")),
         ("t", tr!("答えの文を選び、その文について聞く", "pick a sentence in an answer and ask about it")),
         ("] / [", tr!("質問のある場所を順に見る", "go through the places with questions")),
         ("a", tr!("答えに出てきた箱を光らせる", "light up the boxes named in the answer")),
@@ -689,7 +690,9 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         if t.chat {
             add(&mut rows, tr!("会話から", "from the conversation"), Look::Dim, None);
         }
-        if t.a.is_empty() && !t.done {
+        if !t.done && t.pending.is_some() {
+            add(&mut rows, &format!("{}{}", tr!("会話で答えを待っている", "Waiting for the conversation"), ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+        } else if t.a.is_empty() && !t.done {
             let what = if t.reading.is_empty() { tr!("考えています", "Thinking").into() } else { format!("{}{}", tr!("読んでいます：", "Reading: "), v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
             add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
         }
@@ -721,7 +724,9 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         under.extend(wrap(&format!("{what} {s}▏"), r.width as usize).into_iter().map(|l| (l, Look::Mark)));
         let hint = match *what {
             '/' => tr!("enter 探す  esc やめる", "enter search  esc cancel"),
+            c if c == crate::view::deep() && v.route.is_some() => tr!("enter 深く聞く（コードを読む。数十秒と、多めの利用枠）  tab 隣の会話に聞く  esc やめる", "enter ask deep (reads the code; tens of seconds, more usage)  tab to the conversation  esc cancel"),
             c if c == crate::view::deep() => tr!("enter 深く聞く（コードを読む。数十秒と、多めの利用枠）  tab ふつうに  esc やめる", "enter ask deep (reads the code; tens of seconds, more usage)  tab quick  esc cancel"),
+            c if c == crate::view::chat() => tr!("enter 隣の会話に送る（会話の中で答え、ここにも付く）  tab ふつうに  esc やめる", "enter send to the conversation (it answers there, and here too)  tab quick  esc cancel"),
             _ => tr!("enter 聞く  tab 深く聞く  esc やめる", "enter ask  tab ask deep  esc cancel"),
         };
         under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, Look::Dim)));
@@ -1093,6 +1098,26 @@ mod tests {
         press(&mut v, "\x1b");
         let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
         assert!(!s.contains("エージェントが指した") && !s.contains("ここで受け取る"), "{s}");
+    }
+
+    #[test]
+    fn a_question_for_the_conversation_says_where_it_goes_and_waits_there() {
+        let mut v = view();
+        v.typing = Some((crate::view::deep(), String::new()));
+        assert!(text(&screen(&mut v, 120, 36)).replace(' ', "").contains("tabふつうに"));
+        v.route = Some(crate::chat::Route::Codex("t".into()));
+        let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
+        assert!(s.contains("tab隣の会話"), "{s}");
+        v.typing = Some((crate::view::chat(), "なに".into()));
+        let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
+        assert!(s.contains("会なに") && s.contains("enter隣の会話に送る"), "{s}");
+        v.typing = None;
+        v.talk.push(Talk { chat: true, pending: Some("1".into()), ..Talk::new(Place::Whole, None, None, "待つ問".into()) });
+        let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
+        for part in ["?待つ問", "会話から", "会話で答えを待っている"] {
+            assert!(s.contains(part), "{part}\n{s}");
+        }
+        assert!(!s.contains("考えています"), "{s}");
     }
 
     #[test]

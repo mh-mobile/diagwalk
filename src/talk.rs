@@ -34,11 +34,13 @@ pub struct Talk {
     pub gone: bool,
     /// ? で聞いたのでなく、会話のエージェントが付けた（MCP の answer）
     pub chat: bool,
+    /// 隣の会話に送って、答え（MCP の answer）を待っている。送った文の id
+    pub pending: Option<String>,
 }
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, pending: None }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -187,7 +189,11 @@ pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
                 }
             let code = t.code.as_ref().map_or(String::new(), |c| if ja() { format!("（{c}）") } else { format!(" ({c})") }) + if t.deep { tr!("（コードを読んで答えた）", " (answered after reading the code)") } else { "" }
                 + if t.chat { tr!("（会話から）", " (from the conversation)") } else { "" };
-            let cut = if t.done { "" } else { tr!("（答えの途中で終わった）", " (stopped before the answer was done)") };
+            let cut = match (t.done, &t.pending) {
+                (true, _) => "",
+                (false, Some(_)) => tr!("（会話に送ったが、答えは来なかった）", " (sent to the conversation; no answer came)"),
+                (false, None) => tr!("（答えの途中で終わった）", " (stopped before the answer was done)"),
+            };
             out += &format!("**{}** {}{code}\n\n{}{cut}\n\n", tr!("問", "Q"), t.q, t.a);
         }
     }
@@ -306,6 +312,10 @@ mod tests {
         assert_eq!(lost.iter().map(|t| (t.place, t.q.as_str(), t.parent)).collect::<Vec<_>>(), [(Place::Whole, "q[31m", None), (Place::Node(2), "", None), (Place::Whole, "", None)]);
         assert!(load(&d, &json!({"not": "a list"})).is_empty());
         assert!(!load(&d, &json!([{"q": "前の版", "a": "a"}]))[0].chat, "chat のない前の版は、? で聞いたもの");
+        // 会話に送って答えを待っている問いも、答えの途中と同じく残さない。まとめには、来なかったと書く
+        let sent = vec![Talk { chat: true, pending: Some("1".into()), ..Talk::new(Place::Node(1), None, None, "送った".into()) }];
+        assert!(load(&d, &save(&d, &sent)).is_empty());
+        assert!(markdown(&d, &sent).contains("**問** 送った（会話から）\n\n（会話に送ったが、答えは来なかった）"), "{}", markdown(&d, &sent));
     }
 
     #[test]
