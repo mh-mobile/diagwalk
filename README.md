@@ -28,6 +28,8 @@ archify diagram, and opens it beside your conversation.
   earlier answer. Questions and answers stay attached to that place and are saved
   next to the diagram. `Tab` after `?` asks a *deep* question: it forks the agent
   conversation that built the diagram and lets the agent read the code.
+- **Fix it while open.** When the diagram's file changes, the open window reads it
+  again. Questions stay on the places still in the diagram.
 - **Switch to the browser.** `H` opens the same state in archify's HTML viewer.
 - **Wrap up.** `Q` drafts notes from your questions and answers.
 

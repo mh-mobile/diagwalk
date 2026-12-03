@@ -323,6 +323,38 @@ fn saved_parent(list: &[Value], n: usize) -> Option<(String, usize)> {
     }
 }
 
+/// A place as saved. With the names, to find the place again when a redraw changed the ids.
+fn spot(d: &Diagram, place: Place) -> Value {
+    match place {
+        Place::Whole => json!({}),
+        Place::Node(n) => json!({"node": d.nodes[n].id, "name": d.nodes[n].label}),
+        Place::Edge(n) => json!({"edge": d.edges[n].key, "name": ends(d, n)}),
+    }
+}
+
+/// A saved place in the diagram: by id, else by name (a redraw may change the ids). None: no longer there.
+fn find(d: &Diagram, at: &Value) -> Option<Place> {
+    if let Some(id) = at["node"].as_str() {
+        d.nodes.iter().position(|n| n.id == id).or_else(|| d.nodes.iter().position(|n| at["name"].as_str() == Some(n.label.as_str()))).map(Place::Node)
+    } else if let Some(key) = at["edge"].as_str() {
+        d.edges.iter().position(|e| e.key == key).or_else(|| (0..d.edges.len()).find(|&e| at["name"] == ends(d, e))).map(Place::Edge)
+    } else {
+        Some(Place::Whole)
+    }
+}
+
+/// The questions moved onto the diagram read again while open, as if it had been closed and opened again
+/// (see load): what is in flight (answers coming, a deletion esc can bring back) stays.
+pub fn redrawn(old: &Diagram, new: &Diagram, all: &mut [Talk]) {
+    for i in 0..all.len() {
+        let at = all[i].lost.clone().unwrap_or_else(|| spot(old, all[i].place));
+        let place = find(new, &at);
+        all[i].lost = place.is_none().then_some(at);
+        // One asked from an answer is where that answer is (asked after it, so already moved)
+        all[i].place = all[i].parent.map_or(place.unwrap_or(Place::Whole), |p| all[p.0].place);
+    }
+}
+
 /// For the next time it's opened. Places are remembered by name (the numbers change when the diagram is fixed).
 pub fn save(d: &Diagram, all: &[Talk]) -> Value {
     let kept = |i: usize| !all[i].gone && all[i].done;
@@ -330,12 +362,7 @@ pub fn save(d: &Diagram, all: &[Talk]) -> Value {
         .filter(|&i| kept(i))
         .map(|i| {
             let t = &all[i];
-            let place = match t.place {
-                Place::Whole => json!({}),
-                // With the names, to find the place again when a redraw changed the ids
-                Place::Node(n) => json!({"node": d.nodes[n].id, "name": d.nodes[n].label}),
-                Place::Edge(n) => json!({"edge": d.edges[n].key, "name": ends(d, n)}),
-            };
+            let place = spot(d, t.place);
             let parent = t.parent.filter(|p| kept(p.0)).map(|(p, s)| json!([all[p].id, s]));
             let place = t.lost.clone().unwrap_or(place);
             json!({"id": t.id, "place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "failed": t.failed, "sent": t.sent, "q": t.q, "a": t.a})
@@ -420,14 +447,7 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
     let mut out: Vec<Talk> = vec![];
     for (n, v) in list.iter().enumerate() {
         let at = &v["place"];
-        // By id, else by name (a redraw may change the ids)
-        let place = if let Some(id) = at["node"].as_str() {
-            d.nodes.iter().position(|n| n.id == id).or_else(|| d.nodes.iter().position(|n| at["name"].as_str() == Some(n.label.as_str()))).map(Place::Node)
-        } else if let Some(key) = at["edge"].as_str() {
-            d.edges.iter().position(|e| e.key == key).or_else(|| (0..d.edges.len()).find(|&e| at["name"] == ends(d, e))).map(Place::Edge)
-        } else {
-            Some(Place::Whole)
-        };
+        let place = find(d, at);
         // Questions at a place gone from the diagram go to the whole diagram (the original place is remembered)
         let lost = place.is_none().then(|| at.clone());
         let parent = saved_parent(list, n).and_then(|(id, s)| Some((out.iter().position(|t| t.id == id)?, s)));
@@ -608,6 +628,28 @@ mod tests {
         assert_eq!((was(&back[0]).as_deref(), was(&back[1]).as_deref()), (Some("B"), Some("B → とても長い名前の、箱に入らない箱")));
         assert!(markdown(&gone, &back).contains("**問** 箱（元は「B」）"), "{}", markdown(&gone, &back));
         assert_eq!(at(&load(&d, &save(&gone, &back))), [(Node(1), false), (Edge(1), false)]);
+    }
+
+    #[test]
+    fn read_again_while_open_the_questions_go_where_opening_again_would_put_them() {
+        use Place::*;
+        let d = three();
+        let mut gone = three();
+        (gone.nodes[1].id, gone.nodes[1].label, gone.edges[1].key) = ("z".into(), "Z".into(), "x".into());
+        let mut moved = three();
+        moved.nodes.swap(0, 2);
+        moved.edges.swap(0, 1);
+        let mut all = vec![talk(Node(1), None, "箱", "a。"), talk(Edge(1), None, "線", "b。"), talk(Node(0), None, "前", "c。"), talk(Whole, Some((0, 1)), "枝", "d。")];
+        all[3].done = false; // still waiting: not saved, but moved too
+        let at = |all: &[Talk]| all.iter().map(|t| (t.place, t.lost.is_some())).collect::<Vec<_>>();
+        for (old, new) in [(&d, &moved), (&moved, &gone), (&gone, &d)] {
+            let opened = at(&load(new, &save(old, &all)));
+            redrawn(old, new, &mut all);
+            assert_eq!(at(&all)[..3], opened[..], "as when opened again");
+            assert_eq!(all[3].place, all[0].place, "a branch is where its answer is");
+        }
+        assert_eq!(at(&all), [(Node(1), false), (Edge(1), false), (Node(0), false), (Node(1), false)], "back in place once the diagram has them again");
+        assert!(!all[3].done, "nothing else changes");
     }
 
     #[test]

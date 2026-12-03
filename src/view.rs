@@ -322,6 +322,29 @@ impl View {
         }
     }
 
+    /// The diagram read again after its file changed. Built afresh, as when opened, keeping the questions (moved onto the
+    /// new diagram as on opening, with what is in flight) and how it was being read; what pointed into the old diagram
+    /// (the step, open code, the agent's pointing) is let go. The box looked at stays when it's still there.
+    pub fn redrawn(&mut self, d: Diagram, page: PathBuf, doubt: Option<String>) {
+        let (id, mode) = (self.d.nodes.get(self.at).map(|n| n.id.clone()).unwrap_or_default(), self.mode.clone());
+        let lost = self.talk.iter().filter(|t| t.lost.is_some()).count();
+        talk::redrawn(&self.d, &d, &mut self.talk);
+        let old = std::mem::replace(self, View::new(d, page, None));
+        (self.repo, self.session, self.agent, self.conversation, self.relays, self.route) = (old.repo, old.session, old.agent, old.conversation, old.relays, old.route);
+        (self.talk, self.latest, self.undo, self.sends, self.starting, self.dirty) = (old.talk, old.latest, old.undo, old.sends, old.starting, old.dirty);
+        (self.zoom, self.whole, self.help, self.beat) = (old.zoom, old.whole, old.help, old.beat);
+        self.come_from(&id, &mode);
+        let now = self.talk.iter().filter(|t| t.lost.is_some()).count();
+        self.say = if ja() { "図が変わったので、読み直した".into() } else { "The diagram changed: read it again".into() };
+        if now > lost {
+            self.say += &if ja() { format!("（問答 {} 件は、図から消えた場所のものなので、全体に付けた）", now - lost) } else { format!(" ({} questions were about places no longer in it; they are under the whole diagram)", now - lost) };
+        }
+        if let Some(doubt) = doubt {
+            self.say += &format!("  {doubt}");
+        }
+        self.check_sources();
+    }
+
     /// Starts finding which cited files changed since the diagram's revision (git runs once, on another thread).
     pub fn check_sources(&mut self) {
         let (Some(repo), Some(rev)) = (self.repo.clone(), self.d.rev.clone()) else { return };
