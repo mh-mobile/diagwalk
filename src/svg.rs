@@ -176,6 +176,8 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     // Buttons of the tree's page: "Expand all", and the − / + on a branch (its count of children stays)
                     || at.contains_key("data-tree-expand-all")
                     || get("class").contains("tree-toggle-glyph")
+                    // The background-colored band under each line, not a line
+                    || get("data-graph-role") == "automatic-crossover-underlay"
                 {
                     now.skip = true;
                 }
@@ -509,6 +511,12 @@ pub mod tests {
         let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + ui))).unwrap();
         assert!(d.lines.is_empty() && d.frames.is_empty(), "{:?}", d.lines);
         assert_eq!(d.texts.iter().filter(|t| t.owner == Owner::Back).map(|t| t.s.as_str()).collect::<Vec<_>>(), ["9"]);
+    }
+
+    #[test]
+    fn the_band_under_a_line_is_not_a_line() {
+        let band = r#"<path data-graph-role="automatic-crossover-underlay" d="M 160 330 L 250 330" stroke="var(--mask)"/>"#;
+        assert!(read(&page(900, 400, &(boxed("a", 1, 1, "A") + band))).unwrap().lines.is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 図を、文字の升に置き直す。
 
-use crate::svg::{Anchor, Diagram, Owner, Text};
+use crate::svg::{Anchor, Diagram, Edge, Owner, Text};
 use crate::text::{trim, wide, width, wrap};
 use std::collections::HashMap;
 
@@ -345,11 +345,36 @@ impl Canvas {
         }
     }
 
+    /// The cells a line turns at. A level line from a box's side runs on the box's inner rows, not along its
+    /// top or bottom border (「└──────┘────►└────」 looked as if it joined the corners).
+    fn route(&self, e: &Edge) -> Vec<(i32, i32)> {
+        let mut pts: Vec<(i32, i32)> = e.points.iter().map(|&(x, y)| (self.col(x), self.row(y))).collect();
+        let any = (i32::MIN, i32::MAX);
+        let inner = |n: usize, (x, y): (i32, i32)| {
+            let s = self.spans[n];
+            if s.left - 1 <= x && x <= s.right + 1 && s.top <= y && y <= s.bottom { (s.top + 1, s.bottom - 1) } else { any }
+        };
+        // The first and the last part (the same part when there are two points)
+        let last = pts.len().saturating_sub(1);
+        for k in [0, last.saturating_sub(1)] {
+            if k >= last || pts[k].1 != pts[k + 1].1 {
+                continue;
+            }
+            let (a, b) = (if k == 0 { inner(e.from, pts[0]) } else { any }, if k + 1 == last { inner(e.to, pts[last]) } else { any });
+            let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
+            if lo <= hi {
+                let y = pts[k].1.clamp(lo, hi);
+                (pts[k].1, pts[k + 1].1) = (y, y);
+            }
+        }
+        pts
+    }
+
     fn wire(&mut self, d: &Diagram, n: usize) {
         let e = &d.edges[n];
         let owner = Owner::Edge(n);
         let dash = e.class.contains("dash") || e.class.contains("return");
-        let pts: Vec<(i32, i32)> = e.points.iter().map(|&(x, y)| (self.col(x), self.row(y))).collect();
+        let pts = self.route(e);
         let mut track = vec![];
         for w in pts.windows(2) {
             let ((x1, y1), (x2, y2)) = (w[0], w[1]);
@@ -408,7 +433,7 @@ impl Canvas {
     fn name(&mut self, d: &Diagram, n: usize) {
         let e = &d.edges[n];
         let owner = Owner::Edge(n);
-        let pts: Vec<(i32, i32)> = e.points.iter().map(|&(x, y)| (self.col(x), self.row(y))).collect();
+        let pts = self.route(e);
         self.tracks[n] = std::mem::take(&mut self.tracks[n]).into_iter().filter(|&(r, c)| !self.is_node(r, c)).collect();
         let Some(&[(x1, y1), (x2, y2)]) = pts.windows(2).last().and_then(|w| <&[(i32, i32); 2]>::try_from(w).ok()) else { return };
         let (dx, dy) = ((x2 - x1).signum(), (y2 - y1).signum());
@@ -610,6 +635,14 @@ mod tests {
             + &boxed("a", 20, 400, "A") + &boxed("b", 300, 400, "B");
         let all = Canvas::new(&read(&page(900, 500, &body)).unwrap(), square(9.0)).text().join("\n");
         assert!(all.contains("abcd") && all.contains("wxyz") && !all.contains("abcdwxyz"), "{all}");
+    }
+
+    #[test]
+    fn a_level_line_from_a_boxs_side_doesnt_run_on_its_border() {
+        // The middle of the boxes rounds to their bottom border's row
+        let body = boxed("a", 40, 300, "A") + &boxed("b", 300, 300, "B") + &wire("e", "a", "b", "200,330;300,330", "");
+        let all = Canvas::new(&read(&page(1080, 588, &body)).unwrap(), square(1080.0 / 110.0)).text().join("\n");
+        assert!(!all.contains("┘─") && all.contains("│──") && all.contains("─►│"), "{all}");
     }
 
     #[test]
