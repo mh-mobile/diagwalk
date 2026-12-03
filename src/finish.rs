@@ -200,7 +200,7 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
             // Changed by hand below diagwalk's first mark: that part is written anew, so the old file is kept aside
             let ours = &s[at..];
             let n = ours.len().saturating_sub(check("").len());
-            let changed = !ours.get(..n).is_some_and(|b| check(b) == ours[n..]);
+            let changed = ours.get(..n).is_none_or(|b| check(b) != ours[n..]);
             (s[..at].to_string(), earlier(ours), if changed { Some((aside(&path)?, false)) } else { None })
         }
         Some(_) => (String::new(), None, Some((aside(&path)?, true))),
