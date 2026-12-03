@@ -364,7 +364,8 @@ fn keep(texts: &mut Vec<Text>, mut t: Text) {
 fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return };
     let Some(nodes) = v["nodes"].as_object() else { return };
-    d.rev = v["repository"]["revision"].as_str().map(String::from);
+    // The revision goes to git as an argument, so take only a commit hash.
+    d.rev = v["repository"]["revision"].as_str().filter(|r| (7..=40).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
     for (id, list) in nodes {
         let Some(&n) = ids.get(id) else { continue };
         let list = list.as_array().into_iter().flatten();
@@ -493,13 +494,17 @@ pub mod tests {
 
     #[test]
     fn evidence_comes_before_the_diagram_or_after_it() {
-        let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"repository":{"revision":"abc"},"nodes":{"a":[{"path":"f.rs","line":3,"label":"根拠 <b>"}]}}</script>"#;
+        let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"repository":{"revision":"abc1234"},"nodes":{"a":[{"path":"f.rs","line":3,"label":"根拠 <b>"}]}}</script>"#;
         let body = page(900, 400, &boxed("a", 1, 1, "A"));
         for p in [format!("{proof}{body}"), format!("{body}{proof}")] {
             let d = read(&p).unwrap();
-            assert_eq!(d.rev.as_deref(), Some("abc"));
+            assert_eq!(d.rev.as_deref(), Some("abc1234"));
             assert_eq!((d.sources[&0][0].path.as_str(), d.sources[&0][0].line, d.sources[&0][0].label.as_str()), ("f.rs", 3, "根拠 <b>"));
             assert!(d.views.is_empty());
+        }
+        for bad in ["--open-files-in-pager=touch x", "日本語の版です日本語", "abc", "HEAD", "abc1234 x"] {
+            let p = format!(r#"<script id="archify-source-evidence-data" type="application/json">{{"repository":{{"revision":"{bad}"}},"nodes":{{"a":[]}}}}</script>{body}"#);
+            assert!(read(&p).unwrap().rev.is_none(), "{bad}");
         }
         let none = read(&body).unwrap();
         assert!(none.rev.is_none() && none.sources.is_empty() && none.views.is_empty());

@@ -34,6 +34,9 @@ pub fn names(text: &str) -> Vec<&str> {
 
 /// その名前が出てくる行（その版で）。1 ファイル 2 行、全部で `max` 行まで。定義らしい行を先に。
 pub fn refs(repo: &Path, rev: &str, name: &str, max: usize) -> Vec<String> {
+    if rev.starts_with('-') || rev.is_empty() {
+        return vec![];
+    }
     let Ok(out) = Command::new("git").arg("-C").arg(repo).args(["grep", "-n", "-w", "-F", "-e", name, rev, "--"]).output() else { return vec![] };
     let mut seen: Vec<&str> = vec![];
     let mut hits: Vec<(String, bool)> = vec![];
