@@ -294,12 +294,18 @@ impl View {
             t.listen();
             self.dirty |= t.done && !was;
         }
-        // 隣の会話へ送れなかったら、待っている問いを消して、そう言う。届いたか分からなければ、待つ印は残す（届いていれば答えが付く）
-        let (all, say) = (&mut self.talk, &mut self.say);
+        // A question that couldn't be sent stays, failed, with why as its answer (what `say` says is soon gone).
+        // When it may have arrived, it keeps waiting (if it did, the answer comes)
+        let (all, say, dirty) = (&mut self.talk, &mut self.say, &mut self.dirty);
         self.sends.retain(|&(n, ref rx)| match rx.try_recv() {
             Ok(Sent::No(why)) => {
-                *say = if ja() { format!("「{}」を会話に送れなかった：{}", all[n].q, flat(&why)) } else { format!("Couldn't send \"{}\" to the conversation: {}", all[n].q, flat(&why)) };
-                talk::remove(all, n);
+                let why = flat(&why);
+                *say = if ja() { format!("「{}」を会話に送れなかった：{why}", all[n].q) } else { format!("Couldn't send \"{}\" to the conversation: {why}", all[n].q) };
+                let t = &mut all[n];
+                if !t.done {
+                    t.a = if ja() { format!("会話に送れなかった：{why}") } else { format!("Couldn't send it to the conversation: {why}") };
+                    (t.done, t.failed, *dirty) = (true, true, true);
+                }
                 false
             }
             Ok(Sent::Maybe(why)) => {
@@ -313,6 +319,21 @@ impl View {
             Ok(Sent::Yes) | Err(TryRecvError::Disconnected) => false,
             Err(TryRecvError::Empty) => true,
         });
+        self.forget_gone();
+    }
+
+    /// What is selected, quoted or newest can't be a deleted question.
+    fn forget_gone(&mut self) {
+        let gone = |n: usize| self.talk.get(n).is_none_or(|t| t.gone);
+        if self.focus.is_some_and(|f| gone(f.0)) {
+            self.focus = None;
+        }
+        if self.from.is_some_and(|f| gone(f.0)) {
+            self.from = None;
+        }
+        if self.latest.is_some_and(gone) {
+            self.latest = None;
+        }
     }
 
     /// 隣の会話へ送れるか。その会話の diagwalk mcp が中継の口を開いている間（Claude Code は起動したとき、Codex は道具を一度呼んだとき）。
@@ -1016,6 +1037,40 @@ pub mod tests {
         v.typing = Some((chat(), "q".into()));
         press(&mut v, "\n");
         assert!(v.talk.is_empty() && v.typing.is_none());
+    }
+
+    #[test]
+    fn a_question_that_couldnt_be_sent_stays_with_why() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-unsent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = view();
+        v.page = dir.join("a.html");
+        v.conversation = Some("s1".into());
+        v.talk.push(said(Place::Whole, None, "前", "一つめ。二つめ。"));
+        press(&mut v, "t↓\n");
+        // The conversation closed while typing: nothing listens at its socket
+        (v.typing, v.route) = (Some((chat(), "届かない".into())), Some(dir.join("gone.sock")));
+        press(&mut v, "\n");
+        for _ in 0..200 {
+            v.listen();
+            if v.talk[1].done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let t = &v.talk[1];
+        assert_eq!((t.gone, t.failed, t.a.as_str()), (false, true, "会話に送れなかった：会話が閉じている"));
+        assert!(v.say.contains("「届かない」を会話に送れなかった") && v.dirty);
+        // It is there to read, and isn't given to the next question as an answer
+        assert!(v.items().contains(&(1, 1)));
+        assert!(!v.prompt("次", None, false).contains("会話が閉じている"));
+        // Deleting what is selected forgets it everywhere
+        v.from = Some((1, 0));
+        (v.focus, v.latest) = (Some((1, 0)), Some(1));
+        press(&mut v, "xx");
+        v.listen();
+        assert_eq!((v.focus.map(|f| f.0), v.from, v.latest), (Some(0), None, None));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

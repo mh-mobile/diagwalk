@@ -18,6 +18,11 @@ pub struct Finish {
     stamp: Vec<(bool, bool, usize)>,
 }
 
+/// A question that is there and wasn't a failure: something to sum up.
+pub fn answered(t: &talk::Talk) -> bool {
+    !t.gone && !t.failed
+}
+
 /// What the questions are now: a draft made from other ones doesn't fit them.
 fn stamp(views: &[View]) -> Vec<(bool, bool, usize)> {
     views.iter().flat_map(|v| v.talk.iter().map(|t| (t.gone, t.done, t.a.len()))).collect()
@@ -26,9 +31,9 @@ fn stamp(views: &[View]) -> Vec<(bool, bool, usize)> {
 /// earlier: the summary the person checked before (or edited and left); the new draft builds on it.
 pub fn prompt(views: &[View], earlier: Option<&str>) -> String {
     let mut all = String::new();
-    for v in views.iter().filter(|v| v.talk.iter().any(|t| !t.gone)) {
+    for v in views.iter().filter(|v| v.talk.iter().any(answered)) {
         let links: String = v.d.edges.iter().map(|e| format!("{} → {}{}{}\n", v.d.nodes[e.from].label, v.d.nodes[e.to].label, tr!("：", ": "), e.label)).collect();
-        all += &format!("<diagram>\n{}\n{links}</diagram>\n<talk>\n{}</talk>\n", v.d.title, talk::markdown(&v.d, &v.talk));
+        all += &format!("<diagram>\n{}\n{links}</diagram>\n<talk>\n{}</talk>\n", v.d.title, talk::answered(&v.d, &v.talk));
     }
     let (keep, earlier) = match earlier.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if ja() => ("前に確かめたまとめが <summary_before> にある。その中で今も正しいことは残し、新しい問答で分かったことを足して、1 つのまとめにする。", format!("<summary_before>\n{s}\n</summary_before>\n")),
@@ -62,7 +67,7 @@ pub fn prompt(views: &[View], earlier: Option<&str>) -> String {
 
 /// Who drafts: the agent of the first diagram with questions (the one being summed up), not always the first tab's.
 fn agent(views: &[View]) -> crate::ask::Agent {
-    views.iter().find(|v| v.talk.iter().any(|t| !t.gone)).map_or(views[0].agent, |v| v.agent)
+    views.iter().find(|v| v.talk.iter().any(answered)).map_or(views[0].agent, |v| v.agent)
 }
 
 /// Q again after esc: the parked draft when the questions are as they were. Otherwise Err, with what a new

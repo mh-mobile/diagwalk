@@ -278,9 +278,9 @@ fn start() -> Result<(), String> {
     // Try every save; say at the end what couldn't be done
     let mut failed: Vec<String> = vec![];
     for v in &mut views {
+        // Stop the agents still answering; what was still waiting is kept as failed, with how far it got
         for t in &mut v.talk {
-            t.listen();
-            t.asking = None; // 待っている claude を止める
+            t.stop();
         }
         match save(v) {
             Ok(None) => {}
@@ -466,7 +466,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                     (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => {
                         if views.iter().any(|v| v.waiting() > 0) {
                             views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
-                        } else if views.iter().any(|v| v.talk.iter().any(|t| !t.gone)) {
+                        } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
                             finish = Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
                         } else {
                             views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
