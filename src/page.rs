@@ -3,6 +3,7 @@
 use crate::text::ja;
 use crate::tr;
 use serde_json::Value;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -31,11 +32,21 @@ pub fn version() -> Option<String> {
 }
 
 fn find() -> Result<(PathBuf, Option<String>), String> {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let script = match std::env::var_os("ARCHIFY") {
+    locate(std::env::var_os("ARCHIFY"), std::env::var_os("HOME"))
+}
+
+fn locate(archify: Option<OsString>, home: Option<OsString>) -> Result<(PathBuf, Option<String>), String> {
+    let script = match archify {
         Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
-        // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
-        None => [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file()),
+        None => {
+            // An empty or relative HOME would look in the folder diagwalk was started in, and run what is there
+            let home = home.map(PathBuf::from).filter(|h| h.is_absolute()).ok_or(tr!(
+                "HOME が絶対パスではないので、archify を探せない。ARCHIFY に bin/archify.mjs の場所を入れる。",
+                "HOME isn't an absolute path, so archify can't be looked for. Set ARCHIFY to the path of bin/archify.mjs."
+            ))?;
+            // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
+            [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file())
+        }
     }
     .ok_or(missing())?;
     let release = script.parent().and_then(Path::parent).map(|d| d.join("skill-release.json"));
@@ -121,6 +132,21 @@ mod tests {
         assert!(!fresh(&json, &page));
         write(&page, "<p>mine</p>");
         assert!(!fresh(&json, &page));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn archify_isnt_looked_for_in_the_folder_diagwalk_was_started_in() {
+        // Tests run in the crate's folder: a relative HOME would find this script
+        let dir = format!("target/home-{}", std::process::id());
+        let script = Path::new(&dir).join(".claude/skills/archify/bin/archify.mjs");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        for home in [Some(""), Some(dir.as_str()), None] {
+            assert!(locate(None, home.map(OsString::from)).unwrap_err().contains("HOME"), "{home:?}");
+        }
+        let home = std::path::absolute(&dir).unwrap();
+        assert_eq!(locate(None, Some(home.clone().into())).unwrap().0, home.join(".claude/skills/archify/bin/archify.mjs"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
