@@ -47,7 +47,9 @@ fn help() -> &'static str {
 --repo と --session は、図かフォルダーと一緒に一度渡せば、次からは覚えている。
 
 DIAGWALK_AGENT  会話が分からないときに聞くほう（claude か codex。既定は入っているほう、両方なら claude）
-DIAGWALK_MODEL  質問に答えるモデル（既定は、claude なら sonnet、codex なら codex の既定）
+DIAGWALK_CLAUDE_MODEL  claude が答えるときのモデル（既定は sonnet）
+DIAGWALK_CODEX_MODEL   codex が答えるときのモデル（既定は codex の既定）
+DIAGWALK_MODEL         上の 2 つがないときに、どちらにも使うモデル
 ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）",
         "Read archify diagrams in the terminal, and watch them move.
 
@@ -65,7 +67,9 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
 --repo and --session are remembered once given with diagrams or a folder.
 
 DIAGWALK_AGENT  who answers when there is no conversation (claude or codex; default: the one installed, claude if both)
-DIAGWALK_MODEL  the model that answers (default: sonnet for claude, codex's own default for codex)
+DIAGWALK_CLAUDE_MODEL  the model claude answers with (default: sonnet)
+DIAGWALK_CODEX_MODEL   the model codex answers with (default: codex's own default)
+DIAGWALK_MODEL         used for both when the one above is unset
 ARCHIFY         where archify.mjs is (default: bin/archify.mjs in ~/.claude/skills/archify or ~/.agents/skills/archify)"
     )
 }

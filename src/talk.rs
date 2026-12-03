@@ -192,6 +192,12 @@ pub fn before(all: &[Talk], place: Place, parent: Option<(usize, usize)>) -> Str
     list.iter().filter(|&&i| !all[i].failed).map(|&i| format!("{q}{}\n{a}{}\n", all[i].q, all[i].a)).collect()
 }
 
+/// Text from files (the diagram, code, earlier answers) going between tags in a prompt: a closing tag
+/// in it (`</code>`, `</diagram>`…) can't end that part and pass the rest off as instructions.
+pub fn data(s: &str) -> String {
+    s.replace("</", "<\\/")
+}
+
 pub fn name(d: &Diagram, place: Place) -> String {
     match place {
         Place::Whole => tr!("全体", "Whole diagram").into(),

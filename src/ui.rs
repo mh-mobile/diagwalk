@@ -605,8 +605,8 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut out, &label, Look::Plain);
             if v.serial && thread.is_empty() {
                 out.push((String::new(), Look::Plain));
-                for i in 0..v.d.edges.len() {
-                    let label = if v.d.edges[i].label.is_empty() { link(i).0 } else { v.d.edges[i].label.clone() };
+                for (i, e) in v.d.edges.iter().enumerate() {
+                    let label = if e.label.is_empty() { link(i).0 } else { e.label.clone() };
                     out.push((format!("{} {:>2} {}", if i == n { '►' } else { ' ' }, i + 1, label), if i == n { Look::Mark } else if i < n { Look::Plain } else { Look::Dim }));
                 }
             }
