@@ -308,6 +308,10 @@ fn start() -> Result<(), String> {
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
     }
+    // A terminal crossterm can't wait on (stdin opened from /dev/tty, on macOS) would leave a blank screen at full CPU
+    if event::poll(Duration::ZERO).is_err() {
+        return Err(tr!("この端末からは読めません。端末でそのまま開いてください（--print なら文字で出せます）", "Can't read this terminal; open it in a terminal as it is (--print prints it as text)").into());
+    }
     let asked_before: Vec<usize> = views.iter().map(|v| v.talk.len()).collect();
     // Where the agent (diagwalk mcp) makes requests. The socket is removed on exit (on a crash too)
     let link = match link::open(&link::dir(), link::hello(&views)) {
