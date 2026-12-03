@@ -15,12 +15,23 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 本体へ渡す頼みと、返事を入れる口。
 pub struct Ask {
     pub req: Value,
     pub reply: Sender<Value>,
+    at: Instant,
+}
+
+/// 本体の返事を待つ長さ。
+const WAIT: Duration = Duration::from_secs(3);
+
+impl Ask {
+    /// 糸がもう「手を離せない」と返した（返しかけている）頼み。遅れて効かせると、エージェントのやり直しと二重になる
+    pub fn late(&self) -> bool {
+        self.at.elapsed() > WAIT - Duration::from_millis(500)
+    }
 }
 
 /// 待っている口。なくなるとき（終わる、落ちて巻き戻る）に、ソケットを消す。
@@ -69,9 +80,9 @@ fn serve(s: UnixStream, hello: &Value, tx: &Sender<Ask>) -> std::io::Result<()> 
             hello.clone()
         } else {
             let (back, answer) = channel();
-            match tx.send(Ask { req, reply: back }) {
+            match tx.send(Ask { req, reply: back, at: Instant::now() }) {
                 // 本体がエディタを開いている間（Q のあとの e）は、返せない
-                Ok(()) => answer.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))),
+                Ok(()) => answer.recv_timeout(WAIT).unwrap_or_else(|_| no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))),
                 Err(_) => no(tr!("diagwalk は終わるところ", "diagwalk is closing")),
             }
         };
@@ -362,6 +373,7 @@ pub mod tests {
         };
         for _ in 0..3 {
             let ask = link.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(!ask.late());
             ask.reply.send(answer(&mut views, 0, false, &ask.req)).unwrap();
         }
         let out = agent.join().unwrap();
@@ -373,6 +385,20 @@ pub mod tests {
         assert!(text(2).contains("selected: line bc: b → c \"書く\"") && text(2).contains("pointed: you pointed here (note: ここで書く)"), "{}", text(2));
         drop(link);
         assert!(!sock.exists(), "終わったら、ソケットは残さない");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_window_was_too_busy_for_is_not_done_later() {
+        let dir = tmp("late");
+        let link = listen(dir.join("1.sock"), json!({})).unwrap();
+        let s = UnixStream::connect(dir.join("1.sock")).unwrap();
+        writeln!(&s, "{}", json!({"tool": "answer", "args": {"question": "q", "answer": "a"}})).unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        assert!(line.contains("手を離せない"), "{line}");
+        // 本体が戻ってきても、もう効かせない（エージェントがやり直すと二重になる）
+        assert!(link.rx.try_recv().unwrap().late());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

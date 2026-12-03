@@ -374,7 +374,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
             }
         }
         // エージェントの頼み。止まっていても、待つのは 400 ms まで
-        for ask in asks.into_iter().flat_map(Receiver::try_iter) {
+        for ask in asks.into_iter().flat_map(Receiver::try_iter).filter(|a| !a.late()) {
             let _ = ask.reply.send(link::answer(views, at, finish.is_some(), &ask.req));
         }
         let now = Instant::now();
