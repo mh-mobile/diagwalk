@@ -82,6 +82,7 @@ fn hidden(path: &str) -> bool {
 /// (`self.token = token`, `key = cfg.api_key`). A password in a URL or a Bearer token is hidden whatever the name.
 fn mask(text: &str) -> String {
     const TYPES: &[&str] = &["str", "string", "String", "bytes", "int", "number", "bool", "boolean", "any", "None", "null", "nil", "undefined"];
+    const HOLDERS: &[&str] = &["self", "this", "cls", "args", "opts", "options", "cfg", "config", "conf", "ctx", "context", "params", "settings", "env", "os", "process", "req", "request", "session", "state", "props"];
     let b = text.as_bytes();
     for (i, &c) in b.iter().enumerate() {
         let (before, after) = (i.checked_sub(1).map(|j| b[j]), b.get(i + 1).copied());
@@ -95,12 +96,16 @@ fn mask(text: &str) -> String {
             continue;
         }
         let name = text[..i].trim_end_matches([':', '?', '+', '|', '&']).trim_end().trim_end_matches(['"', '\'']);
-        let name = &name[name.rfind(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).map_or(0, |j| j + 1)..];
+        // The ASCII name at its end (counted in bytes: an ASCII byte is never inside a longer character)
+        let name = &name[name.len() - name.bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || b"_-.".contains(b)).count()..];
         let value = text[i + 1..].trim_start_matches('>').trim();
-        // A field or a variable: lower-case words joined by dots
-        let field = value.split('.').all(|w| w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && w.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'));
-        let bare = !arrow && !value.is_empty() && !value.ends_with(';') && !value.starts_with('&') && !value.contains(|c: char| "()[]{}<>,".contains(c))
-            && !TYPES.contains(&value) && !(field && (value.contains('.') || words(name).last() == words(value).last()));
+        // A statement's ; isn't part of the value, nor a reference's & (`&args.password;`; a YAML anchor `&pw x` stays)
+        let v = value.strip_suffix(';').unwrap_or(value).trim_end().trim_start_matches('&');
+        // Another variable: the same name (`self.token = token`), or a field of something code holds (`cfg.api_key`)
+        let held = v.split_once('.').is_some_and(|(h, _)| HOLDERS.contains(&h));
+        let variable = v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') && (held || words(name).last() == words(v).last());
+        let code = v.contains(|c: char| "()[]{}<>,".contains(c)) || [" == ", " != ", " && ", " || ", " ? "].iter().any(|o| v.contains(o));
+        let bare = !arrow && !v.is_empty() && !code && !TYPES.contains(&v) && !variable;
         let literal = value.starts_with(|c: char| c.is_ascii_digit()) || quoted(value) || bare;
         if literal && secret(name) {
             let end = if arrow { i + 1 } else { i };
@@ -133,7 +138,7 @@ fn quoted(value: &str) -> bool {
         || value.match_indices('\'').any(|(j, _)| {
             let before = value[..j].trim_end();
             let rest = &value[j + 1..];
-            (before.is_empty() || before.ends_with(['(', ',', '|', '?', ':'])) && rest.find('\'').is_some_and(|k| k > 0 && !rest[k + 1..].starts_with(|c: char| c.is_alphanumeric()))
+            (before.is_empty() || before.ends_with(['(', ',', '|', '?', ':', '+'])) && rest.find('\'').is_some_and(|k| k > 0 && !rest[k + 1..].starts_with(|c: char| c.is_alphanumeric()))
         })
 }
 
@@ -342,6 +347,20 @@ mod tests {
             ("  \"Authorization\": \"Bearer sk-abc\",", "  \"Authorization\": \"Bearer ***\","),
             ("see https://example.com:8080/a@b", "see https://example.com:8080/a@b"),
             ("    token: &str", "    token: &str"),
+            // Values that end a statement, a YAML anchor, dotted values that aren't fields, a string added on
+            ("export TOKEN=abc;", "export TOKEN= ***"),
+            ("token = abc123;", "token = ***"),
+            ("password: hunter2;", "password: ***"),
+            ("CONN=Server=db;Password=hunter2;", "CONN=Server=db;Password= ***"),
+            ("password: &pw hunter2", "password: ***"),
+            ("password: hunter2.example", "password: ***"),
+            ("spring.datasource.password=secret.value.here", "spring.datasource.password= ***"),
+            ("const password = base() + 'hunter2';", "const password = ***"),
+            // Not ASCII before the name or in the value
+            ("// 注意: foo_bar", "// 注意: foo_bar"),
+            ("\"名前\": \"x\"", "\"名前\": \"x\""),
+            ("café=1", "café=1"),
+            ("設定のpassword = \"パス\"", "設定のpassword = ***"),
             ("token = session.current", "token = session.current"),
             ("    def verify_password(self, raw: str) -> bool:", "    def verify_password(self, raw: str) -> bool:"),
         ] {
