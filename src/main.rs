@@ -24,7 +24,7 @@ use std::io::{IsTerminal, Write, stdout};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use text::ja;
@@ -411,13 +411,18 @@ fn catch_up(views: &mut [View]) {
 
 /// Set when the pane is closed (SIGHUP) or diagwalk is told to stop (SIGTERM): it then quits like q.
 static STOP: AtomicBool = AtomicBool::new(false);
-/// Set by the first SIGTERM: a second one ends diagwalk at once (say it is waiting for the editor)
-static TERM: AtomicBool = AtomicBool::new(false);
+/// When the first SIGTERM came (ms on the monotonic clock, 0: none yet). A second one 2 s or more later ends diagwalk
+/// at once (say it is waiting for the editor); one sent right after it (kill twice from a script) still lets it save.
+static TERM: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn stop(sig: i32) {
     STOP.store(true, Ordering::Relaxed);
     // Never on a second SIGHUP: a closed pane may send two, and the questions must still be saved
-    if sig == 15 && TERM.swap(true, Ordering::Relaxed) {
+    if sig != 15 {
+        return;
+    }
+    let now = ms() + 1;
+    if TERM.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_err_and(|first| now >= first + 2000) {
         // SAFETY: signal and raise may be called in a signal handler. None is SIG_DFL: SIGTERM's own action ends the process
         unsafe {
             signal(15, None);
@@ -426,9 +431,26 @@ extern "C" fn stop(sig: i32) {
     }
 }
 
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: std::ffi::c_long,
+}
+
 unsafe extern "C" {
     fn signal(sig: i32, handler: Option<extern "C" fn(i32)>) -> usize;
     fn raise(sig: i32) -> i32;
+    fn clock_gettime(clock: i32, t: *mut Timespec) -> i32;
+}
+
+/// The monotonic clock in ms. clock_gettime may be called in a signal handler (Instant isn't said to be safe there).
+fn ms() -> u64 {
+    // CLOCK_MONOTONIC
+    const CLOCK: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: fills in one timespec
+    unsafe { clock_gettime(CLOCK, &mut t) };
+    t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000
 }
 
 /// Quit like q on SIGHUP and SIGTERM (1 and 15 on macOS and Linux): save the questions, put the terminal back.
@@ -960,27 +982,27 @@ mod tests {
     }
 
     #[test]
-    fn a_second_sigterm_ends_it_but_a_second_sighup_does_not() {
+    fn a_second_sigterm_2_s_later_ends_it_but_one_right_after_or_a_second_sighup_does_not() {
         use std::os::unix::process::ExitStatusExt;
+        const NAME: &str = "tests::a_second_sigterm_2_s_later_ends_it_but_one_right_after_or_a_second_sighup_does_not";
         // Run in a child (this test again): signals to the test runner itself would end it
-        if let Ok(sig) = std::env::var("DIAGWALK_SIGNAL_TWICE") {
+        if let Ok(how) = std::env::var("DIAGWALK_SIGNAL_TWICE") {
             unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
+            let (sig, gap) = how.split_once(' ').unwrap();
             catch_stop();
             for _ in 0..2 {
                 // SAFETY: signals this child process
                 unsafe { kill(std::process::id() as i32, sig.parse().unwrap()) };
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(gap.parse().unwrap()));
             }
             std::process::exit(0);
         }
-        let twice = |sig: i32| {
-            let name = "tests::a_second_sigterm_ends_it_but_a_second_sighup_does_not";
-            std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("DIAGWALK_SIGNAL_TWICE", sig.to_string()).output().unwrap().status
-        };
-        assert_eq!(twice(15).signal(), Some(15));
-        assert!(twice(1).success());
+        let twice = |sig: i32, gap: u64| std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME]).env("DIAGWALK_SIGNAL_TWICE", format!("{sig} {gap}")).output().unwrap().status;
+        assert_eq!(twice(15, 2200).signal(), Some(15));
+        assert!(twice(15, 50).success(), "two at once (kill twice from a script) still save");
+        assert!(twice(1, 2200).success());
     }
 
     #[test]
