@@ -16,6 +16,9 @@ archify diagram, and opens it beside your conversation.
 
 ## What you can do
 
+- **Talk about what you see.** With the MCP server registered ([below](#let-the-agent-see-your-screen-mcp)),
+  the agent in your conversation sees the box you are looking at, and moves your screen
+  to the places it explains. Ask "what does this do?" and it knows what "this" is.
 - **Walk the diagram.** Select boxes and lines with the arrow keys, play the steps
   one by one (`space`, `n`/`b`), trace upstream, downstream and paths between boxes.
   Architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree,
