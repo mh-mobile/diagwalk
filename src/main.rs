@@ -378,6 +378,11 @@ fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Resul
         if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
             break; // the reader closed first
         }
+        // For the agent checking what it made: the boxes that cite no code
+        let none: Vec<&str> = v.d.unsourced().into_iter().map(|n| v.d.nodes[n].label.as_str()).collect();
+        if !none.is_empty() && writeln!(out, "{}{}", tr!("根拠のない箱：", "Boxes with no sources: "), none.join(tr!("、", ", "))).is_err() {
+            break;
+        }
     }
     if failed { Err(tr!("開けなかった図がある（理由は上に）", "Some diagrams couldn't be opened (why is above)").into()) } else { Ok(()) }
 }
@@ -910,8 +915,17 @@ mod tests {
     fn printing_says_with_its_exit_status_that_a_diagram_failed() {
         let mut out = vec![];
         assert!(print(&[view::tests::view()], 80.0, &mut out, false).is_ok());
-        assert!(String::from_utf8(out).unwrap().contains("待ち受け"));
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("待ち受け") && !s.contains("根拠のない箱"), "{s}");
         assert!(print(&[view::tests::view()], 80.0, &mut vec![], true).is_err());
+        // In a diagram about code, the boxes that cite none are named for the agent to check
+        let mut v = view::tests::view();
+        v.d.rev = Some("r".into());
+        v.d.sources.insert(1, vec![svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
+        let mut out = vec![];
+        print(&[v], 80.0, &mut out, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.ends_with("根拠のない箱：待ち受け、とても長い名前の、箱に入らない箱\n"), "{s}");
     }
 
     #[test]

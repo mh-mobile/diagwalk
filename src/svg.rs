@@ -79,6 +79,16 @@ pub struct Diagram {
     pub views: Vec<View>,
 }
 
+impl Diagram {
+    /// The boxes that cite no code, in a diagram about code (one with a revision); none in other diagrams.
+    pub fn unsourced(&self) -> Vec<usize> {
+        if self.rev.is_none() {
+            return vec![];
+        }
+        (0..self.nodes.len()).filter(|n| self.sources.get(n).is_none_or(Vec::is_empty)).collect()
+    }
+}
+
 /// A line whose two end boxes aren't numbered yet.
 #[derive(Default)]
 struct Wire {
@@ -465,6 +475,16 @@ pub mod tests {
             .concat(),
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_diagram_about_code_has_boxes_that_cite_none() {
+        let mut d = three();
+        assert!(d.unsourced().is_empty(), "a diagram with no revision isn't about code");
+        d.rev = Some("r".into());
+        d.sources.insert(0, vec![Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
+        d.sources.insert(1, vec![]);
+        assert_eq!(d.unsourced(), [1, 2], "an empty list cites none too");
     }
 
     #[test]

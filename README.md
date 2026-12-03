@@ -21,7 +21,8 @@ archify diagram, and opens it beside your conversation.
   Architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree,
   timeline and waterfall diagrams are supported.
 - **See the evidence.** `o` opens the source lines a box is based on (`path:line`,
-  at the revision the diagram was made from).
+  at the revision the diagram was made from). In a diagram about code, a box that
+  cites none says "No sources".
 - **Ask where you are.** `?` asks about the selected box, line or sentence of an
   earlier answer. Questions and answers stay attached to that place and are saved
   next to the diagram. `Tab` after `?` asks a *deep* question: it forks the agent

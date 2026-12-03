@@ -707,6 +707,11 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             let on = v.code.as_ref().is_some_and(|c| c.source == i);
             add(&mut out, &format!("{} {file}:{}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
         }
+        // In a diagram about code, a box that cites none says so: what it says wasn't checked against the code
+        if v.d.unsourced().contains(&v.at) {
+            out.push((String::new(), Look::Plain));
+            out.push((tr!("根拠なし（コードの行を示していない）", "No sources (it cites no code)").into(), Look::Dim));
+        }
     }
     let mut rows: Vec<Row> = out.into_iter().map(|(s, look)| Row { s, look, item: None }).collect();
     let plain = |rows: &mut Vec<Row>, s: String, look: Look| rows.push(Row { s, look, item: None });
@@ -1159,6 +1164,18 @@ mod tests {
                 assert!(s.contains(if at == 0 { "行 0x" } else if at == 30 { "行 30x" } else { "行 89x" }), "{w} {at}\n{s}");
             }
         }
+    }
+
+    #[test]
+    fn a_box_that_cites_no_code_says_so_only_in_a_diagram_about_code() {
+        let mut v = view();
+        v.mode = Mode::Near; // sources aren't listed while it plays
+        assert!(!text(&screen(&mut v, 120, 30)).contains("根 拠 な し"));
+        v.d.rev = Some("r".into());
+        let s = text(&screen(&mut v, 120, 30));
+        assert!(s.contains("根 拠 な し"), "{s}");
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
+        assert!(!text(&screen(&mut v, 120, 30)).contains("根 拠 な し"), "box 0 cites code");
     }
 
     #[test]
