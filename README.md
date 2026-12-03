@@ -33,13 +33,30 @@ undoes any of them.
 
 - macOS (Linux should work but is untested), a terminal with 100 × 35 cells or more.
 - [archify](https://archify.si) (installed separately) and Node.js 18+.
-- Rust via [rustup](https://rustup.rs). The first run builds diagwalk (about a
+- Homebrew, or Rust via [rustup](https://rustup.rs). From a clone, the first run builds diagwalk (about a
   minute) and installs the pinned toolchain if needed.
 - Claude Code or Codex for `/diagwalk` and for questions.
 - To open beside the agent automatically: tmux, Rex, or Ghostty on
   macOS (tested with 1.4). Elsewhere the agent gives you one line to paste.
 
 ## Install
+
+With Homebrew (macOS or Linux; builds from source):
+
+```sh
+brew install mh-mobile/tap/diagwalk
+
+# archify, if you don't have it
+npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
+
+ln -s "$(brew --prefix)/opt/diagwalk/share/diagwalk" ~/.claude/skills/diagwalk   # Claude Code
+ln -s "$(brew --prefix)/opt/diagwalk/share/diagwalk" ~/.agents/skills/diagwalk   # Codex
+```
+
+In the commands below, use `$(brew --prefix)/opt/diagwalk/share/diagwalk` for
+`~/diagwalk`, and `$(brew --prefix)/bin/diagwalk` for `~/diagwalk/target/release/diagwalk`.
+
+Or from a clone (needs [rustup](https://rustup.rs)):
 
 ```sh
 git clone https://github.com/mh-mobile/diagwalk.git ~/diagwalk
