@@ -283,10 +283,13 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     v.latest = Some(n);
     let name = talk::name(&v.d, place);
     v.say = if ja() { format!("会話からの答えが付いた：{name}") } else { format!("An answer from the conversation was added: {name}") };
-    // Saved at once, so a crash doesn't lose it
+    // Saved at once, so a crash doesn't lose it. If that fails, the main loop tries again (dirty)
     let saved = match finish::keep(v) {
         Ok(()) => String::new(),
-        Err(e) => format!(" It couldn't be saved yet ({e}); diagwalk tries again when it closes."),
+        Err(e) => {
+            v.dirty = true;
+            format!(" It couldn't be saved yet ({e}); diagwalk tries again shortly, and when it closes.")
+        }
     };
     let at = match place {
         Place::Whole => "the whole diagram".into(),
@@ -381,6 +384,8 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
             }
             let tag = if t.chat { " (from the conversation)" } else if t.deep { " (deep: read the code)" } else { "" };
             let a = match (&t.sent, t.done) {
+                // No answer came: a says why, which isn't an answer
+                _ if t.failed => format!("(failed: {})", t.a.replace('\n', " ")),
                 (_, true) => t.a.replace('\n', " "),
                 (Some(id), false) => format!("(sent to this conversation as {MARK} {id}; waiting for your answer)"),
                 (None, false) => "(waiting for the answer)".into(),
@@ -709,6 +714,27 @@ pub mod tests {
             assert!(r["text"].as_str().unwrap().contains("deleted"), "{r}");
         }
         assert_eq!((views[0].talk.len(), views[1].talk.len(), views[0].talk[1].done), (2, 0, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_question_says_so_and_a_late_answer_still_fills_it() {
+        let dir = tmp("failed");
+        let mut views = [view()];
+        // No folder there, so saving fails
+        views[0].page = dir.join("gone/a.html");
+        // As reopened from the talk file: failed to send, why as its answer, and the id it was sent with
+        let why = "会話に送れなかった：会話が閉じている";
+        views[0].talk.push(Talk { done: true, failed: true, chat: true, sent: Some("0badf00d".into()), a: why.into(), ..Talk::new(Place::Node(1), None, None, "届いた？".into()) });
+        press(&mut views[0], "→");
+        let s = look(&views, 0, false);
+        assert!(s.contains(&format!("  Q (from the conversation): 届いた？\n  A: (failed: {why})\n")), "not shown as its answer\n{s}");
+        let (ok, said) = call(&mut views, "answer", json!({"question": "届いた？", "answer": "届いていた。", "id": "0badf00d"}));
+        assert!(ok && said.contains("couldn't be saved yet"), "{said}");
+        assert!(views[0].dirty, "the main loop tries to save it again");
+        let t = &views[0].talk;
+        assert_eq!((t.len(), t[0].a.as_str(), t[0].done, t[0].failed), (1, "届いていた。", true, false));
+        assert!(look(&views, 0, false).contains("  A: 届いていた。\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
