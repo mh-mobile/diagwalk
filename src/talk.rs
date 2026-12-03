@@ -5,6 +5,8 @@ use crate::svg::Diagram;
 use crate::text::{clean, flat, ja};
 use crate::tr;
 use serde_json::{Value, json};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 /// 一度に待つ答えの数。
 pub const AT_ONCE: usize = 4;
@@ -36,11 +38,21 @@ pub struct Talk {
     pub chat: bool,
     /// 隣の会話に送った文の id。答え（MCP の answer）が来るまでは、待っている
     pub sent: Option<String>,
+    /// Stays the same across saves and windows; the talk file is merged by it
+    pub id: String,
+    /// Was in the talk file when this window last read or wrote it (gone from it since = deleted in another window)
+    pub stored: Cell<bool>,
+    /// No answer came (couldn't ask, couldn't send, stopped before it was done): `a` says why.
+    /// Shown and kept, but never given to an agent as something answered
+    pub failed: bool,
+    /// The place it was saved with, when the diagram no longer has it (redrawn with other ids). Shown under
+    /// the whole diagram meanwhile, and saved back as it was, so a later diagram that has it again finds it
+    pub lost: Option<Value>,
 }
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None, id: new_id(), stored: Cell::new(false), failed: false, lost: None }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -64,12 +76,30 @@ impl Talk {
                 }
                 Piece::Failed(why) => {
                     self.a = flat(&why);
-                    self.done = true;
+                    (self.done, self.failed) = (true, true);
                 }
             }
         }
         if self.done {
             self.asking = None;
+        }
+    }
+
+    /// Why no answer came, when none did.
+    fn cut(&self) -> &'static str {
+        match (self.done, &self.sent) {
+            (true, _) => "",
+            (false, Some(_)) => tr!("（会話に送ったが、答えは来なかった）", " (sent to the conversation; no answer came)"),
+            (false, None) => tr!("（答えの途中で終わった）", " (stopped before the answer was done)"),
+        }
+    }
+
+    /// Quitting: one still waiting is kept as failed, saying how far it got.
+    pub fn stop(&mut self) {
+        self.listen();
+        if !self.done {
+            self.a = format!("{}{}", self.a, self.cut()).trim().to_string();
+            (self.done, self.failed, self.asking) = (true, true, None);
         }
     }
 }
@@ -157,11 +187,34 @@ pub fn before(all: &[Talk], place: Place, parent: Option<(usize, usize)>) -> Str
         }
         list.reverse();
     } else {
-        list = (0..all.len()).filter(|&i| !all[i].gone && all[i].place == place).collect();
+        list = (0..all.len()).filter(|&i| !all[i].gone && !all[i].failed && all[i].place == place).collect();
         list = list.split_off(list.len().saturating_sub(4));
     }
     let (q, a) = tr!(("問：", "答："), ("Q: ", "A: "));
-    list.iter().map(|&i| format!("{q}{}\n{a}{}\n", all[i].q, all[i].a)).collect()
+    // What failed isn't an answer
+    list.iter().filter(|&&i| !all[i].failed).map(|&i| format!("{q}{}\n{a}{}\n", all[i].q, all[i].a)).collect()
+}
+
+/// A line by what it joins and says (its key may change when the diagram is redrawn).
+fn ends(d: &Diagram, n: usize) -> Value {
+    let e = &d.edges[n];
+    json!([d.nodes[e.from].label, d.nodes[e.to].label, e.label])
+}
+
+/// Where a question was asked, when the diagram no longer has that place.
+pub fn was(t: &Talk) -> Option<String> {
+    let at = t.lost.as_ref()?;
+    Some(match &at["name"] {
+        Value::String(s) => s.clone(),
+        Value::Array(e) => format!("{} → {}", e.first()?.as_str()?, e.get(1)?.as_str()?),
+        _ => at["node"].as_str().or(at["edge"].as_str())?.to_string(),
+    })
+}
+
+/// Text from files (the diagram, code, earlier answers) going between tags in a prompt: a closing tag
+/// in it (`</code>`, `</diagram>`…) can't end that part and pass the rest off as instructions.
+pub fn data(s: &str) -> String {
+    s.replace("</", "<\\/")
 }
 
 pub fn name(d: &Diagram, place: Place) -> String {
@@ -178,65 +231,143 @@ pub fn name(d: &Diagram, place: Place) -> String {
 
 /// 問答を Markdown に。枝は引用でつなぐ。
 pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
+    written(d, all, true)
+}
+
+/// Only what was answered (for the summary): no failed questions.
+pub fn answered(d: &Diagram, all: &[Talk]) -> String {
+    written(d, all, false)
+}
+
+fn written(d: &Diagram, all: &[Talk], failed: bool) -> String {
     let mut out = String::new();
-    for place in places(all) {
+    let all_failed = |p: Place| all.iter().filter(|t| !t.gone && t.place == p).all(|t| t.failed);
+    for place in places(all).into_iter().filter(|&p| failed || !all_failed(p)) {
         out += &format!("### {}\n\n", name(d, place));
-        for (i, _) in thread(all, place) {
+        for (i, _) in thread(all, place).into_iter().filter(|&(i, _)| failed || !all[i].failed) {
             let t = &all[i];
             if let Some((p, s)) = t.parent
                 && let Some(quote) = all[p].sentences().get(s) {
                     out += &format!("> {quote}\n\n");
                 }
             let code = t.code.as_ref().map_or(String::new(), |c| if ja() { format!("（{c}）") } else { format!(" ({c})") }) + if t.deep { tr!("（コードを読んで答えた）", " (answered after reading the code)") } else { "" }
-                + if t.chat { tr!("（会話から）", " (from the conversation)") } else { "" };
-            let cut = match (t.done, &t.sent) {
-                (true, _) => "",
-                (false, Some(_)) => tr!("（会話に送ったが、答えは来なかった）", " (sent to the conversation; no answer came)"),
-                (false, None) => tr!("（答えの途中で終わった）", " (stopped before the answer was done)"),
-            };
-            out += &format!("**{}** {}{code}\n\n{}{cut}\n\n", tr!("問", "Q"), t.q, t.a);
+                + if t.chat { tr!("（会話から）", " (from the conversation)") } else { "" }
+                + if t.failed { tr!("（答えは得られなかった）", " (no answer)") } else { "" }
+                + &was(t).map_or(String::new(), |w| if ja() { format!("（元は「{w}」）") } else { format!(" (was on \"{w}\")") });
+            out += &format!("**{}** {}{code}\n\n{}{}\n\n", tr!("問", "Q"), t.q, t.a, t.cut());
         }
     }
     out
 }
 
+/// An id no other item gets, in this window or another (time, pid and a counter).
+fn new_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{nanos:x}-{:x}-{:x}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The id of the n-th saved item. Files from before ids had none: the place in the file stands in,
+/// the same in every window that reads that file.
+fn saved_id(v: &Value, n: usize) -> String {
+    v["id"].as_str().map_or_else(|| format!("old-{n}"), String::from)
+}
+
+/// The parent of the n-th saved item as (id, sentence). Files from before ids point by place in the list.
+fn saved_parent(list: &[Value], n: usize) -> Option<(String, usize)> {
+    let p = list[n]["parent"].as_array()?;
+    let s = p.get(1)?.as_u64()? as usize;
+    match p.first()? {
+        Value::String(id) => Some((id.clone(), s)),
+        k => k.as_u64().map(|k| k as usize).filter(|&k| k < n).map(|k| (saved_id(&list[k], k), s)),
+    }
+}
+
 /// 次に開いたときのために。場所は名前で覚える（番号は、図を直すと変わる）。
 pub fn save(d: &Diagram, all: &[Talk]) -> Value {
-    let kept: Vec<usize> = (0..all.len()).filter(|&i| !all[i].gone && all[i].done).collect();
-    let new = |old: usize| kept.iter().position(|&k| k == old);
-    let list: Vec<Value> = kept
-        .iter()
-        .map(|&i| {
+    let kept = |i: usize| !all[i].gone && all[i].done;
+    let list: Vec<Value> = (0..all.len())
+        .filter(|&i| kept(i))
+        .map(|i| {
             let t = &all[i];
             let place = match t.place {
                 Place::Whole => json!({}),
-                Place::Node(n) => json!({"node": d.nodes[n].id}),
-                Place::Edge(n) => json!({"edge": d.edges[n].key}),
+                // With the names, to find the place again when a redraw changed the ids
+                Place::Node(n) => json!({"node": d.nodes[n].id, "name": d.nodes[n].label}),
+                Place::Edge(n) => json!({"edge": d.edges[n].key, "name": ends(d, n)}),
             };
-            let parent = t.parent.and_then(|(p, s)| Some(json!([new(p)?, s])));
-            json!({"place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "q": t.q, "a": t.a})
+            let parent = t.parent.filter(|p| kept(p.0)).map(|(p, s)| json!([all[p].id, s]));
+            let place = t.lost.clone().unwrap_or(place);
+            json!({"id": t.id, "place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "failed": t.failed, "q": t.q, "a": t.a})
         })
         .collect();
     Value::Array(list)
+}
+
+/// What to write to a talk file that now holds `disk` (another window may have written it since):
+/// its items stay in their order, this window's deletions are taken out (with what grew from them),
+/// this window's items replace theirs and new ones go at the end. An item this window wrote or read
+/// before but the file no longer has was deleted in another window, and isn't put back.
+pub fn merge(d: &Diagram, all: &[Talk], disk: &[Value]) -> Vec<Value> {
+    let mut mine: HashMap<String, Value> = HashMap::new();
+    let mut order = vec![];
+    for v in save(d, all).as_array().into_iter().flatten() {
+        order.push(saved_id(v, 0));
+        mine.insert(saved_id(v, 0), v.clone());
+    }
+    let gone: HashSet<&str> = all.iter().filter(|t| t.gone).map(|t| t.id.as_str()).collect();
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for n in 0..disk.len() {
+        let (id, parent) = (saved_id(&disk[n], n), saved_parent(disk, n));
+        if gone.contains(id.as_str()) || parent.as_ref().is_some_and(|p| dropped.contains(&p.0)) {
+            dropped.insert(id);
+            continue;
+        }
+        let mut v = mine.remove(&id).unwrap_or_else(|| disk[n].clone());
+        // Write the old form in the new one: an id, and the parent by id
+        v["id"] = json!(id);
+        v["parent"] = parent.map_or(Value::Null, |(p, s)| json!([p, s]));
+        out.push(v);
+    }
+    let stored: HashSet<&str> = all.iter().filter(|t| t.stored.get()).map(|t| t.id.as_str()).collect();
+    for id in order {
+        if let Some(v) = mine.remove(&id) {
+            let parent = v["parent"][0].as_str().unwrap_or("");
+            if !stored.contains(id.as_str()) && !dropped.contains(parent) {
+                out.push(v);
+            }
+        }
+    }
+    let written: HashSet<String> = out.iter().enumerate().map(|(n, v)| saved_id(v, n)).collect();
+    for t in all {
+        // A deleted item that comes back (undo) is new again; one skipped above stays known
+        t.stored.set(written.contains(&t.id) || (t.stored.get() && !t.gone));
+    }
+    out
 }
 
 pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
     let list = saved.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let text = |v: &Value| v.as_str().map(clean);
     let mut out: Vec<Talk> = vec![];
-    for v in list {
+    for (n, v) in list.iter().enumerate() {
         let at = &v["place"];
+        // By id, else by name (a redraw may change the ids)
         let place = if let Some(id) = at["node"].as_str() {
-            d.nodes.iter().position(|n| n.id == id).map(Place::Node)
+            d.nodes.iter().position(|n| n.id == id).or_else(|| d.nodes.iter().position(|n| at["name"].as_str() == Some(n.label.as_str()))).map(Place::Node)
         } else if let Some(key) = at["edge"].as_str() {
-            d.edges.iter().position(|e| e.key == key).map(Place::Edge)
+            d.edges.iter().position(|e| e.key == key).or_else(|| (0..d.edges.len()).find(|&e| at["name"] == ends(d, e))).map(Place::Edge)
         } else {
             Some(Place::Whole)
         };
-        // 図から消えた場所の問答は、全体に付ける
-        let parent = v["parent"].as_array().and_then(|p| Some((p.first()?.as_u64()? as usize, p.get(1)?.as_u64()? as usize))).filter(|p| p.0 < out.len());
+        // 図から消えた場所の問答は、全体に付ける（元の場所は覚えておく）
+        let lost = place.is_none().then(|| at.clone());
+        let parent = saved_parent(list, n).and_then(|(id, s)| Some((out.iter().position(|t| t.id == id)?, s)));
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
-        out.push(Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) });
+        let t = Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, failed: v["failed"] == true, lost, id: saved_id(v, n), ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) };
+        t.stored.set(true);
+        out.push(t);
     }
     out
 }
@@ -337,6 +468,60 @@ mod tests {
         let d = three();
         let back = load(&d, &save(&d, std::slice::from_ref(&t)));
         assert!(back[0].deep && markdown(&d, &back).contains("**問** q（コードを読んで答えた）"));
+    }
+
+    #[test]
+    fn a_failure_is_kept_and_shown_but_never_passed_on_as_an_answer() {
+        use crate::ask::{Piece::*, given};
+        let d = three();
+        let mut all = vec![talk(Place::Node(0), None, "前", "前の答え。")];
+        let mut t = Talk::new(Place::Node(0), None, None, "落ちた".into());
+        t.asking = Some(given(vec![Failed("claude が失敗しました".into())]));
+        t.listen();
+        assert!(t.done && t.failed && t.a == "claude が失敗しました");
+        all.push(t);
+        // Quitting while one is still being answered, or waits for the conversation
+        let mut half = Talk::new(Place::Node(0), None, None, "途中".into());
+        half.asking = Some(given(vec![Text("半分".into())]));
+        let mut sent = Talk { chat: true, sent: Some("1".into()), ..Talk::new(Place::Node(0), None, None, "送った".into()) };
+        half.stop();
+        sent.stop();
+        assert_eq!((half.a.as_str(), half.failed, half.asking.is_none()), ("半分（答えの途中で終わった）", true, true));
+        assert_eq!((sent.a.as_str(), sent.failed), ("（会話に送ったが、答えは来なかった）", true));
+        all.extend([half, sent]);
+        // Four failures after it don't push the last answer out
+        all.push(Talk { failed: true, ..talk(Place::Node(0), None, "四つめ", "x") });
+        let up = before(&all, Place::Node(0), None);
+        assert!(up.contains("問：前") && !up.contains("落ちた") && !up.contains("途中") && !up.contains("送った"), "{up}");
+        let up = before(&all, Place::Node(0), Some((1, 0)));
+        assert!(!up.contains("落ちた"), "{up}");
+        let sum = answered(&d, &all);
+        assert!(sum.contains("**問** 前") && !sum.contains("落ちた") && !sum.contains("途中"), "{sum}");
+        assert!(markdown(&d, &all).contains("**問** 落ちた（答えは得られなかった）\n\nclaude が失敗しました\n"), "{}", markdown(&d, &all));
+        // Saved with its mark, and still a failure when read back
+        let back = load(&d, &save(&d, &all));
+        assert_eq!(back.iter().map(|t| (t.q.as_str(), t.failed)).collect::<Vec<_>>(), [("前", false), ("落ちた", true), ("途中", true), ("送った", true), ("四つめ", true)]);
+        assert!(!before(&back, Place::Node(0), None).contains("落ちた"));
+    }
+
+    #[test]
+    fn a_question_keeps_its_place_when_the_diagram_is_redrawn() {
+        use Place::*;
+        let d = three();
+        let saved = save(&d, &[talk(Node(1), None, "箱", "a。"), talk(Edge(1), None, "線", "b。")]);
+        let at = |back: &[Talk]| back.iter().map(|t| (t.place, t.lost.is_some())).collect::<Vec<_>>();
+        // Redrawn with other ids: found again by name
+        let mut renamed = three();
+        (renamed.nodes[1].id, renamed.edges[1].key) = ("b2".into(), "x".into());
+        assert_eq!(at(&load(&renamed, &saved)), [(Node(1), false), (Edge(1), false)]);
+        // No longer in the diagram: under the whole one, saying where it was, and saved back as it was
+        let mut gone = three();
+        (gone.nodes[1].id, gone.nodes[1].label, gone.edges[1].key) = ("z".into(), "Z".into(), "x".into());
+        let back = load(&gone, &saved);
+        assert_eq!(at(&back), [(Whole, true), (Whole, true)]);
+        assert_eq!((was(&back[0]).as_deref(), was(&back[1]).as_deref()), (Some("B"), Some("B → とても長い名前の、箱に入らない箱")));
+        assert!(markdown(&gone, &back).contains("**問** 箱（元は「B」）"), "{}", markdown(&gone, &back));
+        assert_eq!(at(&load(&d, &save(&gone, &back))), [(Node(1), false), (Edge(1), false)]);
     }
 
     #[test]

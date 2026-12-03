@@ -21,8 +21,10 @@ use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture
 use ratatui::crossterm::{cursor, execute, style::Print, terminal};
 use ratatui::layout::Position;
 use std::io::{IsTerminal, Write, stdout};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use text::ja;
@@ -46,7 +48,9 @@ fn help() -> &'static str {
 --repo と --session は、図かフォルダーと一緒に一度渡せば、次からは覚えている。
 
 DIAGWALK_AGENT  会話が分からないときに聞くほう（claude か codex。既定は入っているほう、両方なら claude）
-DIAGWALK_MODEL  質問に答えるモデル（既定は、claude なら sonnet、codex なら codex の既定）
+DIAGWALK_CLAUDE_MODEL  claude が答えるときのモデル（既定は sonnet）
+DIAGWALK_CODEX_MODEL   codex が答えるときのモデル（既定は codex の既定）
+DIAGWALK_MODEL         上の 2 つがないときに、どちらにも使うモデル
 ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~/.agents/skills/archify の bin/archify.mjs）",
         "Read archify diagrams in the terminal, and watch them move.
 
@@ -64,7 +68,9 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
 --repo and --session are remembered once given with diagrams or a folder.
 
 DIAGWALK_AGENT  who answers when there is no conversation (claude or codex; default: the one installed, claude if both)
-DIAGWALK_MODEL  the model that answers (default: sonnet for claude, codex's own default for codex)
+DIAGWALK_CLAUDE_MODEL  the model claude answers with (default: sonnet)
+DIAGWALK_CODEX_MODEL   the model codex answers with (default: codex's own default)
+DIAGWALK_MODEL         used for both when the one above is unset
 ARCHIFY         where archify.mjs is (default: bin/archify.mjs in ~/.claude/skills/archify or ~/.agents/skills/archify)"
     )
 }
@@ -76,26 +82,41 @@ struct Args {
     session: Option<String>,
     print: Option<f64>,
     help: bool,
+    /// What was given but isn't used, and why (said on opening)
+    dropped: Vec<String>,
 }
 
-fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
+/// The arguments as the OS gives them: a path that isn't UTF-8 is still a path.
+fn args(list: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut a = Args::default();
     let mut list = list.peekable();
+    // A flag is never taken as the value of the one before it
+    let not_flag = |s: &OsString| !s.to_string_lossy().starts_with('-');
     while let Some(s) = list.next() {
-        match s.as_str() {
-            "-h" | "--help" => a.help = true,
-            "--repo" => a.repo = Some(list.next().ok_or(tr!("--repo の後に、リポジトリの場所が要る", "--repo needs the repository's path after it"))?.into()),
-            // 置き換わらなかった ${CLAUDE_SESSION_ID} などは、黙って捨てる（なくても開ける）
-            "--session" => a.session = list.next().filter(|s| is_id(s)),
-            "--print" => {
-                let cols = list.peek().and_then(|n| n.parse::<f64>().ok());
+        match s.to_str() {
+            Some("-h" | "--help") => a.help = true,
+            Some("--repo") => a.repo = Some(list.next_if(not_flag).ok_or(tr!("--repo の後に、リポジトリの場所が要る", "--repo needs the repository's path after it"))?.into()),
+            Some("--session") => match list.next_if(not_flag) {
+                Some(id) if id.to_str().is_some_and(is_id) => a.session = id.into_string().ok(),
+                // An unexpanded ${CLAUDE_SESSION_ID} and the like is dropped (it opens without one), and it says so
+                given => a.dropped.push(match given {
+                    Some(v) if ja() => format!("--session の {} は会話の id ではないので、使わない", v.to_string_lossy()),
+                    Some(v) => format!("--session {} isn't a conversation id, so it isn't used", v.to_string_lossy()),
+                    None => tr!("--session の後に会話の id がないので、使わない", "--session has no conversation id after it, so it isn't used").into(),
+                }),
+            },
+            Some("--print") => {
+                let cols = list.peek().and_then(|n| n.to_str()?.parse::<f64>().ok());
                 if cols.is_some() {
                     list.next();
                 }
+                if cols.is_some_and(|c| !c.is_finite()) {
+                    return Err(tr!("--print の桁数は数で", "--print takes a number of columns").into());
+                }
                 a.print = Some(cols.unwrap_or(100.0).clamp(20.0, 1000.0));
             }
-            s if s.starts_with('-') => return Err(if ja() { format!("{s} は分からない") } else { format!("unknown option: {s}") }),
-            s => a.files.push(s.into()),
+            Some(s) if s.starts_with('-') => return Err(if ja() { format!("{s} は分からない") } else { format!("unknown option: {s}") }),
+            _ => a.files.push(s.into()),
         }
     }
     Ok(a)
@@ -130,6 +151,9 @@ fn newest(home: &Path) -> Option<PathBuf> {
 /// そのときは diagwalk が選んだ図なので、渡された --repo と --session は覚えさせない（前に覚えたものを読むだけ）。
 fn choose(a: &mut Args, home: &Path) -> Result<Vec<PathBuf>, String> {
     if a.files.is_empty() {
+        if a.repo.is_some() || a.session.is_some() {
+            a.dropped.push(tr!("図を渡していないので、--repo と --session は使わない（図かフォルダーと一緒に渡す）", "No diagram was given, so --repo and --session aren't used (give them with a diagram or a folder)").into());
+        }
         (a.repo, a.session) = (None, None);
         return newest(home).map(|d| diagrams(&d)).ok_or_else(|| {
             if ja() {
@@ -139,13 +163,25 @@ fn choose(a: &mut Args, home: &Path) -> Result<Vec<PathBuf>, String> {
             }
         });
     }
+    if let Some(r) = a.repo.as_ref().filter(|r| !r.is_dir()) {
+        return Err(if ja() { format!("--repo の {} はフォルダーではない", r.display()) } else { format!("--repo {} isn't a folder", r.display()) });
+    }
     Ok(a.files.iter().flat_map(|f| if f.is_dir() { diagrams(f) } else { vec![f.clone()] }).filter(|f| is_diagram(f)).collect())
+}
+
+/// A memo beside a diagram is written only over nothing or over a memo: never over a file that holds
+/// something else (a diagram passed as `x.repo`, say). like: what the memo holds.
+fn ours(memo: &Path, like: fn(&str) -> bool) -> bool {
+    match std::fs::read(memo) {
+        Ok(b) => std::str::from_utf8(&b).is_ok_and(|s| s.trim().is_empty() || like(s.trim())),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// 図を作った会話の id を、図の隣に覚えておく。渡されなければ、前に覚えたもの。
 fn remember(file: &Path, session: Option<&str>) -> Option<String> {
     let memo = file.with_extension("session");
-    if let Some(s) = session {
+    if let Some(s) = session.filter(|_| ours(&memo, is_id)) {
         let _ = std::fs::write(&memo, s);
     }
     session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()).filter(|s| is_id(s)))
@@ -155,9 +191,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     // 一度渡されたリポジトリを、次からも使う
     let memo = file.with_extension("repo");
     let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
-    if let Some(full) = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir()) {
-        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
-    }
+    let given = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir());
     let repo = repo.or(known.as_deref());
     let mut data = None;
     let mut page = file.to_path_buf();
@@ -171,6 +205,10 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         data = Some(json);
     }
     let mut d = svg::read(&std::fs::read_to_string(&page).map_err(|e| e.to_string())?)?;
+    // Remembered only for a diagram that opened
+    if let Some(full) = given.filter(|_| ours(&memo, |s| s.starts_with('/') && !s.contains('\n'))) {
+        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
+    }
     if let Some(data) = &data {
         svg::add_views(&mut d, data);
     }
@@ -191,17 +229,32 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         v.say = w;
     }
     // 前に聞いたこと
-    if let Some(saved) = std::fs::read_to_string(v.page.with_extension("talk.json")).ok().and_then(|s| serde_json::from_str(&s).ok()) {
-        v.talk = talk::load(&v.d, &saved);
+    match finish::saved(&v.page.with_extension("talk.json")) {
+        Ok(list) => {
+            v.talk = talk::load(&v.d, &serde_json::Value::Array(list));
+            let lost = v.talk.iter().filter(|t| t.lost.is_some()).count();
+            if lost > 0 {
+                tell(&mut v.say, if ja() { format!("前の問答 {lost} 件は、図から消えた箱や線のものなので、全体に付けた（元の場所も覚えている）") } else { format!("{lost} earlier questions were about boxes or lines no longer in the diagram; they are under the whole diagram (their place is kept)") });
+            }
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            tell(&mut v.say, why);
+        }
     }
     Ok(v)
+}
+
+/// Adds a notice to what the screen says, keeping what is already there.
+fn tell(say: &mut String, what: String) {
+    *say = if say.is_empty() { what } else { format!("{say}  {what}") };
 }
 
 fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
-            eprintln!("{why}");
+            let _ = writeln!(std::io::stderr(), "{why}");
             ExitCode::FAILURE
         }
     }
@@ -209,10 +262,10 @@ fn main() -> ExitCode {
 
 fn start() -> Result<(), String> {
     // MCP サーバー：標準出力には JSON-RPC だけ
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::serve().map_err(|e| e.to_string());
     }
-    let mut a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
+    let mut a = args(std::env::args_os().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {
         println!("{}", help());
         return Ok(());
@@ -234,19 +287,21 @@ fn start() -> Result<(), String> {
     if views.is_empty() {
         return Err(bad.join("\n"));
     }
+    // What was said on opening is printed again after quitting (the screen hides what went to stderr)
+    let mut notices: Vec<String> = views.iter().map(|v| v.say.clone()).filter(|s| !s.is_empty()).collect();
     if !bad.is_empty() {
         eprintln!("{}", bad.join("\n"));
-        views[0].say = if ja() { format!("開けなかった図が {} 枚ある（終わると理由が出る）", bad.len()) } else { format!("{} diagrams couldn't be opened (why is shown when you quit)", bad.len()) };
+        notices.extend(bad.iter().cloned());
+        let n = bad.len();
+        tell(&mut views[0].say, if ja() { format!("開けなかった図が {n} 枚ある（終わると理由が出る）") } else { format!("{n} diagrams couldn't be opened (why is shown when you quit)") });
+    }
+    for d in &a.dropped {
+        eprintln!("{d}");
+        notices.push(d.clone());
+        tell(&mut views[0].say, d.clone());
     }
     if let Some(cols) = a.print {
-        let mut out = stdout().lock();
-        for v in &views {
-            let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
-            if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
-                break; // 読み手が先に閉じた
-            }
-        }
-        return Ok(());
+        return print(&views, cols, &mut stdout().lock(), !bad.is_empty());
     }
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
@@ -261,25 +316,60 @@ fn start() -> Result<(), String> {
         }
     };
     let done = run(&mut views, link.as_ref().map(|l| &l.rx));
+    // Try every save; say at the end what couldn't be done
+    let mut failed: Vec<String> = vec![];
     for v in &mut views {
+        // Stop the agents still answering; what was still waiting is kept as failed, with how far it got
         for t in &mut v.talk {
-            t.listen();
-            t.asking = None; // 待っている claude を止める
+            t.stop();
         }
-        finish::keep(v).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") })?;
+        match save(v) {
+            Ok(None) => {}
+            Ok(Some(notice)) => notices.push(notice),
+            Err(e) => failed.push(e),
+        }
     }
-    let draft = done.map_err(|e| if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") })?;
+    let draft = done.unwrap_or_else(|e| {
+        failed.push(if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") });
+        None
+    });
     // 開いて見ただけなら、前のまとめをそのまま残す
-    let new = views.iter().zip(asked_before).any(|(v, n)| v.talk.len() > n || v.talk.iter().any(|t| t.gone));
-    if (new || draft.is_some())
-        && let Some(path) = finish::notes(&views, draft.as_deref()).map_err(|e| if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") })? {
-            let what = match draft {
-                Some(_) => tr!("まとめを書きました", "Wrote the summary"),
-                None => tr!("聞いたことを書きました", "Wrote what you asked"),
-            };
-            println!("{what}{}{}", tr!("：", ": "), path.display());
+    let added = views.iter().zip(&asked_before).any(|(v, &n)| v.talk.len() > n);
+    let new = added || views.iter().any(|v| v.talk.iter().any(|t| t.gone));
+    let mut wrote = None;
+    if new || draft.is_some() {
+        match finish::notes(&views, draft.as_deref(), added) {
+            Ok(Some((path, moved))) => {
+                if let Some(m) = moved {
+                    notices.push(if ja() { format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), m.display()) } else { format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), m.display()) });
+                }
+                wrote = Some(path);
+            }
+            Ok(None) => {}
+            Err(e) => failed.push(if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") }),
         }
-    Ok(())
+    }
+    // The terminal may be gone (closed pane, SIGHUP): never panic on printing
+    let mut err = std::io::stderr();
+    for n in &notices {
+        let _ = writeln!(err, "{n}");
+    }
+    if let Some(path) = wrote {
+        let what = if draft.is_some() { tr!("まとめを書きました", "Wrote the summary") } else { tr!("聞いたことを書きました", "Wrote what you asked") };
+        let _ = writeln!(stdout(), "{what}{}{}", tr!("：", ": "), path.display());
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+}
+
+/// --print: the diagrams as text. Err (so the exit status says so) when some couldn't be opened.
+fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Result<(), String> {
+    for v in views {
+        let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
+        if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
+            break; // 読み手が先に閉じた
+        }
+    }
+    if failed { Err(tr!("開けなかった図がある（理由は上に）", "Some diagrams couldn't be opened (why is above)").into()) } else { Ok(()) }
 }
 
 /// 罫線を全角で出す端末か。
@@ -288,8 +378,58 @@ fn plain() -> bool {
     cursor::position().is_ok_and(|p| p.0 > 1)
 }
 
+/// Saves a view's questions. A talk file that can't be read is moved aside on the first try (Ok(Some) says so),
+/// and the second try writes a new one.
+fn save(v: &View) -> Result<Option<String>, String> {
+    match finish::keep(v) {
+        Ok(()) => Ok(None),
+        Err(first) => finish::keep(v).map(|()| Some(first.to_string())).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") }),
+    }
+}
+
+/// Takes in what came (answers, sends), and saves the questions of a view that changed,
+/// so a closed pane or a crash loses nothing that was already answered.
+fn catch_up(views: &mut [View]) {
+    for v in views.iter_mut() {
+        v.listen();
+        if std::mem::take(&mut v.dirty) {
+            match save(v) {
+                Ok(None) => {}
+                Ok(Some(say)) | Err(say) => v.say = say,
+            }
+        }
+    }
+}
+
+/// Set when the pane is closed (SIGHUP) or diagwalk is told to stop (SIGTERM): it then quits like q.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+/// Quit like q on SIGHUP and SIGTERM (1 and 15 on macOS and Linux): save the questions, put the terminal back.
+fn catch_stop() {
+    // SAFETY: the handler only stores to an atomic, which is allowed in a signal handler
+    unsafe {
+        signal(1, stop);
+        signal(15, stop);
+    }
+}
+
 fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     let mut term = ratatui::try_init()?;
+    // ratatui's panic hook puts the screen back; also stop taking the mouse and pastes
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = reach(false);
+        hook(info);
+    }));
+    catch_stop();
     let plain = plain();
     let done = reach(true).and_then(|()| term.clear()).and_then(|()| show(&mut term, views, plain, asks));
     let _ = reach(false);
@@ -314,9 +454,14 @@ fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Opt
     *term = ratatui::try_init()?;
     reach(true)?;
     term.clear()?;
-    let text = std::fs::read_to_string(&path);
+    let text = read_draft(&path);
     let _ = std::fs::remove_file(&path);
-    Ok(if done.is_ok_and(|s| s.success()) { Some(text::clean(&text?)) } else { None })
+    Ok(text.filter(|_| done.is_ok_and(|s| s.success())))
+}
+
+/// What the editor left. Bytes that aren't UTF-8 are replaced, not refused; None (keep the draft) when it can't be read.
+fn read_draft(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| text::clean(&String::from_utf8_lossy(&b)))
 }
 
 /// 終わったら、確かめたまとめ（あれば）。
@@ -324,7 +469,11 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
     let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
     let (mut at, mut last) = (0, Instant::now());
     let mut finish: Option<Finish> = None;
+    let mut parked: Option<Finish> = None;
     loop {
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
         term.draw(|f| {
             ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut());
@@ -349,11 +498,12 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                         KeyCode::Char('e') if f.done => {
                             let draft = f.draft.clone();
                             if let Some(text) = edit(term, &draft)? {
-                                f.draft = text;
+                                (f.draft, f.edited) = (text, true);
                             }
                         }
                         KeyCode::Char('q') => return Ok(None),
-                        KeyCode::Esc => finish = None,
+                        // The draft waits (with what was edited) until Q again
+                        KeyCode::Esc => parked = finish.take(),
                         KeyCode::Down | KeyCode::Char('j') => f.scroll += 1,
                         KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
                         KeyCode::PageDown | KeyCode::Char(' ') => f.scroll += 10,
@@ -368,8 +518,8 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                     (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => {
                         if views.iter().any(|v| v.waiting() > 0) {
                             views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
-                        } else if views.iter().any(|v| v.talk.iter().any(|t| !t.gone)) {
-                            finish = Some(Finish::start(views));
+                        } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
+                            finish = Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
                         } else {
                             views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
                         }
@@ -396,16 +546,20 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().min(0.1);
         last = now;
-        for v in views.iter_mut() {
-            v.listen();
-        }
-        if let Some(f) = &mut finish {
+        catch_up(views);
+        pass(&mut views[at], finish.as_mut(), dt);
+    }
+}
+
+/// Time passes for what is on the screen: the summary being drafted, else the diagram
+/// (under the summary, a sequence keeps its step).
+fn pass(v: &mut View, finish: Option<&mut Finish>, dt: f64) {
+    match finish {
+        Some(f) => {
             f.listen();
+            f.clock += dt;
         }
-        views[at].tick(dt);
-        if finish.is_some() {
-            views[at].clock += if views[at].play { 0.0 } else { dt }; // 「まとめています…」を動かす
-        }
+        None => v.tick(dt),
     }
 }
 
@@ -425,10 +579,7 @@ fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let by = wheel(kind == MouseEventKind::ScrollUp);
             if v.seen.panel.contains(p) {
-                // 会話は終わりから数えている
-                let by = if v.items().is_empty() { by } else { -by };
-                v.focus = None;
-                v.scroll = v.scroll.saturating_add_signed(by as isize);
+                v.scroll_panel(by as isize);
             } else if let Some(c) = &mut v.code {
                 let most = c.lines.as_ref().map_or(0, |l| l.len().saturating_sub(1));
                 c.top = c.top.saturating_add_signed(by as isize).min(most);
@@ -467,7 +618,7 @@ mod tests {
     use super::*;
 
     fn parse(s: &str) -> Result<Args, String> {
-        args(s.split_whitespace().map(String::from))
+        args(s.split_whitespace().map(OsString::from))
     }
 
     #[test]
@@ -480,6 +631,20 @@ mod tests {
         }
         assert!(parse("").unwrap().files.is_empty());
         assert!(parse("--help").unwrap().help);
+        // A path that isn't UTF-8 is a path, not a crash
+        use std::os::unix::ffi::OsStringExt;
+        let odd = OsString::from_vec(b"a\xff.json".to_vec());
+        assert_eq!(args([odd.clone()].into_iter()).unwrap().files, [PathBuf::from(odd)]);
+        // --session doesn't take the next flag as its id, and says it is dropped
+        let a = parse("--session --repo /r a.json").unwrap();
+        assert_eq!((a.repo, a.session, a.files.len()), (Some("/r".into()), None, 1));
+        assert!(a.dropped[0].contains("会話の id がない"), "{:?}", a.dropped);
+        assert!(parse("--session ${CLAUDE_SESSION_ID} a.json").unwrap().dropped[0].contains("${CLAUDE_SESSION_ID} は会話の id ではない"));
+        // Columns are a number
+        assert!(parse("--repo --print a.json").is_err(), "a flag isn't the repository");
+        for bad in ["--print nan a.json", "--print inf a.json"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         let id = "3001a980-f25f-4182-beda-e82d8010abd5";
         assert_eq!(parse(&format!("a.json --session {id}")).unwrap().session.as_deref(), Some(id));
         for bad in ["--session ${CLAUDE_SESSION_ID}", "--session", "--session ../../x"] {
@@ -553,8 +718,11 @@ mod tests {
         let mut a = Args { repo: Some("/r".into()), session: Some("3001a980-f25f-4182-beda-e82d8010abd5".into()), ..Default::default() };
         assert_eq!(names(choose(&mut a, &home).unwrap()), ["a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json"], "直下の図の JSON がいちばん新しい話題");
         assert_eq!((a.repo, a.session), (None, None), "選んだ図には、渡された --repo と --session を覚えさせない");
+        assert!(a.dropped[0].contains("--repo と --session は使わない"), "and says so");
         let given = ["b-old", "x.json", "x.talk.json", "a-new/", "b-old/a.delivery.json", "b-old/.dot"].map(|f| home.join(f)).to_vec();
-        let opened = names(choose(&mut Args { files: given, repo: Some("/r".into()), ..Default::default() }, &home).unwrap());
+        let opened = names(choose(&mut Args { files: given.clone(), repo: Some(home.clone()), ..Default::default() }, &home).unwrap());
+        let not_a_folder = choose(&mut Args { files: given, repo: Some(home.join("top.json")), ..Default::default() }, &home).unwrap_err();
+        assert!(not_a_folder.contains("フォルダーではない"), "{not_a_folder}");
         assert_eq!(opened, ["b-old/a.json", "b-old/m.json", "b-old/z.json", "x.json", "a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json", "b-old/.dot/d.json"]);
         for gone in ["a-new", "b-old"] {
             std::fs::remove_dir_all(home.join(gone)).unwrap();
@@ -562,6 +730,33 @@ mod tests {
         assert!(none(&mut Args::default()).contains("/diagwalk"), "直下の図と run/ は話題ではない");
         std::fs::remove_dir_all(&home).unwrap();
         assert!(none(&mut Args::default()).contains("/diagwalk"));
+    }
+
+    #[test]
+    fn a_memo_is_written_only_for_a_diagram_that_opened_and_never_over_another_file() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-memo-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("r")).unwrap();
+        let id = "3001a980-f25f-4182-beda-e82d8010abd5";
+        // A diagram that can't be read
+        std::fs::write(dir.join("bad.html"), "not a diagram").unwrap();
+        assert!(load(&dir.join("bad.html"), Some(&dir.join("r")), Some(id)).is_err());
+        assert!(!dir.join("bad.repo").exists());
+        // A diagram whose name is the memo's
+        let html = svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"));
+        for f in ["x.repo", "x.session"] {
+            std::fs::write(dir.join(f), &html).unwrap();
+            load(&dir.join(f), Some(&dir.join("r")), Some(id)).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), html, "{f}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn printing_says_with_its_exit_status_that_a_diagram_failed() {
+        let mut out = vec![];
+        assert!(print(&[view::tests::view()], 80.0, &mut out, false).is_ok());
+        assert!(String::from_utf8(out).unwrap().contains("待ち受け"));
+        assert!(print(&[view::tests::view()], 80.0, &mut vec![], true).is_err());
     }
 
     #[test]
@@ -587,6 +782,82 @@ mod tests {
         let v = load(&choose(&mut Args::default(), &home).unwrap()[0], None, None).unwrap();
         assert_eq!((v.repo, v.conversation.as_deref()), (Some(home.join("t/r")), Some(id)), "覚えたものは、引数なしでも読む");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_answer_is_saved_when_it_comes_and_a_deletion_when_it_is_made() {
+        use crate::ask::{Piece, given};
+        let dir = std::env::temp_dir().join(format!("diagwalk-soon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut views = [view::tests::view()];
+        views[0].page = dir.join("a.html");
+        let mut t = talk::Talk::new(talk::Place::Node(0), None, None, "問".into());
+        t.asking = Some(given(vec![Piece::Text("答え。".into())]));
+        views[0].talk.push(t);
+        catch_up(&mut views);
+        assert!(!dir.join("a.talk.json").exists(), "not while it is still coming");
+        views[0].talk[0].asking = Some(given(vec![Piece::Done]));
+        catch_up(&mut views);
+        assert!(std::fs::read_to_string(dir.join("a.talk.json")).unwrap().contains("答え。"));
+        view::tests::press(&mut views[0], "]txx");
+        assert!(views[0].talk[0].gone);
+        catch_up(&mut views);
+        assert!(!dir.join("a.talk.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sequence_under_the_summary_keeps_its_step() {
+        let mut v = view::tests::serial(3);
+        let mut f = Finish::ready("x");
+        pass(&mut v, Some(&mut f), 5.0);
+        assert_eq!((v.clock, f.clock), (0.0, 5.0));
+        pass(&mut v, None, 0.5);
+        assert_eq!(v.clock, 0.5);
+    }
+
+    #[test]
+    fn a_draft_the_editor_left_in_another_encoding_is_still_read() {
+        let file = std::env::temp_dir().join(format!("diagwalk-draft-test-{}.md", std::process::id()));
+        std::fs::write(&file, b"- \x82\xa0 sjis\n\x1b[31m").unwrap();
+        assert_eq!(read_draft(&file).as_deref(), Some("- \u{fffd}\u{fffd} sjis\n[31m"));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_draft(&file), None, "can't read it: keep the draft");
+    }
+
+    #[test]
+    fn sighup_and_sigterm_ask_to_quit_instead_of_killing() {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        catch_stop();
+        for sig in [1, 15] {
+            STOP.store(false, Ordering::Relaxed);
+            // SAFETY: signals this test process, whose handler only sets STOP
+            assert_eq!(unsafe { kill(std::process::id() as i32, sig) }, 0);
+            for _ in 0..100 {
+                if STOP.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(STOP.load(Ordering::Relaxed), "{sig}");
+        }
+        STOP.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_broken_talk_file_is_moved_aside_on_opening_and_the_user_is_told() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.html");
+        std::fs::write(&file, svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"))).unwrap();
+        std::fs::write(dir.join("x.talk.json"), "[{\"q\": 1").unwrap();
+        let v = load(&file, None, None).unwrap();
+        assert!(v.talk.is_empty() && v.say.contains("x.talk.json.bak"), "{}", v.say);
+        assert_eq!(std::fs::read_to_string(dir.join("x.talk.json.bak")).unwrap(), "[{\"q\": 1");
+        assert!(!dir.join("x.talk.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

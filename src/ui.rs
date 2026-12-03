@@ -43,14 +43,27 @@ fn talk_keys() -> Keys {
     ]
 }
 
-fn finish_keys() -> Keys {
-    vec![
+fn finish_keys(done: bool) -> Keys {
+    let mut list = vec![
         ("enter", tr!("これで終わる", "finish")),
         ("e", tr!("エディタで直す", "edit")),
         ("↑↓", tr!("動かす", "scroll")),
         ("q", tr!("まとめずに終わる", "quit without summary")),
         ("esc", tr!("図へ戻る", "back")),
-    ]
+    ];
+    // Nothing to finish with or edit until the draft is there
+    list.retain(|k| done || !matches!(k.0, "enter" | "e"));
+    list
+}
+
+/// While typing, keys go to the text: only these do something else.
+fn typing_keys(what: char) -> Keys {
+    let mut list = vec![("enter", if what == '/' { tr!("探す", "search") } else { tr!("送る", "send") })];
+    if what != '/' {
+        list.push(("tab", tr!("聞き方を変える", "how to ask")));
+    }
+    list.push(("esc", tr!("やめる", "cancel")));
+    list
 }
 
 fn help_keys() -> Keys {
@@ -94,7 +107,7 @@ fn code_keys() -> Keys {
 /// 罫線を全角で出す端末では、ASCII にする。
 const PLAIN: &[(char, char)] = &[
     ('─', '-'), ('╌', '-'), ('┄', '-'), ('━', '='), ('│', '|'), ('╎', '|'), ('┊', ':'), ('┌', '+'), ('┐', '+'), ('└', '+'), ('┘', '+'), ('╭', '+'), ('╮', '+'), ('╰', '+'), ('╯', '+'),
-    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'),
+    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'), ('┃', '|'), ('↑', '^'), ('↓', 'v'), ('»', '>'),
 ];
 
 fn rgb(c: Rgb) -> Color {
@@ -162,18 +175,20 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     }
     pen.fill(all, style(TEXT, BG));
     let mut list = match () {
-        _ if finish.is_some() => finish_keys(),
+        _ if finish.is_some() => finish_keys(finish.as_ref().is_some_and(|f| f.done)),
+        _ if v.typing.is_some() => typing_keys(v.typing.as_ref().map_or('?', |t| t.0)),
         _ if v.code.is_some() => code_keys(),
         _ if v.focus.is_some() => talk_keys(),
         _ => main_keys(),
     };
     // エージェントが指している間、esc は指される前の所へ戻る
-    if v.pointed.is_some() && finish.is_none() {
+    if v.pointed.is_some() && finish.is_none() && v.typing.is_none() {
         for k in list.iter_mut().filter(|k| k.0 == "esc") {
             k.1 = tr!("元の所へ", "go back");
         }
     }
-    let foot = keys(&list, titles.len() > 1, all.width);
+    // tab is the next diagram only when there are others (while typing, it is how to ask)
+    let foot = keys(&list, titles.len() > 1 || v.typing.is_some(), all.width);
     let body = Rect { x: 0, y: 1, width: all.width, height: all.height - 1 - foot.len() as u16 };
     head(pen, titles, at, all.width);
     for (i, line) in foot.iter().enumerate() {
@@ -186,7 +201,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
         }
     }
     if let Some(f) = finish {
-        return finish_pane(pen, body, f, v.clock);
+        return finish_pane(pen, body, f);
     }
     // 横に余裕があれば、説明は右に。なければ下に
     let side = body.width >= 112;
@@ -236,25 +251,25 @@ fn help_pane(pen: &mut Pen, body: Rect) {
     let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
     let bg = mix(BG, LINE, 0.16);
     pen.fill(r, style(TEXT, bg));
-    pen.write(r.x + 2, r.y + 1, w - 4, tr!("キー（何か押すと閉じる）", "Keys (press any key to close)"), style(MUTE, bg));
+    pen.write(r.x + 2, r.y + 1, w - 4, &trim(tr!("キー（何か押すと閉じる）", "Keys (press any key to close)"), (w - 4) as usize), style(MUTE, bg));
     for (i, (key, what)) in help.iter().enumerate().take(h.saturating_sub(3) as usize) {
         let y = r.y + 3 + i as u16;
         if y < r.bottom() {
-            pen.write(r.x + 2, y, 16, key, style(MARK, bg).add_modifier(Modifier::BOLD));
-            pen.write(r.x + 19, y, w.saturating_sub(21), what, style(TEXT, bg));
+            pen.write(r.x + 2, y, 16, &trim(key, 16), style(MARK, bg).add_modifier(Modifier::BOLD));
+            pen.write(r.x + 19, y, w.saturating_sub(21), &trim(what, w.saturating_sub(21) as usize), style(TEXT, bg));
         }
     }
 }
 
-fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish, clock: f64) {
+fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish) {
     let w = (r.width as usize - 4).min(100);
     let x = r.x + (r.width - w as u16) / 2;
-    let dots = ".".repeat((clock * 2.0) as usize % 4);
+    let dots = ".".repeat((f.clock * 2.0) as usize % 4);
     let title = match f.done {
         true => tr!("分かったこと（確かめて、enter で終わる）", "What you learned (check it, then enter to finish)").into(),
         false => format!("{}{dots}", tr!("問答をまとめています", "Summing up the questions")),
     };
-    pen.write(x, r.y + 1, w as u16, &title, style(MARK, BG).add_modifier(Modifier::BOLD));
+    pen.write(x, r.y + 1, w as u16, &trim(&title, w), style(MARK, BG).add_modifier(Modifier::BOLD));
     let lines: Vec<(String, bool)> = f.draft.lines().flat_map(|l| wrap(l, w).into_iter().map(move |s| (s, l.starts_with('#')))).collect();
     let room = r.height.saturating_sub(4) as usize;
     f.scroll = f.scroll.min(lines.len().saturating_sub(room));
@@ -272,12 +287,13 @@ fn head(pen: &mut Pen, titles: &[String], at: usize, w: u16) {
     let count = if many { format!("{}/{} ", at + 1, titles.len()) } else { String::new() };
     let room = (w as usize).saturating_sub(1 + width(&count));
     let all: usize = titles.iter().map(|t| width(t) + 3).sum();
+    let more = if all <= room { 0 } else { 5 }; // 「 +NN」の分
+    // Even the open diagram's name leaves room for it
     let names: Vec<String> = titles
         .iter()
         .enumerate()
-        .map(|(i, t)| format!(" {} ", trim(t, if i == at { room.saturating_sub(2) } else if all <= room { usize::MAX } else { 16 })))
+        .map(|(i, t)| format!(" {} ", trim(t, if i == at { room.saturating_sub(2 + more) } else if all <= room { usize::MAX } else { 16 })))
         .collect();
-    let more = if all <= room { 0 } else { 5 }; // 「 +NN」の分
     let mut first = at;
     let mut used = width(&names[at]);
     while first > 0 && used + 1 + width(&names[first - 1]) + more <= room {
@@ -445,6 +461,11 @@ fn marks(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32), pin: i32)
             let x = col - x0 + i as i32;
             if x >= 0 && x < map.width as i32 {
                 let p = (map.x + x as u16, map.y + y as u16);
+                // On the right half of a full-width letter, the terminal would draw the letter over the mark: blank it
+                if i == 0 && x > 0
+                    && let Some(c) = pen.buf.cell_mut((p.0 - 1, p.1)).filter(|c| c.symbol().chars().next().is_some_and(|c| wide(c) == 2)) {
+                        c.set_char(' ');
+                    }
                 pen.put(p.0, p.1, ch, st);
                 v.seen.hits.insert(p, owner);
             }
@@ -597,7 +618,9 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         let e = &v.d.edges[n];
         (format!("{} → {}", name(e.from), name(e.to)), e.label.clone())
     };
-    match (&v.mode, v.step()) {
+    // With code open, the panel is about the box whose code it is (as place() is)
+    let (mode, step) = if v.code.is_some() { (&Mode::Near, None) } else { (&v.mode, v.step()) };
+    match (mode, step) {
         (_, Some(n)) => {
             let (who, label) = link(n);
             out.push((format!("{} / {}", n + 1, v.d.edges.len()), Look::Dim));
@@ -605,8 +628,8 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut out, &label, Look::Plain);
             if v.serial && thread.is_empty() {
                 out.push((String::new(), Look::Plain));
-                for i in 0..v.d.edges.len() {
-                    let label = if v.d.edges[i].label.is_empty() { link(i).0 } else { v.d.edges[i].label.clone() };
+                for (i, e) in v.d.edges.iter().enumerate() {
+                    let label = if e.label.is_empty() { link(i).0 } else { e.label.clone() };
                     out.push((format!("{} {:>2} {}", if i == n { '►' } else { ' ' }, i + 1, label), if i == n { Look::Mark } else if i < n { Look::Plain } else { Look::Dim }));
                 }
             }
@@ -655,7 +678,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             }
         }
     }
-    if v.mode != Mode::Play {
+    if *mode != Mode::Play {
         let list = v.d.sources.get(&v.at);
         for (i, s) in list.into_iter().flatten().enumerate() {
             if i == 0 {
@@ -687,6 +710,9 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         if let Some(code) = &t.code {
             add(&mut rows, code, Look::Dim, None);
         }
+        if let Some(w) = talk::was(t) {
+            add(&mut rows, &if ja() { format!("元の場所：{w}（図から消えた）") } else { format!("Asked at: {w} (no longer in the diagram)") }, Look::Dim, None);
+        }
         if t.chat {
             add(&mut rows, tr!("会話から", "from the conversation"), Look::Dim, None);
         }
@@ -697,7 +723,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
-            add(&mut rows, s, Look::Plain, Some((n, i + 1)));
+            add(&mut rows, s, Look::Plain, Some((n, i + 1)).filter(|_| i < v.picks(n)));
         }
     }
     let m = v.mentioned();
@@ -729,7 +755,9 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
             c if c == crate::view::chat() => tr!("enter 隣の会話に送る（会話の中で答え、ここにも付く）  tab ふつうに  esc やめる", "enter send to the conversation (it answers there, and here too)  tab quick  esc cancel"),
             _ => tr!("enter 聞く  tab 深く聞く  esc やめる", "enter ask  tab ask deep  esc cancel"),
         };
-        under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, Look::Dim)));
+        // What was just said (why it wasn't sent) shows in place of the hint until the next key
+        let (hint, look) = if v.say.is_empty() { (hint, Look::Dim) } else { (v.say.as_str(), Look::Mark) };
+        under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, look)));
     } else {
         // エージェントが指している。コードを開いていると上に状態の行がないので、ここにも出す
         if let Some((_, note)) = &v.pointed {
@@ -743,7 +771,12 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         }
     }
     let keep = under.len().min(r.height as usize);
-    let under = &under[under.len() - keep..];
+    let cut = under.len() > keep;
+    let mut under = under.split_off(under.len() - keep);
+    // What is typed can be taller than the panel: its top is cut, and that shows
+    if cut && let Some(first) = under.first_mut() {
+        first.0 = format!("…{}", first.0.chars().skip(1).collect::<String>());
+    }
     let room = (r.height as usize).saturating_sub(keep);
     let all = lines(v, r.width as usize);
     let most = all.len().saturating_sub(room);
@@ -817,7 +850,8 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
         pen.fill(Rect { y, height: 1, ..r }, style(TEXT, bg));
         let number = format!("{:>6} ", i + 1);
         let mut x = r.x + pen.write(r.x, y, 7, &number, style(if on { MARK } else { mix(MUTE, BG, 0.35) }, bg));
-        for (s, color) in code::colors(l) {
+        // A line too long for the pane ends in …
+        for (s, color) in code::colors(&trim(l, r.right().saturating_sub(x) as usize)) {
             let room = r.right().saturating_sub(x);
             x += pen.write(x, y, room, &s, style(color, bg));
         }
@@ -1042,6 +1076,23 @@ mod tests {
     }
 
     #[test]
+    fn page_keys_go_the_right_way_over_questions_too() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let page = |v: &mut View, k: KeyCode| v.key(KeyEvent::new(k, KeyModifiers::NONE));
+        let mut v = view();
+        v.talk.push(said(Place::Whole, None, "問", &(0..80).map(|i| format!("行{i}x\n")).collect::<String>()));
+        assert!(text(&screen(&mut v, 140, 30)).contains("行 79x"), "starts at the end");
+        page(&mut v, KeyCode::PageUp);
+        assert!(!text(&screen(&mut v, 140, 30)).contains("行 79x"), "up, away from the end");
+        page(&mut v, KeyCode::PageDown);
+        assert!(text(&screen(&mut v, 140, 30)).contains("行 79x"), "down, back to it");
+        // Without questions, down is down
+        let mut w = view();
+        page(&mut w, KeyCode::PageDown);
+        assert_eq!(w.scroll, 8);
+    }
+
+    #[test]
     fn the_sentence_chosen_is_always_in_sight() {
         let mut v = view();
         v.talk.push(said(Place::Whole, None, "問", &(0..80).map(|i| format!("文{i}です。")).collect::<String>()));
@@ -1082,6 +1133,18 @@ mod tests {
     }
 
     #[test]
+    fn with_code_open_the_panel_is_about_its_box() {
+        let mut v = view();
+        v.d.sources.insert(1, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        v.talk.push(said(Place::Edge(0), None, "線の問", "線の答え。"));
+        v.talk.push(said(Place::Node(1), None, "箱の問", "箱の答え。"));
+        press(&mut v, "no");
+        v.code.as_mut().unwrap().lines = Ok(vec!["x".into(); 9]);
+        let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
+        assert!(s.contains("?箱の問") && !s.contains("線の問") && !s.contains("1/3") && s.contains("►b.rs:3"), "{s}");
+    }
+
+    #[test]
     fn where_the_agent_pointed_is_on_the_screen() {
         let mut v = view();
         v.d.sources.insert(1, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
@@ -1118,6 +1181,107 @@ mod tests {
             assert!(s.contains(part), "{part}\n{s}");
         }
         assert!(!s.contains("考えています"), "{s}");
+    }
+
+    fn footer(b: &Buffer) -> String {
+        text(b).lines().last().unwrap().replace(' ', "")
+    }
+
+    #[test]
+    fn the_keys_below_are_the_ones_that_work_now() {
+        let one = |v: &mut View| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 120, 30));
+            draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, v, None);
+            buf
+        };
+        let mut v = view();
+        press(&mut v, "?");
+        let f = footer(&one(&mut v));
+        assert!(f.contains("enter送る") && f.contains("tab聞き方を変える") && f.contains("escやめる") && !f.contains("次の質問"), "{f}");
+        press(&mut v, "\x1b/");
+        let f = footer(&one(&mut v));
+        assert!(f.contains("enter探す") && !f.contains("tab"), "{f}");
+        // The summary: enter and e only once the draft is there
+        let mut f = Finish::ready("x");
+        f.done = false;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 30));
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
+        let keys = footer(&buf);
+        assert!(!keys.contains("これで終わる") && !keys.contains("エディタ") && keys.contains("まとめずに終わる"), "{keys}");
+    }
+
+    #[test]
+    fn a_mark_on_the_right_half_of_a_full_width_letter_keeps_its_question_mark() {
+        use crate::svg::tests::{page, wire};
+        // One-row boxes: the mark goes on the row of the name
+        let bar = |id: &str, x: i32, label: &str| format!(r#"<g data-node-id="{id}" data-node-label="{label}" data-node-kind="backend"><rect x="{x}" y="40" width="161" height="14" class="c-backend"/><text data-node-label="" x="{}" y="47" text-anchor="middle">{label}</text></g>"#, x + 80);
+        let d = crate::svg::read(&page(900, 300, &(wire("ab", "a", "b", "200,70;600,70", "x") + &bar("a", 40, "あいうえおかきくけこさしすせそ") + &bar("b", 600, "たちつてとなにぬねの")))).unwrap();
+        let mut v = View::new(d, "/x.html".into(), None);
+        v.talk.extend([said(Place::Node(0), None, "q", "a。"), said(Place::Node(1), None, "q", "a。")]);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 170, 50));
+        for _ in 0..4 {
+            draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
+            v.tick(0.5);
+        }
+        whole(&buf);
+        assert!(text(&buf).matches("?1").count() == 2, "{}", text(&buf));
+    }
+
+    #[test]
+    fn what_doesnt_fit_ends_in_an_ellipsis() {
+        // The key help
+        let mut v = view();
+        press(&mut v, "h");
+        let s = text(&screen(&mut v, 50, 30));
+        assert!(s.lines().any(|l| l.contains("い ま 見 て い る") && l.contains('…')), "{s}");
+        // A line of code
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: String::new() }]);
+        v.code = Some(CodeView { source: 0, lines: Ok(vec![format!("{}終わり", "x".repeat(300))]), line: 1, top: 0, g: false });
+        let s = text(&screen(&mut v, 120, 30));
+        assert!(s.lines().any(|l| l.contains("     1 xxx") && l.contains('…')), "{s}");
+        // A question taller than the panel
+        let mut v = view();
+        press(&mut v, "?");
+        v.paste(&"長い質問".repeat(60));
+        let b = screen(&mut v, 80, 24);
+        let (x, y) = (v.seen.panel.x + 2, v.seen.panel.y + 1);
+        assert_eq!(b[(x, y)].symbol(), "…", "{}", text(&b));
+        // The summary's title in a narrow pane
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 10));
+        finish_pane(&mut Pen { buf: &mut buf, plain: false }, Rect::new(0, 0, 30, 10), &mut Finish::ready("x"));
+        assert!(text(&buf).lines().nth(1).unwrap().contains('…'), "{}", text(&buf));
+        // A long name of the open diagram leaves room for how many more there are
+        let titles = vec!["とても長い図の名前".repeat(6), "二枚目".into(), "三枚目".into()];
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 35));
+        draw(&mut Pen { buf: &mut buf, plain: false }, &titles, 0, &mut view(), None);
+        assert!(text(&buf).lines().next().unwrap().contains("+2"), "{}", text(&buf));
+    }
+
+    #[test]
+    fn plain_terminals_get_no_arrows_or_heavy_bars_either() {
+        let mut v = serial(6);
+        // An activation bar on a lifeline
+        v.d.bars.push([150.0, 100.0, 10.0, 200.0]);
+        press(&mut v, "↓↓");
+        v.talk.push(said(Place::Edge(2), None, "問", "答え。"));
+        press(&mut v, "t");
+        let draw_in = |v: &mut View, plain: bool| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 140, 40));
+            draw(&mut Pen { buf: &mut buf, plain }, &["x".into()], 0, v, None);
+            text(&buf)
+        };
+        let fancy = draw_in(&mut v, false);
+        assert!(['┃', '↑', '↓'].iter().all(|&c| fancy.contains(c)), "{fancy}");
+        let plain = draw_in(&mut v, true);
+        assert!(!plain.contains(['┃', '↑', '↓', '»']), "{plain}");
+        // » is the deep mark in English
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        let mut pen = Pen { buf: &mut buf, plain: true };
+        for (x, c) in "┃↑↓»".chars().enumerate() {
+            pen.put(x as u16, 0, c, Style::default());
+        }
+        assert_eq!(text(&buf), "|^v>\n");
     }
 
     #[test]
