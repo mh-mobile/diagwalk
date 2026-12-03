@@ -524,10 +524,11 @@ fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Opt
     restore();
     // Passed to the shell so settings like "code --wait" work too. The path goes as an argument, not interpreted
     let done = std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "diagwalk"]).arg(&path).status();
-    enter()?;
-    term.clear()?;
+    // Before the screen is taken back: that fails once the pane is closed, and the file would be left behind
     let text = read_draft(&path);
     let _ = std::fs::remove_file(&path);
+    enter()?;
+    term.clear()?;
     Ok(text.filter(|_| done.is_ok_and(|s| s.success())))
 }
 
