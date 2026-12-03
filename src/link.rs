@@ -12,9 +12,11 @@ use crate::chat::MARK;
 use crate::view::{Mode, Target, View, chat, deep};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -23,32 +25,46 @@ pub struct Ask {
     pub req: Value,
     pub reply: Sender<Value>,
     at: Instant,
+    /// QUEUED, then TAKEN by the one doing it or GIVEN_UP by the thread, whichever comes first
+    state: Arc<AtomicU8>,
 }
+
+const QUEUED: u8 = 0;
+const TAKEN: u8 = 1;
+const GIVEN_UP: u8 = 2;
 
 /// 本体の返事を待つ長さ。
 pub const WAIT: Duration = Duration::from_secs(3);
 
 impl Ask {
-    /// 糸が「手を離せない」と返す（その 0.5 秒前）までに、残っている時間。
-    pub fn left(&self) -> Duration {
-        (WAIT - Duration::from_millis(500)).saturating_sub(self.at.elapsed())
+    /// When whoever does the ask must be done with it, so the reply still arrives before the window sending it gives up.
+    pub fn end(&self) -> Instant {
+        self.at + WAIT - Duration::from_millis(500)
     }
 
-    /// 糸がもう「手を離せない」と返した（返しかけている）頼み。遅れて効かせると、エージェントのやり直しと二重になる
+    /// Call once, right before doing the ask: it claims it. True when the thread already told the agent diagwalk was busy;
+    /// then it must not be done (done late, it would double the agent's retry). Once claimed, the thread waits for the reply
+    /// instead of saying busy.
     pub fn late(&self) -> bool {
-        self.left().is_zero()
+        self.state.compare_exchange(QUEUED, TAKEN, Ordering::SeqCst, Ordering::SeqCst) == Err(GIVEN_UP)
     }
 }
 
 /// 待っている口。なくなるとき（終わる、落ちて巻き戻る）に、ソケットを消す。
 pub struct Link {
     sock: PathBuf,
+    stop: Arc<AtomicBool>,
     pub rx: Receiver<Ask>,
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        // Wake the accept loop so it ends: the listener closes and the threads serving it let go
+        // (a relay closed while its MCP server goes on, e.g. for a second Codex thread, held them until exit)
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = UnixStream::connect(&self.sock);
         let _ = std::fs::remove_file(&self.sock);
+        let _ = std::fs::remove_file(self.sock.with_extension("key")); // a keyed link's key (none for a window)
     }
 }
 
@@ -59,37 +75,78 @@ pub fn dir() -> PathBuf {
 
 /// run の中に <pid>.sock を作って待つ。run には本人しか入れない（0700）。
 pub fn open(run: &Path, hello: Value) -> std::io::Result<Link> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(run)?;
-    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700))?;
-    listen(run.join(format!("{}.sock", std::process::id())), hello)
+    listen(sock_in(run)?, hello, None)
 }
 
-pub fn listen(sock: PathBuf, hello: Value) -> std::io::Result<Link> {
+/// Like open, and every request (hello too) must carry the key ("key"). The key is written first, to <pid>.key (0600)
+/// beside the socket, where only the owner (the window) can read it.
+pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
+    let sock = sock_in(run)?;
+    let path = sock.with_extension("key");
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let _ = std::fs::remove_file(&path); // left by an earlier process with the same pid
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(key.as_bytes())?;
+    listen(sock, hello, Some(key)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&path); // no socket, no key left behind
+    })
+}
+
+/// The key a keyed socket wants (from its .key file), if it has one.
+pub fn key_of(sock: &Path) -> Option<String> {
+    std::fs::read_to_string(sock.with_extension("key")).ok()
+}
+
+fn sock_in(run: &Path) -> std::io::Result<PathBuf> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(run)?;
+    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700))?;
+    Ok(run.join(format!("{}.sock", std::process::id())))
+}
+
+pub fn listen(sock: PathBuf, hello: Value, key: Option<String>) -> std::io::Result<Link> {
     let _ = std::fs::remove_file(&sock); // 同じ pid で前に落ちた窓のもの
     let listener = UnixListener::bind(&sock)?;
     let (tx, rx) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     // つなぎごとに糸を立てる。返事を待っている頼みがあっても、hello はすぐ返す
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
-            let (hello, tx) = (hello.clone(), tx.clone());
-            std::thread::spawn(move || serve(s, &hello, &tx));
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            let (hello, key, tx) = (hello.clone(), key.clone(), tx.clone());
+            std::thread::spawn(move || serve(s, &hello, key.as_deref(), &tx));
         }
     });
-    Ok(Link { sock, rx })
+    Ok(Link { sock, stop, rx })
 }
 
-fn serve(s: UnixStream, hello: &Value, tx: &Sender<Ask>) -> std::io::Result<()> {
+fn serve(s: UnixStream, hello: &Value, key: Option<&str>, tx: &Sender<Ask>) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut out = s.try_clone()?;
     for line in BufReader::new(s.take(1 << 20)).lines() {
         let req: Value = serde_json::from_str(&line?).unwrap_or_default();
-        let reply = if req["tool"] == "hello" {
+        let reply = if key.is_some_and(|k| req["key"] != k) {
+            no(tr!("中継の鍵が合わない", "the relay's key doesn't match"))
+        } else if req["tool"] == "hello" {
             hello.clone()
         } else {
             let (back, answer) = channel();
-            match tx.send(Ask { req, reply: back, at: Instant::now() }) {
-                // 本体がエディタを開いている間（Q のあとの e）は、返せない
-                Ok(()) => answer.recv_timeout(WAIT).unwrap_or_else(|_| no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))),
+            let state = Arc::new(AtomicU8::new(QUEUED));
+            match tx.send(Ask { req, reply: back, at: Instant::now(), state: state.clone() }) {
+                Ok(()) => match answer.recv_timeout(WAIT) {
+                    Ok(r) => r,
+                    // 本体がエディタを開いている間（Q のあとの e）は、返せない. Given up for good: it won't be done later
+                    Err(_) if state.compare_exchange(QUEUED, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_ok() => {
+                        no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))
+                    }
+                    // Taken in time and being done: wait for what came of it (a window sending to a relay waits WAIT + 2 s)
+                    Err(_) => answer.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| {
+                        json!({"ok": false, "maybe": true, "text": tr!("diagwalk が時間内に答えなかった。行われたかもしれない", "diagwalk didn't answer in time; it may have been done")})
+                    }),
+                },
                 Err(_) => no(tr!("diagwalk は終わるところ", "diagwalk is closing")),
             }
         };
@@ -126,7 +183,7 @@ pub fn answer(views: &mut [View], at: usize, summing: bool, req: &Value) -> Valu
                 Err(why) => no(why),
             }
         }
-        "answer" => keep(&mut views[at], args),
+        "answer" => keep(views, at, args),
         other => no(format!("unknown tool: {other}")),
     }
 }
@@ -186,30 +243,38 @@ fn target(v: &View, args: &Value) -> Result<Target, String> {
 
 /// 会話の答えを、場所に付けて残す。? で聞いた問答と同じ形で、会話から来た印を付ける。
 /// 画面から会話へ送った問いがあれば（id か、待っている同じ場所の同じ問い）、それに入れる。同じ id で二度来たら、置き換える。
-fn keep(v: &mut View, args: &Value) -> Value {
+/// The id is looked up in every tab (the user may have moved to another one since asking).
+fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     let (q, a) = (flat(args["question"].as_str().unwrap_or("")), clean(args["answer"].as_str().unwrap_or("")).replace('`', "").trim().to_string());
     if q.is_empty() || a.is_empty() {
         return no("Both question and answer are needed.");
     }
     let waiting = |t: &Talk| !t.gone && !t.done && t.sent.is_some();
     let id = args["id"].as_str().filter(|s| !s.is_empty());
-    let n = match v.talk.iter().position(|t| !t.gone && t.sent.is_some() && t.sent.as_deref() == id) {
+    let sent = id.and_then(|id| views.iter().enumerate().find_map(|(i, v)| v.talk.iter().position(|t| t.sent.as_deref() == Some(id)).map(|n| (i, n))));
+    let (i, n) = match sent {
+        // Deleted: attach nothing, and keep the agent from retrying without id (that would land on the current place)
+        Some((i, n)) if views[i].talk[n].gone => {
+            return ok("Not attached: the user deleted that question in diagwalk. Don't call answer for it again (not even without id); the answer in the conversation is enough.".into());
+        }
         // id で分かれば、場所は送ったときの所（box や line が違っていても）
-        Some(n) => n,
+        Some(found) => found,
         None => {
+            let v = &mut views[at];
             let place = match place(v, args) {
                 Ok(p) => p,
                 Err(why) => return no(why),
             };
             match v.talk.iter().position(|t| waiting(t) && t.place == place && flat(&t.q) == q) {
-                Some(n) => n,
+                Some(n) => (at, n),
                 None => {
                     v.talk.push(Talk { chat: true, ..Talk::new(place, None, None, q) });
-                    v.talk.len() - 1
+                    (at, v.talk.len() - 1)
                 }
             }
         }
     };
+    let v = &mut views[i];
     let t = &mut v.talk[n];
     (t.a, t.done) = (a, true);
     let place = t.place;
@@ -434,14 +499,36 @@ pub mod tests {
     #[test]
     fn what_the_window_was_too_busy_for_is_not_done_later() {
         let dir = tmp("late");
-        let link = listen(dir.join("1.sock"), json!({})).unwrap();
-        let s = UnixStream::connect(dir.join("1.sock")).unwrap();
-        writeln!(&s, "{}", json!({"tool": "answer", "args": {"question": "q", "answer": "a"}})).unwrap();
-        let mut line = String::new();
-        BufReader::new(&s).read_line(&mut line).unwrap();
-        assert!(line.contains("手を離せない"), "{line}");
+        let link = listen(dir.join("1.sock"), json!({}), None).unwrap();
+        let ask = |q: &str| {
+            let (sock, req) = (dir.join("1.sock"), json!({"tool": "answer", "args": {"question": q, "answer": "a"}}));
+            std::thread::spawn(move || crate::mcp::send(&sock, &req, Duration::from_secs(10)).unwrap()["text"].as_str().unwrap().to_string())
+        };
+        let (idle, slow) = (ask("idle"), ask("slow"));
+        let mut asks: Vec<Ask> = (0..2).map(|_| link.rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+        asks.sort_by_key(|a| a.req["args"]["question"] == "slow");
+        // "slow" is taken just before the thread would give up, and takes a while: its real answer comes back, not "busy"
+        std::thread::sleep(WAIT - Duration::from_millis(300));
+        assert!(!asks[1].late());
+        std::thread::sleep(Duration::from_millis(600));
+        asks[1].reply.send(ok("done".into())).unwrap();
+        assert_eq!(slow.join().unwrap(), "done");
+        assert!(idle.join().unwrap().contains("手を離せない"));
         // 本体が戻ってきても、もう効かせない（エージェントがやり直すと二重になる）
-        assert!(link.rx.try_recv().unwrap().late());
+        assert!(asks[0].late());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_link_lets_go_of_its_listener() {
+        let dir = tmp("close");
+        let link = listen(dir.join("1.sock"), json!({}), None).unwrap();
+        // a second name for the same socket: it still connects as long as anyone listens
+        std::fs::hard_link(dir.join("1.sock"), dir.join("2.sock")).unwrap();
+        drop(UnixStream::connect(dir.join("2.sock")).unwrap());
+        drop(link);
+        assert!(!dir.join("1.sock").exists());
+        dead(&dir.join("2.sock"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -536,7 +623,7 @@ pub mod tests {
         let mut views = [view()];
         views[0].page = dir.join("a.html");
         (views[0].conversation, views[0].relays) = (Some("s1".into()), relays.clone());
-        let relay = listen(relays.join("1.sock"), json!({"session": "s1"})).unwrap();
+        let relay = listen(relays.join("1.sock"), json!({"session": "s1"}), None).unwrap();
         press(&mut views[0], "→");
         ask_chat(&mut views[0], "なぜ？\n");
         assert!(views[0].typing.is_none() && views[0].say.contains("隣の会話に送った"), "{}", views[0].say);
@@ -584,6 +671,38 @@ pub mod tests {
         drop(relay);
         press(&mut views[0], "?\t\t");
         assert_eq!(views[0].typing.as_ref().unwrap().0, '?');
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_finds_its_question_in_any_tab_and_a_deleted_one_takes_nothing() {
+        let dir = tmp("tabs");
+        let relays = dir.join("relay");
+        std::fs::create_dir_all(&relays).unwrap();
+        let mut views = [view(), view()];
+        for (v, name) in views.iter_mut().zip(["a", "b"]) {
+            (v.conversation, v.relays, v.page) = (Some("s1".into()), relays.clone(), dir.join(format!("{name}.html")));
+        }
+        let relay = listen(relays.join("1.sock"), json!({"session": "s1"}), None).unwrap();
+        press(&mut views[0], "→");
+        for q in ["なぜ？\n", "消す\n"] {
+            ask_chat(&mut views[0], q);
+            told(&relay).reply.send(json!({"ok": true})).unwrap();
+        }
+        let ids: Vec<String> = views[0].talk.iter().map(|t| t.sent.clone().unwrap()).collect();
+        // the user has moved to the second tab (at = 1) when the answer comes
+        let r = answer(&mut views, 1, false, &json!({"tool": "answer", "args": {"question": "なぜ？", "answer": "B が待つから。", "box": "b", "id": ids[0]}}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(views[1].talk.is_empty(), "nothing lands on the tab the user is looking at");
+        assert_eq!((views[0].talk[0].a.as_str(), views[0].talk[0].done), ("B が待つから。", true));
+        assert!(dir.join("a.talk.json").exists() && !dir.join("b.talk.json").exists());
+        // the user deleted the second question: its answer attaches nowhere
+        talk::remove(&mut views[0].talk, 1);
+        for at in [0, 1] {
+            let r = answer(&mut views, at, false, &json!({"tool": "answer", "args": {"question": "消す", "answer": "x", "id": ids[1]}}));
+            assert!(r["text"].as_str().unwrap().contains("deleted"), "{r}");
+        }
+        assert_eq!((views[0].talk.len(), views[1].talk.len(), views[0].talk[1].done), (2, 0, false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

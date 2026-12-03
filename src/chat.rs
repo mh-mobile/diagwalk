@@ -16,9 +16,10 @@ use crate::mcp;
 use crate::text::clean;
 use crate::tr;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -68,7 +69,7 @@ pub fn id() -> String {
 pub fn send(sock: PathBuf, session: String, text: String) -> Receiver<Sent> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let _ = tx.send(post(&sock, &json!({"tool": "tell", "session": session, "text": text})));
+        let _ = tx.send(post(&sock, &json!({"tool": "tell", "session": session, "text": text, "key": link::key_of(&sock)})));
     });
     rx
 }
@@ -80,17 +81,15 @@ fn post(sock: &Path, req: &Value) -> Sent {
         Err(e) => return Sent::No(e.to_string()),
     };
     // つないだあとの失敗は、口が受け取ったあとかもしれない。口は WAIT までに返すので、それより長く待つ
-    let mut line = String::new();
-    let got = s.set_read_timeout(Some(WAIT + Duration::from_secs(2))).and_then(|()| writeln!(&s, "{req}")).and_then(|()| BufReader::new(&s).read_line(&mut line));
-    match (got, serde_json::from_str::<Value>(&line)) {
-        (Ok(_), Ok(r)) if r["ok"] == true => Sent::Yes,
-        (Ok(_), Ok(r)) => {
+    match mcp::exchange(&s, req, WAIT + Duration::from_secs(2)) {
+        Ok(r) if r["ok"] == true => Sent::Yes,
+        Ok(r) => {
             let why = r["text"].as_str().unwrap_or_default().to_string();
             if r["maybe"] == true { Sent::Maybe(why) } else { Sent::No(why) }
         }
-        (Ok(_), Err(_)) => Sent::Maybe(tr!("中継が返事をせずに閉じた", "the relay closed without replying").into()),
-        (Err(e), _) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Sent::Maybe(tr!("中継から返事が来ない", "no reply from the relay").into()),
-        (Err(e), _) => Sent::Maybe(e.to_string()),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Sent::Maybe(tr!("中継が返事をせずに閉じた", "the relay closed without replying").into()),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Sent::Maybe(tr!("中継から返事が来ない", "no reply from the relay").into()),
+        Err(e) => Sent::Maybe(e.to_string()),
     }
 }
 
@@ -106,13 +105,19 @@ pub enum To {
 
 /// 中継の口を開く。session は、この MCP サーバーを起こした会話の id。
 /// 返した Link がなくなると（標準入力が閉じて MCP サーバーが終わると）、口も消える。
+/// It is keyed: a request (hello too) must carry the key from relay/<pid>.key (0600), so only who can read that file
+/// (the user's windows) can put text into the conversation or learn its id.
 pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
-    let mut link = link::open(&run.join("relay"), json!({"session": session}))?;
+    let mut link = link::open_keyed(&run.join("relay"), json!({"session": session}))?;
     let asks = std::mem::replace(&mut link.rx, channel().1);
     // 頼みは 1 つずつ。どれも、窓が「手を離せない」と受け取る前に返し終える
     std::thread::spawn(move || {
         for ask in asks {
-            let _ = ask.reply.send(tell(&to, &session, &ask.req, ask.left()).json());
+            // The window was already told it couldn't be sent: don't send it now
+            if ask.late() {
+                continue;
+            }
+            let _ = ask.reply.send(tell(&to, &session, &ask.req, ask.end()).json());
         }
     });
     Ok(link)
@@ -123,13 +128,21 @@ pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
 pub fn queue(codex: &str, thread: &str, text: &str) -> Command {
     let mut cmd = Command::new(codex);
     cmd.args(["queue", &format!("--thread={thread}"), "--message", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // Its own process group, so what it starts is stopped with it on the deadline
+    cmd.process_group(0);
     cmd
 }
 
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 /// 中継の頼みは tell だけ。文は [diagwalk] で始まるものだけ、端末を動かす字を落とし、長さを切って、この会話へ。
-/// left は、窓が「手を離せない」と受け取るまでの残り。それまでに終える。足りなければ送らない（あとで届くと、やり直しと二重になる）。
-pub fn tell(to: &To, session: &str, req: &Value, left: Duration) -> Sent {
+/// end is when it must be done, so the reply reaches the window in time. Not sent when too little is left, checked right
+/// before sending (sent after the window gave up, it would double the user's retry).
+pub fn tell(to: &To, session: &str, req: &Value, end: Instant) -> Sent {
     let no = |why: &str| Sent::No(why.into());
+    let left = || end.saturating_duration_since(Instant::now());
     if req["tool"] != "tell" {
         return no("only hello and tell");
     }
@@ -141,26 +154,28 @@ pub fn tell(to: &To, session: &str, req: &Value, left: Duration) -> Sent {
     if req["session"] != session {
         return no(tr!("送り先の口は、もう別の会話のもの", "that relay now belongs to another conversation"));
     }
-    if left < SOON {
-        return no(tr!("間に合わないので、送らなかった", "not sent: too late"));
+    let late = || no(tr!("間に合わないので、送らなかった", "not sent: too late"));
+    if left() < SOON {
+        return late();
     }
     let text: String = text.chars().take(MOST).collect();
     match to {
         To::Inbox(inbox, token) => match UnixStream::connect(inbox) {
             Err(e) => Sent::No(format!("{}{e}", tr!("会話の受信箱に入れられない：", "can't reach the conversation's inbox: "))),
-            Ok(mut s) => match s.set_write_timeout(Some(left)).and_then(|()| s.write_all(envelope(session, token.as_deref(), &text).as_bytes())).and_then(|()| s.flush()) {
+            Ok(_) if left() < SOON => late(),
+            Ok(mut s) => match s.set_write_timeout(Some(left())).and_then(|()| s.write_all(envelope(session, token.as_deref(), &text).as_bytes())).and_then(|()| s.flush()) {
                 Ok(()) => Sent::Yes,
                 // 書きかけで止まった。読まれたかもしれない
                 Err(e) => Sent::Maybe(format!("{}{e}", tr!("会話の受信箱に書き切れない：", "couldn't finish writing to the conversation's inbox: "))),
             },
         },
-        To::Codex(codex) => until(queue(codex, session, &text), left),
+        To::Codex(codex) => until(queue(codex, session, &text), end),
     }
 }
 
-/// 走らせて、left まで待つ。終わらなければ止めて、届いたか分からないと返す。
+/// 走らせて、end まで待つ。終わらなければ止めて、届いたか分からないと返す。
 /// 標準エラーは別の糸で読む（孫が持ったままでも、待ち続けない）。
-fn until(mut cmd: Command, left: Duration) -> Sent {
+fn until(mut cmd: Command, end: Instant) -> Sent {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Sent::No(format!("{}: {e}", cmd.get_program().to_string_lossy())),
@@ -172,7 +187,6 @@ fn until(mut cmd: Command, left: Duration) -> Sent {
         let _ = pipe.read_to_end(&mut b);
         let _ = tx.send(b);
     });
-    let end = Instant::now() + left;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Sent::Yes,
@@ -184,7 +198,8 @@ fn until(mut cmd: Command, left: Duration) -> Sent {
             }
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
             _ => {
-                let _ = child.kill();
+                // SAFETY: kill(2) only sends a signal. The child leads its group and isn't reaped yet, so -pid is still ours
+                unsafe { kill(-(child.id() as i32), 9) };
                 let _ = child.wait();
                 return Sent::Maybe(tr!("codex queue が間に合わなかった", "codex queue didn't finish in time").into());
             }
@@ -193,6 +208,12 @@ fn until(mut cmd: Command, left: Duration) -> Sent {
 }
 
 /// Claude Code の受信箱へ書く行。token があれば先に auth の行。あとから来た文として、いまの番が終わってから読ませる（later）。
+///
+/// session_id is the CLAUDE_CODE_SESSION_ID the MCP server started with. Read from the Claude Code 2.1.335 binary, not
+/// tried with a running one: the inbox drops a line whose session_id isn't the current session ("[uds-messaging] Dropping
+/// ... session_id mismatch"), and /clear gives the conversation a new session id. So unless /clear restarts the MCP server
+/// (unverified), a question relayed after /clear is dropped silently while the window shows it as sent. Leaving
+/// session_id out isn't clearly better: in some modes the inbox socket's path is derived from the session too.
 pub fn envelope(session: &str, token: Option<&str>, text: &str) -> String {
     let auth = token.map_or(String::new(), |t| format!("{}\n", json!({"type": "auth", "token": t})));
     format!("{auth}{}\n", json!({"type": "user", "priority": "later", "session_id": session, "message": {"role": "user", "content": text}}))
@@ -201,12 +222,15 @@ pub fn envelope(session: &str, token: Option<&str>, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use crate::link::tests::{dead, tmp};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    /// 急がない頼みの残り。
-    const PLENTY: Duration = Duration::from_secs(2);
+    /// An end that leaves plenty of time.
+    fn plenty() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
 
     /// 受信箱の代わり。届いた行を返す。
     fn inbox(sock: &Path) -> std::thread::JoinHandle<Vec<String>> {
@@ -239,7 +263,7 @@ mod tests {
         let sock = dir.join("in.sock");
         let got = inbox(&sock);
         let long = format!("{MARK} ab\u{1b}[31m\u{202e}c\n{}", "あ".repeat(MOST * 2));
-        let r = tell(&To::Inbox(sock, Some("tok".into())), "own", &json!({"tool": "tell", "text": long, "session": "own", "inbox": "/elsewhere"}), PLENTY);
+        let r = tell(&To::Inbox(sock, Some("tok".into())), "own", &json!({"tool": "tell", "text": long, "session": "own", "inbox": "/elsewhere"}), plenty());
         assert_eq!(r, Sent::Yes);
         let lines = got.join().unwrap();
         assert_eq!(lines.len(), 2, "{lines:?}");
@@ -262,13 +286,13 @@ mod tests {
             (json!({"tool": "tell", "text": MARK, "session": "someone-else"}), "別の会話"),
             (json!({"tool": "tell", "text": MARK}), "別の会話"),
         ] {
-            let r = tell(&nowhere, "own", &req, PLENTY);
+            let r = tell(&nowhere, "own", &req, plenty());
             assert!(says(&r, why), "{req} {r:?}");
         }
         let ok = json!({"tool": "tell", "text": MARK, "session": "own"});
-        assert!(says(&tell(&nowhere, "own", &ok, PLENTY), "受信箱"));
+        assert!(says(&tell(&nowhere, "own", &ok, plenty()), "受信箱"));
         // 窓が「手を離せない」と受け取ったあとの頼みは、送らない
-        assert!(says(&tell(&nowhere, "own", &ok, Duration::ZERO), "間に合わない"));
+        assert!(says(&tell(&nowhere, "own", &ok, Instant::now()), "間に合わない"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -282,18 +306,38 @@ mod tests {
         let mine = run.join(format!("relay/{}.sock", std::process::id()));
         assert!(mine.exists());
         assert_eq!(std::fs::metadata(run.join("relay")).unwrap().permissions().mode() & 0o777, 0o700);
-        // hello は会話の id だけ
-        assert_eq!(mcp::send(&mine, &json!({"tool": "hello"}), Duration::from_secs(5)).unwrap(), json!({"session": "s1"}));
+        // only who can read the key (0600, beside the socket) gets an answer; hello then says only the conversation's id
+        let key = mine.with_extension("key");
+        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        let k = link::key_of(&mine).unwrap();
+        assert!(k.len() == 32 && k.chars().all(|c| c.is_ascii_hexdigit()), "{k}");
+        let ask = |req: Value| mcp::send(&mine, &req, Duration::from_secs(5)).unwrap();
+        assert_eq!(ask(json!({"tool": "hello", "key": k})), json!({"session": "s1"}));
+        for req in [json!({"tool": "hello"}), json!({"tool": "hello", "key": "0".repeat(32)}), json!({"tool": "tell", "session": "s1", "text": format!("{MARK} 0")})] {
+            let r = ask(req.clone());
+            assert!(r["ok"] == false && r["text"].as_str().unwrap().contains("鍵") && r.get("session").is_none(), "{req} {r}");
+        }
         assert_eq!(find(&run.join("relay"), "s2"), None);
         assert_eq!(find(&run.join("relay"), "s1"), Some(mine.clone()));
         assert_eq!(find(&dir.join("nowhere"), "s1"), None);
         // 中継の口は、窓とは数えない
         assert!(mcp::windows(&run, Duration::from_secs(1)).is_empty());
         assert_eq!(sent(send(mine.clone(), "s1".into(), format!("{MARK} 1"))), Sent::Yes);
-        assert!(got.join().unwrap()[0].contains("\"session_id\":\"s1\""));
+        let lines = got.join().unwrap();
+        assert!(lines.len() == 1 && lines[0].contains("\"session_id\":\"s1\"") && lines[0].contains(&format!("{MARK} 1")), "{lines:?}");
         drop(link);
-        assert!(!mine.exists(), "MCP サーバーが終わったら、口は残さない");
+        assert!(!mine.exists() && !key.exists(), "MCP サーバーが終わったら、口は残さない");
         assert!(says(&sent(send(mine, "s1".into(), format!("{MARK} 2"))), "会話が閉じている"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_relay_that_cant_listen_leaves_no_key() {
+        let dir = tmp("nokey");
+        // too long a path for a socket (104 bytes on macOS, 108 on Linux)
+        let run = dir.join("x".repeat(110));
+        assert!(relay(&run, "s1".into(), To::Codex("codex".into())).is_err());
+        assert_eq!(std::fs::read_dir(run.join("relay")).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -333,7 +377,7 @@ mod tests {
         let mine = dir.join(format!("run/relay/{}.sock", std::process::id()));
         assert_eq!(find(&dir.join("run/relay"), "t1"), Some(mine.clone()));
         // 頼みに別の thread が書いてあっても、入れるのは、この MCP サーバーの会話
-        let r = mcp::send(&mine, &json!({"tool": "tell", "text": format!("{MARK} q\u{1b}[2J"), "thread": "t9", "session": "t1"}), Duration::from_secs(10)).unwrap();
+        let r = mcp::send(&mine, &json!({"tool": "tell", "text": format!("{MARK} q\u{1b}[2J"), "thread": "t9", "session": "t1", "key": link::key_of(&mine)}), Duration::from_secs(10)).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(std::fs::read_to_string(&args).unwrap(), format!("queue\n--thread=t1\n--message\n{MARK} q[2J\n"));
         // 別の会話あて（窓が覚えていた口が使い回された）や、印のない文では、codex を走らせない
@@ -344,15 +388,15 @@ mod tests {
         // codex が失敗したら、わけ（最後の行。前は警告など）を返す。わけを言わなければ、終わり方を
         let ask = json!({"tool": "tell", "text": MARK, "session": "t1"});
         let broken = fake(&dir, "broken", "echo 'warning: x' >&2; echo 'no thread' >&2; echo >&2; exit 1");
-        assert_eq!(tell(&To::Codex(broken), "t1", &ask, PLENTY), Sent::No("no thread".into()));
+        assert_eq!(tell(&To::Codex(broken), "t1", &ask, plenty()), Sent::No("no thread".into()));
         let silent = fake(&dir, "silent", "exit 3");
-        assert!(says(&tell(&To::Codex(silent), "t1", &ask, PLENTY), "exit status: 3"));
+        assert!(says(&tell(&To::Codex(silent), "t1", &ask, plenty()), "exit status: 3"));
         // 孫が標準エラーを持ったままでも、待ち続けない
         let holder = fake(&dir, "holder", "sleep 3 & exit 4");
         let start = Instant::now();
-        assert!(says(&tell(&To::Codex(holder), "t1", &ask, PLENTY), "exit status: 4"));
+        assert!(says(&tell(&To::Codex(holder), "t1", &ask, plenty()), "exit status: 4"));
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
-        assert!(says(&tell(&To::Codex(dir.join("none").display().to_string()), "t1", &ask, PLENTY), "none"));
+        assert!(says(&tell(&To::Codex(dir.join("none").display().to_string()), "t1", &ask, plenty()), "none"));
         drop(link);
         assert!(!mine.exists(), "MCP サーバーが終わったら（Codex の会話が閉じたら）、口は残さない");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -383,17 +427,34 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_stopped_on_the_deadline_takes_what_it_started_with_it() {
+        let dir = tmp("group");
+        let codex = fake(&dir, "codex", r#"sleep 30 & echo $! > "$0.kid"; wait"#);
+        let ask = json!({"tool": "tell", "text": MARK, "session": "t1"});
+        let got = tell(&To::Codex(codex.clone()), "t1", &ask, Instant::now() + Duration::from_millis(800));
+        assert!(matches!(&got, Sent::Maybe(_)), "{got:?}");
+        let kid = std::fs::read_to_string(format!("{codex}.kid")).unwrap();
+        let alive = || Command::new("kill").args(["-0", kid.trim()]).stderr(Stdio::null()).status().unwrap().success();
+        let start = Instant::now();
+        while alive() {
+            assert!(start.elapsed() < Duration::from_secs(2), "codex's child {} survived", kid.trim());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_tell_the_window_gave_up_on_is_not_sent_later() {
         let dir = tmp("gaveup");
         let codex = fake(&dir, "codex", r#"printf '%s\n' "$@" > "$0.args""#);
         // 中継の口が、手前の頼みで手を離せなかった
-        let link = link::listen(dir.join("r.sock"), json!({"session": "t1"})).unwrap();
+        let link = link::listen(dir.join("r.sock"), json!({"session": "t1"}), None).unwrap();
         let got = sent(send(dir.join("r.sock"), "t1".into(), format!("{MARK} 1")));
         assert!(matches!(got, Sent::No(_)), "{got:?}");
         // 手が空いても、もう送らない（窓は送れなかったと言った。あとで届くと、やり直しと二重になる）
         let ask = link.rx.try_recv().unwrap();
         assert!(ask.late());
-        assert!(says(&tell(&To::Codex(codex.clone()), "t1", &ask.req, ask.left()), "間に合わない"));
+        assert!(says(&tell(&To::Codex(codex.clone()), "t1", &ask.req, ask.end()), "間に合わない"));
         assert!(!Path::new(&format!("{codex}.args")).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
