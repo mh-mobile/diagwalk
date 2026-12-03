@@ -88,7 +88,9 @@ pub fn open_keyed(run: &Path, hello: Value) -> std::io::Result<Link> {
     let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let _ = std::fs::remove_file(&path); // left by an earlier process with the same pid
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(key.as_bytes())?;
-    listen(sock, hello, Some(key))
+    listen(sock, hello, Some(key)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&path); // no socket, no key left behind
+    })
 }
 
 /// The key a keyed socket wants (from its .key file), if it has one.

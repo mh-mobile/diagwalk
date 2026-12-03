@@ -332,6 +332,16 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_that_cant_listen_leaves_no_key() {
+        let dir = tmp("nokey");
+        // too long a path for a socket (104 bytes on macOS, 108 on Linux)
+        let run = dir.join("x".repeat(110));
+        assert!(relay(&run, "s1".into(), To::Codex("codex".into())).is_err());
+        assert_eq!(std::fs::read_dir(run.join("relay")).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_relay_left_behind_by_a_killed_mcp_server_is_a_closed_conversation_and_is_cleared() {
         let dir = tmp("left");
         // 殺された MCP サーバー（Codex が会話を閉じたとき）：口のファイルだけが残る
