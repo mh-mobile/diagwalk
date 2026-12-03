@@ -64,13 +64,16 @@ fn secret(s: &str) -> bool {
 /// A file that holds secrets, by its name: env files, keys, credentials (not `token.rs` or `key_event.rs`).
 fn hidden(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |n| n.1);
-    // A data file (not code) named for secrets: secrets.yml, dbCredentials.json, secret_key.txt
-    let data = ["", "json", "yaml", "yml", "toml", "txt", "md", "ini", "cfg", "conf", "xml", "properties", "plist"].contains(&ext);
+    // A copy left beside it (`secrets.yml.bak`) is the same file
+    let base = [".bak", ".orig", ".old"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+    let ext = base.rsplit_once('.').map_or("", |n| n.1);
+    // Code named for secrets (`client_secret.rs`) is code; any other file so named is hidden (secrets.yml, dbCredentials.json,
+    // new_user_credentials.csv, secret.tfvars)
+    let code = ["rs", "py", "rb", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "php", "scala", "ex", "exs", "m", "mm", "dart", "lua", "vue", "svelte"].contains(&ext);
     let stem = path.rsplit('/').next().unwrap_or(path).split('.').find(|s| !s.is_empty()).unwrap_or("");
     name == ".env" || [".env.", ".env-", ".env_"].iter().any(|p| name.starts_with(p)) || [".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials"].contains(&name.as_str())
         || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|p| name.starts_with(p))
-        || data && words(stem).iter().any(|w| ["secret", "secrets", "credential", "credentials"].contains(&w.as_str()))
+        || !code && words(stem).iter().any(|w| ["secret", "secrets", "credential", "credentials"].contains(&w.as_str()))
         || ["pem", "key", "p12", "pfx", "jks", "keystore", "env"].contains(&ext)
 }
 
@@ -289,6 +292,7 @@ mod tests {
             (".env", true), ("config/.env.local", true), ("keys/id_rsa", true), (".npmrc", true), ("certs/server.pem", true), ("tls.key", true), ("docs/secrets.md", true), ("credentials.json", true),
             ("deploy/prod.env", true), (".env-local", true), (".env_prod", true), ("config/secret_key.txt", true), ("app/secretary.rb", false),
             ("config/dbCredentials.json", true), ("creds/secret", true), ("src/credential_provider.rs", false), ("auth/client_secret.rs", false), ("app/secrets_controller.rb", false),
+            ("aws/new_user_credentials.csv", true), ("config/secrets.yml.bak", true), ("infra/secret.tfvars", true), ("certs/tls.key.orig", true),
         ] {
             assert_eq!(hidden(path), is, "{path}");
         }
