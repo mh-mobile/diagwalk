@@ -346,8 +346,11 @@ impl View {
     }
 
     /// いま見ているのは、図のどこか。質問はここに付く。
+    /// Asking, the prompt and the side panel all go by this one place.
     pub fn place(&self) -> Place {
         match (&self.mode, self.step()) {
+            // Code is a box's: what is asked while reading it is about that box
+            _ if self.code.is_some() => Place::Node(self.at),
             (_, Some(n)) => Place::Edge(n),
             (Mode::Play | Mode::View(_), _) => Place::Whole,
             (Mode::Found(_, w), _) if *w == whole() => Place::Whole,
@@ -579,7 +582,13 @@ impl View {
             }
             KeyCode::Char('h') => self.help = true,
             KeyCode::Char(c @ ('[' | ']')) => self.next_place(c == ']'),
-            KeyCode::Char('o') => self.open_code(0),
+            KeyCode::Char('o') => {
+                // A playing sequence stops at its step, and the code is that step's box's
+                if let (true, Some(n)) = (self.playing_serial(), self.step()) {
+                    self.go(n);
+                }
+                self.open_code(0);
+            }
             KeyCode::Char('+' | '=') => self.zoom = (self.zoom * 1.2).min(6.0),
             KeyCode::Char('-') => self.zoom = (self.zoom / 1.2).max(0.4),
             KeyCode::Char('0') => (self.zoom, self.free) = (1.0, false),
@@ -698,14 +707,21 @@ impl View {
         let boxes: Vec<String> = self.d.nodes.iter().map(|n| if n.sub.is_empty() { n.label.clone() } else if ja() { format!("{}（{}）", n.label, n.sub) } else { format!("{} ({})", n.label, n.sub) }).collect();
         let links: String = self.d.edges.iter().enumerate().map(|(i, e)| format!("{}. {} → {}{colon}{}\n", i + 1, name(e.from), name(e.to), e.label)).collect();
         let views: String = self.d.views.iter().map(|v| format!("{}{colon}{}\n", v.label, v.note)).collect();
+        let place = self.asked(from);
         // 線なら、呼ぶ側と行き先の両方の根拠を渡す（行き先だけでは、呼ぶ側のことが分からない）
-        let (now, ends) = match self.step() {
-            Some(n) => {
+        let (now, ends) = match place {
+            Place::Edge(n) => {
                 let e = &self.d.edges[n];
                 let line = if ja() { format!("線（{} → {}：{}）", name(e.from), name(e.to), e.label) } else { format!("line ({} → {}: {})", name(e.from), name(e.to), e.label) };
                 (line, if e.from == e.to { vec![e.from] } else { vec![e.from, e.to] })
             }
-            None => (if ja() { format!("箱「{}」", name(self.at)) } else { format!("box \"{}\"", name(self.at)) }, vec![self.at]),
+            Place::Node(n) => (if ja() { format!("箱「{}」", name(n)) } else { format!("box \"{}\"", name(n)) }, vec![n]),
+            // The whole diagram (or the view shown) is no box: no box's code goes with it
+            Place::Whole => match self.mode {
+                Mode::View(n) if ja() => (format!("見どころ「{}」", self.d.views[n].label), vec![]),
+                Mode::View(n) => (format!("the view \"{}\"", self.d.views[n].label), vec![]),
+                _ => (tr!("図の全体", "the whole diagram").into(), vec![]),
+            },
         };
         let lit = self.lit().map_or(String::new(), |l| l.0.iter().map(|&n| name(n)).collect::<Vec<_>>().join(comma));
         let mut code = String::new();
@@ -723,7 +739,7 @@ impl View {
                 code += &if ja() { format!("{}:{}（{}：{}）\n{new}\n", s.path, s.line, name(n), s.label) } else { format!("{}:{} ({}: {})\n{new}\n", s.path, s.line, name(n), s.label) };
             }
             // 質問と線の名前に出てくる名前が、ほかにどこで使われているか
-            let label = self.step().map_or("", |n| self.d.edges[n].label.as_str());
+            let label = if let Place::Edge(n) = place { self.d.edges[n].label.as_str() } else { "" };
             for w in code::names(&format!("{q} {label}")) {
                 let hits = code::refs(repo, rev, w, 6);
                 if !hits.is_empty() {
@@ -732,10 +748,11 @@ impl View {
             }
         }
         // コードを開いているなら、いま画面に見えている所も
-        if let Some(CodeView { lines: Ok(l), top, .. }) = &self.code {
-            code += &format!("{}\n{}\n", tr!("画面に見えているところ", "What is on the screen"), code::around(l, top + self.seen.code_rows.max(20) / 2, self.seen.code_rows.max(20) / 2));
+        if let Some(CodeView { lines: Ok(l), top, source, .. }) = &self.code {
+            let path = self.d.sources.get(&self.at).and_then(|s| s.get(*source)).map_or("", |s| s.path.as_str());
+            code += &format!("{} {path}:{}\n{}\n", tr!("画面に見えているところ", "What is on the screen"), top + 1, code::around(l, top + self.seen.code_rows.max(20) / 2, self.seen.code_rows.max(20) / 2));
         }
-        let before = talk::before(&self.talk, from.map_or(self.place(), |f| self.talk[f.0].place), from);
+        let before = talk::before(&self.talk, place, from);
         let quote = from.and_then(|(n, s)| self.talk[n].sentences().get(s).cloned()).unwrap_or_default();
         let role = match (deep, ja()) {
             (true, true) => {
@@ -781,18 +798,20 @@ impl View {
         }
     }
 
+    /// Where a question goes: the place of the sentence it quotes, else the place in view.
+    fn asked(&self, from: Option<(usize, usize)>) -> Place {
+        from.map_or(self.place(), |f| self.talk[f.0].place)
+    }
+
     /// 打った質問が付く所：元の文、場所、開いているコードの所。
     fn asked_at(&mut self) -> (Option<(usize, usize)>, Place, Option<String>) {
         let from = self.from.take();
-        let place = from.map_or(self.place(), |f| self.talk[f.0].place);
         let code = self.code.as_ref().filter(|c| c.lines.is_ok()).and_then(|c| {
             let s = self.d.sources.get(&self.at)?.get(c.source)?;
             let file = s.path.rsplit('/').next().unwrap_or(&s.path);
             Some(if ja() { format!("{file}:{} あたり", c.top + 1) } else { format!("around {file}:{}", c.top + 1) })
         });
-        // コードから聞いたことは、その箱に付ける
-        let place = if self.code.is_some() && from.is_none() { Place::Node(self.at) } else { place };
-        (from, place, code)
+        (from, self.asked(from), code)
     }
 
     fn added(&mut self, t: Talk) -> usize {
@@ -1197,6 +1216,57 @@ pub mod tests {
         assert!(v.prompt("x", Some((0, 1)), false).contains("<about_this_sentence>次の文。</about"));
         press(&mut v, "n");
         assert!(v.prompt("x", None, false).contains("<looking_at>線（待ち受け → B：頼む）"));
+    }
+
+    fn looking_at(p: &str) -> &str {
+        p.split("<looking_at>").nth(1).unwrap().split("</looking_at>").next().unwrap()
+    }
+
+    #[test]
+    fn a_question_on_the_whole_diagram_is_about_the_whole_or_the_view() {
+        let mut v = view();
+        v.d.sources.insert(1, vec![crate::svg::Source { path: "b.rs".into(), line: 1, label: "根拠".into() }]);
+        // A box looked at before esc is no longer what is asked about
+        press(&mut v, "→\x1b");
+        assert_eq!(v.place(), Place::Whole);
+        assert_eq!(looking_at(&v.prompt("何？", None, false)), "図の全体");
+        v.d.views.push(Sight { label: "見".into(), note: "読みどころ".into(), focus: vec![0, 2] });
+        press(&mut v, "v");
+        assert_eq!(looking_at(&v.prompt("何？", None, false)), "見どころ「見」");
+    }
+
+    #[test]
+    fn a_question_from_code_is_about_its_box_in_the_prompt_and_the_panel() {
+        let mut v = view();
+        v.d.sources.insert(1, vec![crate::svg::Source { path: "b.rs".into(), line: 3, label: String::new() }]);
+        press(&mut v, "n");
+        assert_eq!((v.mode.clone(), v.at), (Mode::Step(0), 1));
+        v.talk.push(said(Place::Edge(0), None, "線の問", "線の答え。"));
+        v.talk.push(said(Place::Node(1), None, "箱の問", "箱の答え。"));
+        press(&mut v, "o");
+        v.code.as_mut().unwrap().lines = Ok(vec!["x".into(); 50]);
+        press(&mut v, "?");
+        let p = v.prompt("q", None, false);
+        assert!(looking_at(&p) == "箱「B」" && p.contains("箱の問") && !p.contains("線の問"), "{p}");
+        assert_eq!(v.items().first().map(|i| i.0), Some(1), "the panel shows the box's questions");
+        assert_eq!(v.asked_at().1, Place::Node(1));
+        // The code on the screen says which file it is
+        v.d.sources.insert(1, (1..5).map(|i| crate::svg::Source { path: format!("x/{i}.rs"), line: 1, label: String::new() }).collect());
+        v.code = Some(CodeView { source: 3, lines: Ok(vec!["fn four() {}".into(); 5]), line: 1, top: 2, g: false });
+        assert!(v.prompt("q", None, false).contains("画面に見えているところ x/4.rs:3\n"));
+    }
+
+    #[test]
+    fn code_opened_in_a_playing_sequence_is_its_steps_and_stops_it() {
+        let mut v = serial(4);
+        for (n, path) in [(0, "a.rs"), (1, "b.rs")] {
+            v.d.sources.insert(n, vec![crate::svg::Source { path: path.into(), line: 1, label: String::new() }]);
+        }
+        v.tick(BEAT * 2.0 + 0.1);
+        press(&mut v, "o");
+        assert_eq!((v.at, v.play, v.step()), (1, false, Some(2)), "b.rs, the box the step goes to");
+        v.tick(9.0);
+        assert_eq!(v.step(), Some(2));
     }
 
     #[test]

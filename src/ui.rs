@@ -597,7 +597,9 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         let e = &v.d.edges[n];
         (format!("{} → {}", name(e.from), name(e.to)), e.label.clone())
     };
-    match (&v.mode, v.step()) {
+    // With code open, the panel is about the box whose code it is (as place() is)
+    let (mode, step) = if v.code.is_some() { (&Mode::Near, None) } else { (&v.mode, v.step()) };
+    match (mode, step) {
         (_, Some(n)) => {
             let (who, label) = link(n);
             out.push((format!("{} / {}", n + 1, v.d.edges.len()), Look::Dim));
@@ -655,7 +657,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             }
         }
     }
-    if v.mode != Mode::Play {
+    if *mode != Mode::Play {
         let list = v.d.sources.get(&v.at);
         for (i, s) in list.into_iter().flatten().enumerate() {
             if i == 0 {
@@ -1082,6 +1084,18 @@ mod tests {
         assert!(s.contains("a/b.rs:3") && s.contains("     3 line3") && s.contains("line8"), "{s}");
         v.code.as_mut().unwrap().lines = Err("ないものはない".into());
         assert!(text(&screen(&mut v, 120, 30)).contains("な い も の"));
+    }
+
+    #[test]
+    fn with_code_open_the_panel_is_about_its_box() {
+        let mut v = view();
+        v.d.sources.insert(1, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        v.talk.push(said(Place::Edge(0), None, "線の問", "線の答え。"));
+        v.talk.push(said(Place::Node(1), None, "箱の問", "箱の答え。"));
+        press(&mut v, "no");
+        v.code.as_mut().unwrap().lines = Ok(vec!["x".into(); 9]);
+        let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
+        assert!(s.contains("?箱の問") && !s.contains("線の問") && !s.contains("1/3") && s.contains("►b.rs:3"), "{s}");
     }
 
     #[test]
