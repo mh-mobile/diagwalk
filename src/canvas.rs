@@ -1,7 +1,7 @@
 //! 図を、文字の升に置き直す。
 
 use crate::svg::{Anchor, Diagram, Owner, Text};
-use crate::text::{cut, trim, wide, width, wrap};
+use crate::text::{trim, wide, width, wrap};
 use std::collections::HashMap;
 
 /// 升の文字。全角の右半分は Tail。
@@ -190,7 +190,7 @@ impl Canvas {
         let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
         let boxes: Vec<Span> = d.nodes.iter().map(|n| self.span(n.rect)).collect();
         for t in notes {
-            let s = cut(&t.s, 60);
+            let s = trim(&t.s, 60);
             let r = self.row(t.y - t.size / 3.0);
             let mut c = self.start(t, width(&s)).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
             // 頭だけ箱にかかる名前は、箱の右へずらす（あとで描く箱に隠れて「loop」が「oop」になっていた）
@@ -573,6 +573,13 @@ mod tests {
     fn notes_on_a_row_dont_write_over_each_other() {
         let d = read(&page(900, 400, &(r#"<text x="20" y="20">一つめの長い言葉</text><text x="60" y="20">二つめ</text>"#.to_string() + &boxed("a", 1, 100, "A")))).unwrap();
         assert!(Canvas::new(&d, square(9.0)).text()[0].contains("一つめの長い言葉 二つめ"));
+    }
+
+    #[test]
+    fn a_long_note_says_it_is_cut() {
+        let d = read(&page(900, 400, &(format!(r#"<text x="20" y="20">{}</text>"#, "a".repeat(70)) + &boxed("a", 1, 100, "A")))).unwrap();
+        let top = &Canvas::new(&d, square(4.0)).text()[0];
+        assert!(top.ends_with('…') && width(top.trim()) == 60, "{top}");
     }
 
     #[test]
