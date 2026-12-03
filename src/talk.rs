@@ -32,11 +32,13 @@ pub struct Talk {
     pub reading: String,
     /// 消した問答。番号がずれないように残す
     pub gone: bool,
+    /// ? で聞いたのでなく、会話のエージェントが付けた（MCP の answer）
+    pub chat: bool,
 }
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -183,7 +185,8 @@ pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
                 && let Some(quote) = all[p].sentences().get(s) {
                     out += &format!("> {quote}\n\n");
                 }
-            let code = t.code.as_ref().map_or(String::new(), |c| if ja() { format!("（{c}）") } else { format!(" ({c})") }) + if t.deep { tr!("（コードを読んで答えた）", " (answered after reading the code)") } else { "" };
+            let code = t.code.as_ref().map_or(String::new(), |c| if ja() { format!("（{c}）") } else { format!(" ({c})") }) + if t.deep { tr!("（コードを読んで答えた）", " (answered after reading the code)") } else { "" }
+                + if t.chat { tr!("（会話から）", " (from the conversation)") } else { "" };
             let cut = if t.done { "" } else { tr!("（答えの途中で終わった）", " (stopped before the answer was done)") };
             out += &format!("**{}** {}{code}\n\n{}{cut}\n\n", tr!("問", "Q"), t.q, t.a);
         }
@@ -205,7 +208,7 @@ pub fn save(d: &Diagram, all: &[Talk]) -> Value {
                 Place::Edge(n) => json!({"edge": d.edges[n].key}),
             };
             let parent = t.parent.and_then(|(p, s)| Some(json!([new(p)?, s])));
-            json!({"place": place, "parent": parent, "code": t.code, "deep": t.deep, "q": t.q, "a": t.a})
+            json!({"place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "q": t.q, "a": t.a})
         })
         .collect();
     Value::Array(list)
@@ -227,7 +230,7 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
         // 図から消えた場所の問答は、全体に付ける
         let parent = v["parent"].as_array().and_then(|p| Some((p.first()?.as_u64()? as usize, p.get(1)?.as_u64()? as usize))).filter(|p| p.0 < out.len());
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
-        out.push(Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) });
+        out.push(Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) });
     }
     out
 }
@@ -302,6 +305,7 @@ mod tests {
         let lost = load(&d, &json!([{"place": {"node": "nobody"}, "q": "q\u{1b}[31m", "a": "a", "parent": [7, 0]}, {"place": {"node": "c"}, "q": 3}, 5]));
         assert_eq!(lost.iter().map(|t| (t.place, t.q.as_str(), t.parent)).collect::<Vec<_>>(), [(Place::Whole, "q[31m", None), (Place::Node(2), "", None), (Place::Whole, "", None)]);
         assert!(load(&d, &json!({"not": "a list"})).is_empty());
+        assert!(!load(&d, &json!([{"q": "前の版", "a": "a"}]))[0].chat, "chat のない前の版は、? で聞いたもの");
     }
 
     #[test]

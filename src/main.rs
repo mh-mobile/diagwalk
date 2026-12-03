@@ -5,6 +5,8 @@ mod canvas;
 mod code;
 mod finish;
 mod graph;
+mod link;
+mod mcp;
 mod page;
 mod svg;
 mod talk;
@@ -20,6 +22,7 @@ use ratatui::layout::Position;
 use std::io::{IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use text::ja;
 use view::View;
@@ -32,6 +35,8 @@ fn help() -> &'static str {
   diagwalk 図.html [別の図.html ...] [--repo リポジトリ]   archify の HTML を開く
   diagwalk                                                 ~/.diagwalk にある図を全部開く（tab で次の図）
   diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
+  diagwalk mcp                                             エージェントの MCP サーバー（stdio）。開いている窓で見ている所を
+                                                           エージェントが見て、指し、答えを図に残せる
 
 --session id  図を作った Claude Code か Codex の会話。質問はその会話のエージェントに聞く。
               ? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
@@ -46,6 +51,8 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
   diagwalk a.html [b.html ...] [--repo REPO]   open archify HTML
   diagwalk                                     open every diagram in ~/.diagwalk (tab for the next one)
   diagwalk a.json --print [COLUMNS]            print as text (no moving)
+  diagwalk mcp                                 MCP server for the agent (stdio): it sees what you look at in the
+                                               open window, points at places, and leaves answers on the diagram
 
 --session ID  The Claude Code or Codex conversation that made the diagram. Questions go to that agent.
               Press tab after ? to ask deep: it forks that conversation and reads the code in --repo to answer.
@@ -159,6 +166,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
     // 会話の記録があるエージェントに聞く（写せる）。記録がなければ、入っているほうに、写さずに聞く
     let session = remember(file, session);
+    v.conversation = session.clone();
     let agent = session.as_deref().and_then(Agent::of);
     v.session = session.filter(|_| agent.is_some());
     v.agent = agent.unwrap_or_else(Agent::guess);
@@ -184,6 +192,10 @@ fn main() -> ExitCode {
 }
 
 fn start() -> Result<(), String> {
+    // MCP サーバー：標準出力には JSON-RPC だけ
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return mcp::serve().map_err(|e| e.to_string());
+    }
     let a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {
         println!("{}", help());
@@ -224,7 +236,15 @@ fn start() -> Result<(), String> {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
     }
     let asked_before: Vec<usize> = views.iter().map(|v| v.talk.len()).collect();
-    let done = run(&mut views);
+    // エージェント（diagwalk mcp）から頼まれる口。終わるとき（落ちたときも）にソケットを消す
+    let link = match link::open(&link::dir(), link::hello(&views)) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            views[0].say = if ja() { format!("エージェントとつなぐ口を開けない：{e}") } else { format!("can't open the socket for the agent: {e}") };
+            None
+        }
+    };
+    let done = run(&mut views, link.as_ref().map(|l| &l.rx));
     for v in &mut views {
         for t in &mut v.talk {
             t.listen();
@@ -252,10 +272,10 @@ fn plain() -> bool {
     cursor::position().is_ok_and(|p| p.0 > 1)
 }
 
-fn run(views: &mut [View]) -> std::io::Result<Option<String>> {
+fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     let mut term = ratatui::try_init()?;
     let plain = plain();
-    let done = reach(true).and_then(|()| term.clear()).and_then(|()| show(&mut term, views, plain));
+    let done = reach(true).and_then(|()| term.clear()).and_then(|()| show(&mut term, views, plain, asks));
     let _ = reach(false);
     ratatui::restore();
     done
@@ -284,7 +304,7 @@ fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Opt
 }
 
 /// 終わったら、確かめたまとめ（あれば）。
-fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool) -> std::io::Result<Option<String>> {
+fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
     let (mut at, mut last) = (0, Instant::now());
     let mut finish: Option<Finish> = None;
@@ -352,6 +372,10 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool) ->
                     _ => {}
                 }
             }
+        }
+        // エージェントの頼み。止まっていても、待つのは 400 ms まで
+        for ask in asks.into_iter().flat_map(Receiver::try_iter) {
+            let _ = ask.reply.send(link::answer(views, at, finish.is_some(), &ask.req));
         }
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().min(0.1);

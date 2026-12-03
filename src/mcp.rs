@@ -1,0 +1,293 @@
+//! `diagwalk mcp`：エージェントの MCP サーバー（stdio、1 行に 1 つの JSON-RPC 2.0）。
+//! 道具の頼みは、開いている diagwalk の窓（~/.diagwalk/run/<pid>.sock）へ渡す。
+//! 標準出力には JSON-RPC のほかは何も出さない。すぐ立ち上がる（Codex は 10 秒しか待たない）。
+
+use crate::link;
+use crate::text::ja;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// 話せる版。新しいものから。
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// 会話の id が入っているかもしれない環境変数（入っていないこともある）。
+const ENV: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"];
+
+const TOOLS: [&str; 4] = ["look", "diagram", "show", "answer"];
+
+pub fn serve() -> std::io::Result<()> {
+    let env: Vec<String> = ENV.iter().filter_map(|k| std::env::var(k).ok()).filter(|s| !s.is_empty()).collect();
+    run(std::io::stdin().lock(), &mut std::io::stdout().lock(), &link::dir(), &env)
+}
+
+pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String]) -> std::io::Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let back = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => reply(&msg, dir, env),
+            Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
+        };
+        if let Some(b) = back {
+            writeln!(out, "{b}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn error(id: &Value, code: i32, message: String) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// 1 つの頼みへの返事。知らせ（id がない）と、こちらへの返事（method がない）には返さない。
+pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
+    let (Some(method), Some(id)) = (msg["method"].as_str(), msg.get("id")) else { return None };
+    let p = &msg["params"];
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": p["protocolVersion"].as_str().filter(|v| VERSIONS.contains(v)).unwrap_or(VERSIONS[0]),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "diagwalk", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "diagwalk shows a diagram in a terminal window beside this conversation. Call look when the user refers to what they are looking at (\"this\", \"here\"). \
+                             Use show to point at one place at a time while you explain, and answer to leave an answer on the diagram. \
+                             Pass session = this conversation's id when you know it.",
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => match p["name"].as_str().filter(|n| TOOLS.contains(n)) {
+            Some(name) => call(dir, name, &p["arguments"], env),
+            None => return Some(error(id, -32602, format!("unknown tool: {}", p["name"]))),
+        },
+        _ => return Some(error(id, -32601, format!("method not found: {method}"))),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn tools() -> Value {
+    let session = json!({"type": "string", "description": "This conversation's id (the --session diagwalk was opened with). Picks the window when several are open."});
+    let read = json!({"readOnlyHint": true, "openWorldHint": false});
+    let moves = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
+    json!([
+        {
+            "name": "look",
+            "description": "What the user is looking at right now in the diagwalk window beside this conversation: the diagram, the selected box or line, the mode (playing, upstream, route, view...), highlighted boxes, the code on screen with line numbers, whether they are typing a question, and the Q&A at that place. \
+                            Call it when the user says \"this\", \"here\", or otherwise refers to what they see. Ids in the result work with show and answer.",
+            "inputSchema": {"type": "object", "properties": {"session": session}},
+            "annotations": read,
+        },
+        {
+            "name": "diagram",
+            "description": "Every box, line and view of the diagram open in diagwalk, and the code each box cites (path:line), with the ids that show and answer take.",
+            "inputSchema": {"type": "object", "properties": {"session": session}},
+            "annotations": read,
+        },
+        {
+            "name": "show",
+            "description": "Move the user's diagwalk screen to point at something while you explain: a box, a line, a view, or the code a box cites (box and source). One place per call. \
+                            The user sees that you pointed, with your note, and esc takes them back to where they were. Refused while they are typing a question or have the help or the Q summary open.",
+            "inputSchema": {"type": "object", "properties": {
+                "box": {"type": "string", "description": "Box id"},
+                "line": {"type": "string", "description": "Line id"},
+                "view": {"type": "integer", "minimum": 1, "description": "View number"},
+                "source": {"type": "integer", "minimum": 1, "description": "With box: open the code the box cites, at this source number"},
+                "note": {"type": "string", "description": "One short sentence shown with it, e.g. what to look at"},
+                "session": session,
+            }},
+            "annotations": moves,
+        },
+        {
+            "name": "answer",
+            "description": "Attach a question and your answer to a place in the diagram, so it stays with the diagram: it shows in the side pane, is saved with the diagram's Q&A, and the user can pick its sentences to ask more. \
+                            Use it for answers the user should keep. Without box or line, it goes to the place the user is looking at.",
+            "inputSchema": {"type": "object", "properties": {
+                "question": {"type": "string", "description": "The question, in one line"},
+                "answer": {"type": "string", "description": "The answer, as plain sentences (no Markdown)"},
+                "box": {"type": "string", "description": "Box id"},
+                "line": {"type": "string", "description": "Line id"},
+                "session": session,
+            }, "required": ["question", "answer"]},
+            "annotations": moves,
+        },
+    ])
+}
+
+fn call(dir: &Path, name: &str, args: &Value, env: &[String]) -> Value {
+    let given = bare(args["session"].as_str().unwrap_or(""));
+    let done = choose(dir, Some(given.as_str()).filter(|s| !s.is_empty()), env).and_then(|sock| send(&sock, &json!({"tool": name, "args": args})).map_err(|e| format!("diagwalk didn't answer: {e}")));
+    let (ok, text) = match done {
+        Ok(r) => (r["ok"] == true, r["text"].as_str().unwrap_or_default().to_string()),
+        Err(why) => (false, why),
+    };
+    json!({"content": [{"type": "text", "text": text}], "isError": !ok})
+}
+
+/// 置き換わらずに残った `${CODEX_THREAD_ID}` などを除く（SKILL.md の書き方をそのまま渡されたとき）。
+fn bare(s: &str) -> String {
+    let mut out = s.to_string();
+    while let Some(i) = out.find("${") {
+        let Some(j) = out[i..].find('}') else { break };
+        out.replace_range(i..=i + j, "");
+    }
+    out.trim().to_string()
+}
+
+/// 1 行送って、1 行受け取る。
+fn send(sock: &Path, req: &Value) -> std::io::Result<Value> {
+    let s = UnixStream::connect(sock)?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    writeln!(&s, "{req}")?;
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line)?;
+    serde_json::from_str(&line).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
+/// 開いている窓と、その hello。新しいものから。応えないソケット（窓が落ちた）は消す。
+fn windows(dir: &Path) -> Vec<(PathBuf, Value)> {
+    let mut socks: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sock"))
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    socks.sort();
+    let mut out = vec![];
+    for (_, p) in socks.into_iter().rev() {
+        match send(&p, &json!({"tool": "hello"})) {
+            Ok(hello) => out.push((p, hello)),
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                let _ = std::fs::remove_file(&p);
+            }
+            Err(_) => {} // 忙しいだけかもしれない
+        }
+    }
+    out
+}
+
+/// 頼む窓。渡された session、なければ環境変数の id と同じ会話で開いた窓（窓の pid でもよい）。
+/// 合うものがなく、窓が 1 つならそれ。いくつもあれば、選び方を返す。
+pub fn choose(dir: &Path, given: Option<&str>, env: &[String]) -> Result<PathBuf, String> {
+    let all = windows(dir);
+    let mine = |w: &Value, id: &str| w["pid"] == id.parse::<u64>().unwrap_or(0) || w["diagrams"].as_array().is_some_and(|d| d.iter().any(|d| d["session"] == id));
+    for id in given.into_iter().chain(env.iter().map(String::as_str)) {
+        if let Some((p, _)) = all.iter().find(|(_, w)| mine(w, id)) {
+            return Ok(p.clone());
+        }
+    }
+    match all.as_slice() {
+        [] => {
+            let exe = std::env::current_exe().map_or("diagwalk".into(), |p| p.display().to_string());
+            Err(if ja() {
+                format!("diagwalk が開いていない。/diagwalk で図を作って開くか、端末で {exe} <図.json> --session <この会話の id> と打つ")
+            } else {
+                format!("diagwalk isn't open. Make and open a diagram with /diagwalk, or run {exe} <diagram.json> --session <this conversation's id> in a terminal")
+            })
+        }
+        [(p, _)] => Ok(p.clone()),
+        _ => {
+            let list: String = all
+                .iter()
+                .map(|(_, w)| {
+                    let list = w["diagrams"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let titles: Vec<String> = list.iter().map(|d| format!("\"{}\"", d["title"].as_str().unwrap_or(""))).collect();
+                    let mut ids: Vec<&str> = list.iter().filter_map(|d| d["session"].as_str()).collect();
+                    ids.dedup();
+                    format!("- pid {}: {} (session: {})\n", w["pid"], titles.join(", "), if ids.is_empty() { "none".into() } else { ids.join(", ") })
+                })
+                .collect();
+            Err(if ja() {
+                format!("diagwalk の窓が {} つ開いている。session に、この会話の id（なければ窓の pid）を渡して選ぶ：\n{list}", all.len())
+            } else {
+                format!("{} diagwalk windows are open. Pass session (this conversation's id, or the window's pid) to pick one:\n{list}", all.len())
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::{listen, tests::tmp};
+
+    fn rpc(input: &str, dir: &Path, env: &[String]) -> Vec<Value> {
+        let mut out = vec![];
+        run(input.as_bytes(), &mut out, dir, env).unwrap();
+        String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn it_speaks_json_rpc_and_says_nothing_to_notifications() {
+        let dir = tmp("rpc");
+        let out = rpc(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+
+{"jsonrpc":"2.0","id":"two","method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"resources/list"}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"look","arguments":{}}}
+{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}
+{"jsonrpc":"2.0","id":6,"method":"ping"}
+not json
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm","arguments":{}}}
+{"jsonrpc":"2.0","id":8,"result":{}}"#,
+            &dir,
+            &[],
+        );
+        let ids: Vec<&Value> = out.iter().map(|r| &r["id"]).collect();
+        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7)], "知らせと返事には返さない");
+        assert!(out.iter().all(|r| r["jsonrpc"] == "2.0"));
+        let init = &out[0]["result"];
+        assert_eq!((init["protocolVersion"].as_str(), &init["capabilities"], init["serverInfo"]["name"].as_str()), (Some("2025-06-18"), &json!({"tools": {}}), Some("diagwalk")));
+        assert_eq!(out[4]["result"]["protocolVersion"], VERSIONS[0], "知らない版には、いちばん新しい版");
+        let names: Vec<&str> = out[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, TOOLS);
+        assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object" && t["description"].as_str().unwrap().len() > 40));
+        assert_eq!(out[2]["error"]["code"], -32601);
+        // 道具の失敗は、プロトコルの失敗ではなく isError
+        assert_eq!(out[3]["result"]["isError"], true);
+        assert!(out[3]["result"]["content"][0]["text"].as_str().unwrap().contains("diagwalk が開いていない"));
+        assert_eq!(out[5]["result"], json!({}));
+        assert_eq!(out[6]["error"]["code"], -32700);
+        assert_eq!(out[7]["error"]["code"], -32602);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_window_of_this_conversation_is_chosen() {
+        let dir = tmp("choose");
+        let window = |name: &str, pid: u32, session: Option<&str>| listen(dir.join(name), json!({"pid": pid, "diagrams": [{"title": format!("図{pid}"), "session": session}]})).unwrap();
+        let one = window("1.sock", 11, Some("s1"));
+        let two = window("2.sock", 22, None);
+        // 落ちた窓のソケット：ファイルだけ残っている
+        drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
+        assert!(dir.join("3.sock").exists());
+        assert_eq!(choose(&dir, Some("s1"), &[]), Ok(dir.join("1.sock")));
+        assert!(!dir.join("3.sock").exists(), "応えないソケットは消す");
+        assert_eq!(choose(&dir, None, &["nobody".into(), "s1".into()]), Ok(dir.join("1.sock")), "環境変数の id");
+        assert_eq!(choose(&dir, Some("22"), &[]), Ok(dir.join("2.sock")), "窓の pid でも選べる");
+        let many = choose(&dir, Some("nobody"), &[]).unwrap_err();
+        assert!(many.contains("2 つ開いている") && many.contains("- pid 11: \"図11\" (session: s1)") && many.contains("- pid 22: \"図22\" (session: none)"), "{many}");
+        // 置き換わらなかった ${...} は除いてから選ぶ
+        assert_eq!((bare("s1${CODEX_THREAD_ID}"), bare("${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"), bare("a${b")), ("s1".into(), String::new(), "a${b".into()));
+        let agent = {
+            let dir = dir.clone();
+            std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"s1${CODEX_THREAD_ID}"}}}"#, &dir, &[]))
+        };
+        let ask = one.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        ask.reply.send(json!({"ok": true, "text": "一の窓"})).unwrap();
+        assert_eq!(agent.join().unwrap()[0]["result"]["content"][0]["text"], "一の窓");
+        drop(one);
+        assert_eq!(choose(&dir, Some("s1"), &[]), Ok(dir.join("2.sock")), "1 つなら、それ");
+        drop(two);
+        assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
+        assert!(choose(&dir.join("nowhere"), None, &[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

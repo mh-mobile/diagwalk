@@ -40,6 +40,7 @@ pub enum Mode {
     Found(Vec<usize>, &'static str),
 }
 
+#[derive(Clone, PartialEq, Debug)]
 pub struct CodeView {
     pub source: usize,
     pub lines: Result<Vec<String>, String>,
@@ -106,6 +107,36 @@ pub struct View {
     pub seen: Seen,
     canvas: Option<Canvas>,
     pub readable: f64,
+    /// この図を開いた会話の id（覚えていたものも）。MCP で窓を選ぶのに使う。記録がなくても持つ
+    pub conversation: Option<String>,
+    /// エージェントが指している：指す前に見ていた所と、添えた言葉
+    pub pointed: Option<(Spot, String)>,
+}
+
+/// 見ている所。エージェントが指す前のものを覚え、esc でそこへ戻す
+#[derive(PartialEq, Debug)]
+pub struct Spot {
+    at: usize,
+    mode: Mode,
+    play: bool,
+    clock: f64,
+    zoom: f64,
+    whole: bool,
+    cam: Option<(f64, f64)>,
+    aim: (f64, f64),
+    free: bool,
+    scroll: usize,
+    focus: Option<(usize, usize)>,
+    code: Option<CodeView>,
+}
+
+/// エージェントが指すもの。
+pub enum Target {
+    Node(usize),
+    /// 箱と、その何番目の根拠のコード
+    Code(usize, usize),
+    Edge(usize),
+    View(usize),
 }
 
 impl View {
@@ -146,6 +177,8 @@ impl View {
             seen: Seen::default(),
             canvas: None,
             readable,
+            conversation: None,
+            pointed: None,
         }
     }
 
@@ -384,6 +417,12 @@ impl View {
         if std::mem::take(&mut self.help) {
             return true;
         }
+        // エージェントが指していたら、esc で、指される前の所へ（コードも会話の選択も、そのときのまま）
+        if k.code == KeyCode::Esc && self.typing.is_none()
+            && let Some((before, _)) = self.pointed.take() {
+                self.put(before);
+                return true;
+            }
         if self.typing.is_none() && self.code.is_none() && self.focus.is_some() && self.talk_key(k.code) {
             return true;
         }
@@ -687,6 +726,9 @@ impl View {
 
     /// いまの状態と、そこから出る方法。
     pub fn state(&self) -> (&'static str, &'static str) {
+        if self.pointed.is_some() {
+            return (tr!("エージェントが指した", "The agent pointed here"), tr!("esc で元の所へ", "esc to go back"));
+        }
         let back = tr!("esc で全体へ", "esc to see it all");
         match (&self.mode, self.play) {
             (Mode::Play, true) => (tr!("再生中", "Playing"), tr!("space で止める", "space to pause")),
@@ -702,8 +744,57 @@ impl View {
         }
     }
 
+    // --- エージェントが指す ------------------------------------------------
+
+    pub fn spot(&self) -> Spot {
+        Spot {
+            at: self.at,
+            mode: self.mode.clone(),
+            play: self.play,
+            clock: self.clock,
+            zoom: self.zoom,
+            whole: self.whole,
+            cam: self.cam,
+            aim: self.aim,
+            free: self.free,
+            scroll: self.scroll,
+            focus: self.focus,
+            code: self.code.clone(),
+        }
+    }
+
+    fn put(&mut self, s: Spot) {
+        (self.at, self.mode, self.play, self.clock, self.zoom, self.whole) = (s.at, s.mode, s.play, s.clock, s.zoom, s.whole);
+        (self.cam, self.aim, self.free, self.scroll, self.focus, self.code) = (s.cam, s.aim, s.free, s.scroll, s.focus, s.code);
+    }
+
+    /// エージェントが、そこを指す。打っている間と、説明を見ている間は動かさない。
+    /// 何度指しても、esc で戻るのは、最初に指される前の所。
+    pub fn point(&mut self, to: Target, note: &str) -> Result<(), &'static str> {
+        match &self.typing {
+            Some(('/', _)) => return Err(tr!("いま検索を打っているので、画面を動かさなかった。少しして、もう一度", "The user is typing a search, so the screen wasn't moved. Try again shortly")),
+            Some(_) => return Err(tr!("いま質問を打っているので、画面を動かさなかった。少しして、もう一度", "The user is typing a question, so the screen wasn't moved. Try again shortly")),
+            None if self.help => return Err(tr!("いまキーの説明を開いているので、画面を動かさなかった。少しして、もう一度", "The user has the help open, so the screen wasn't moved. Try again shortly")),
+            None => {}
+        }
+        let before = self.pointed.take().map_or_else(|| self.spot(), |p| p.0);
+        self.code = None;
+        match to {
+            Target::Node(n) => self.go_to(Place::Node(n)),
+            Target::Code(n, source) => {
+                self.go_to(Place::Node(n));
+                self.open_code(source);
+            }
+            Target::Edge(n) => self.go_to(Place::Edge(n)),
+            Target::View(n) => (self.mode, self.free, self.scroll, self.focus) = (Mode::View(n), false, 0, None),
+        }
+        self.pointed = Some((before, flat(note)));
+        Ok(())
+    }
+
     /// 別の図から移ってきた。同じ名前の箱があれば、選びかたを引き継ぐ。
     pub fn come_from(&mut self, at: &str, mode: &Mode) {
+        self.pointed = None;
         (self.clock, self.code, self.free, self.focus, self.scroll) = (0.0, None, false, None, 0);
         self.say.clear();
         match (self.d.nodes.iter().position(|n| n.id == at), mode) {
@@ -1030,6 +1121,67 @@ pub mod tests {
         assert_eq!((v.at, v.mode.clone()), (1, Mode::Reach(Way::Up)));
         v.come_from("nobody", &Mode::Near);
         assert_eq!(v.mode, Mode::Play);
+    }
+
+    #[test]
+    fn esc_goes_back_to_where_the_user_was_before_the_agent_pointed() {
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "f".into(), line: 3, label: String::new() }]);
+        v.d.views.push(Sight { label: "見".into(), note: String::new(), focus: vec![0] });
+        // 読んでいたコードの、3 行目から
+        press(&mut v, "+u");
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false });
+        press(&mut v, "jj");
+        (v.free, v.cam, v.aim) = (true, Some((4.0, 5.0)), (4.0, 5.0));
+        let before = v.spot();
+        // 続けて何度指しても、esc 1 回で、最初に指される前へ
+        v.point(Target::Node(1), "ここ\u{1b}[31m\nを見る").unwrap();
+        assert_eq!((v.at, v.mode.clone(), v.code.is_none(), v.free, v.pointed.as_ref().unwrap().1.as_str()), (1, Mode::Near, true, false, "ここ[31m を見る"));
+        assert_eq!(v.state().0, "エージェントが指した");
+        v.point(Target::Edge(1), "").unwrap();
+        assert_eq!(v.mode, Mode::Step(1));
+        v.point(Target::Code(0, 0), "").unwrap();
+        assert!(v.code.is_some());
+        press(&mut v, "j");
+        v.point(Target::View(0), "次").unwrap();
+        assert_eq!((v.mode.clone(), v.pointed.as_ref().unwrap().1.as_str()), (Mode::View(0), "次"));
+        press(&mut v, "→");
+        press(&mut v, "\x1b");
+        assert_eq!(v.spot(), before);
+        assert!(v.pointed.is_none() && v.code.as_ref().is_some_and(|c| c.top == 2));
+        press(&mut v, "\x1b\x1b");
+        assert_eq!((v.mode.clone(), v.play), (Mode::Play, true), "そのあとの esc は、いつもどおり");
+        // シーケンス図：止めていた手も戻る
+        let mut s = serial(3);
+        s.tick(BEAT + 0.3);
+        let before = s.spot();
+        s.point(Target::Edge(2), "").unwrap();
+        assert_eq!((s.step(), s.play), (Some(2), false));
+        press(&mut s, "\x1b");
+        assert_eq!(s.spot(), before);
+        assert!(s.play);
+    }
+
+    #[test]
+    fn the_agent_doesnt_move_the_screen_while_the_user_types_or_reads_the_help() {
+        let mut v = view();
+        for (keys, why) in [("?あ", "質問"), ("/b", "検索"), ("h", "説明")] {
+            press(&mut v, keys);
+            let before = v.spot();
+            assert!(v.point(Target::Node(2), "").is_err_and(|e| e.contains(why)), "{keys}");
+            assert!(v.spot() == before && v.pointed.is_none(), "{keys}");
+            press(&mut v, "\x1b");
+        }
+        // 指したあとに打ちはじめたら、esc はまず打つのをやめる
+        v.point(Target::Node(2), "").unwrap();
+        press(&mut v, "?\x1b");
+        assert!(v.typing.is_none() && v.pointed.is_some());
+        press(&mut v, "\x1b");
+        assert!(v.pointed.is_none() && v.at == 0);
+        // 別の図へ移ったら、指したことは忘れる
+        v.point(Target::Node(2), "").unwrap();
+        v.come_from("a", &Mode::Near);
+        assert!(v.pointed.is_none());
     }
 
     #[test]
