@@ -65,19 +65,23 @@ fn secret(s: &str) -> bool {
 fn hidden(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     let ext = name.rsplit_once('.').map_or("", |n| n.1);
-    let stem = name.split('.').find(|s| !s.is_empty()).unwrap_or("");
+    // A data file (not code) named for secrets: secrets.yml, dbCredentials.json, secret_key.txt
+    let data = ["", "json", "yaml", "yml", "toml", "txt", "md", "ini", "cfg", "conf", "xml", "properties", "plist"].contains(&ext);
+    let stem = path.rsplit('/').next().unwrap_or(path).split('.').find(|s| !s.is_empty()).unwrap_or("");
     name == ".env" || [".env.", ".env-", ".env_"].iter().any(|p| name.starts_with(p)) || [".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials"].contains(&name.as_str())
         || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|p| name.starts_with(p))
-        || words(stem).iter().any(|w| ["secret", "secrets", "credential", "credentials"].contains(&w.as_str()))
+        || data && words(stem).iter().any(|w| ["secret", "secrets", "credential", "credentials"].contains(&w.as_str()))
         || ["pem", "key", "p12", "pfx", "jks", "keystore", "env"].contains(&ext)
 }
 
 /// A line that sets a secret to a value keeps its name, not the value: from that = or : on, it is hidden.
-/// Every = : := ?= += ||= => is looked at; the name is the word just before it. The value counts when it holds a
-/// quoted string (a Rust lifetime `&'a` isn't one) or starts with a number, or (not after =>) is a bare word as in .env, YAML and query strings
-/// (`password: hunter2`, `export TOKEN=abc;`, `api_key=x&y=1`). Code isn't (`tokens: &[Token]`,
-/// `token = lexer.next_token()`, `secrets => none`).
+/// Every = : := ?= += ||= => is looked at; the name is the word just before it. The value counts when it starts
+/// with a number, holds a quoted string, or (not after =>) is a bare word as in .env, YAML and query strings
+/// (`password: hunter2`, `api_key=x&y=1`). Code isn't: a statement (`;` at the end, `&` first), calls and types
+/// (`tokens: &[Token]`, `token = lexer.next_token()`, `password: str`), the same name or a field
+/// (`self.token = token`, `key = cfg.api_key`). A password in a URL or a Bearer token is hidden whatever the name.
 fn mask(text: &str) -> String {
+    const TYPES: &[&str] = &["str", "string", "String", "bytes", "int", "number", "bool", "boolean", "any", "None", "null", "nil", "undefined"];
     let b = text.as_bytes();
     for (i, &c) in b.iter().enumerate() {
         let (before, after) = (i.checked_sub(1).map(|j| b[j]), b.get(i + 1).copied());
@@ -93,15 +97,44 @@ fn mask(text: &str) -> String {
         let name = text[..i].trim_end_matches([':', '?', '+', '|', '&']).trim_end().trim_end_matches(['"', '\'']);
         let name = &name[name.rfind(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).map_or(0, |j| j + 1)..];
         let value = text[i + 1..].trim_start_matches('>').trim();
-        let literal = value.starts_with(|c: char| c.is_ascii_digit()) || value.contains(['"', '`'])
-            || value.match_indices('\'').any(|(j, _)| !value[..j].ends_with(['&', '<']))
-            || !arrow && !value.is_empty() && !value.contains(|c: char| "()[]{}<>,".contains(c));
+        // A field or a variable: lower-case words joined by dots
+        let field = value.split('.').all(|w| w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && w.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'));
+        let bare = !arrow && !value.is_empty() && !value.ends_with(';') && !value.starts_with('&') && !value.contains(|c: char| "()[]{}<>,".contains(c))
+            && !TYPES.contains(&value) && !(field && (value.contains('.') || words(name).last() == words(value).last()));
+        let literal = value.starts_with(|c: char| c.is_ascii_digit()) || quoted(value) || bare;
         if literal && secret(name) {
             let end = if arrow { i + 1 } else { i };
             return format!("{} ***", &text[..=end]);
         }
     }
-    text.into()
+    let mut s = text.to_string();
+    // scheme://user:password@host
+    if let Some(a) = s.find("://").map(|a| a + 3)
+        && let Some(at) = s[a..].find('@').map(|at| a + at)
+        && !s[a..at].contains(['/', ' '])
+        && let Some(c) = s[a..at].find(':').map(|c| a + c + 1)
+    {
+        s.replace_range(c..at, "***");
+    }
+    if let Some(t) = s.find("Bearer ").map(|t| t + 7) {
+        let end = s[t..].find(|c: char| c.is_whitespace() || "\"'`,;)".contains(c)).map_or(s.len(), |e| t + e);
+        if end > t {
+            s.replace_range(t..end, "***");
+        }
+    }
+    s
+}
+
+/// A quoted string in a value: at its start, or an argument or a fallback (after `(` `,` `|` `?` `:`), and closed.
+/// Not a Rust lifetime (`&'a str`, `Token<'a, 'b>`), a char compared (`c == 'x'`), an index (`h['k']`) or an apostrophe
+/// in a comment. Double quotes and backticks anywhere.
+fn quoted(value: &str) -> bool {
+    value.contains(['"', '`'])
+        || value.match_indices('\'').any(|(j, _)| {
+            let before = value[..j].trim_end();
+            let rest = &value[j + 1..];
+            (before.is_empty() || before.ends_with(['(', ',', '|', '?', ':'])) && rest.find('\'').is_some_and(|k| k > 0 && !rest[k + 1..].starts_with(|c: char| c.is_alphanumeric()))
+        })
 }
 
 /// Words that look like names (contain `_` or have a capital letter after the first). Ordinary English words aren't picked.
@@ -250,6 +283,7 @@ mod tests {
             ("auth/password_reset.rs", false), ("app/passwords_controller.rb", false),
             (".env", true), ("config/.env.local", true), ("keys/id_rsa", true), (".npmrc", true), ("certs/server.pem", true), ("tls.key", true), ("docs/secrets.md", true), ("credentials.json", true),
             ("deploy/prod.env", true), (".env-local", true), (".env_prod", true), ("config/secret_key.txt", true), ("app/secretary.rb", false),
+            ("config/dbCredentials.json", true), ("creds/secret", true), ("src/credential_provider.rs", false), ("auth/client_secret.rs", false), ("app/secrets_controller.rb", false),
         ] {
             assert_eq!(hidden(path), is, "{path}");
         }
@@ -268,14 +302,13 @@ mod tests {
             ("password: hunter2", "password: ***"),
             ("export API_TOKEN=abc", "export API_TOKEN= ***"),
             ("passwd\t=\tp", "passwd\t= ***"),
-            // A quoted value anywhere after it, an arrow or a compound assignment, a value ended by ; or &
+            // A quoted value as an argument or a fallback, an arrow or a compound assignment, a value before &
             ("api_key = os.environ.get('API_KEY', 'sk-live-1')", "api_key = ***"),
             ("const API_KEY = process.env.KEY || 'sk-live-1';", "const API_KEY = ***"),
             ("  password: ENV.fetch('X', 'hunter2')", "  password: ***"),
             ("  'password' => 'hunter2',", "  'password' => ***"),
             ("  :password => \"hunter2\",", "  :password => ***"),
             ("GET /x?api_key=sk-1&x=1", "GET /x?api_key= ***"),
-            ("export TOKEN=abc;", "export TOKEN= ***"),
             ("token += \"abc\"", "token += ***"),
             ("token ||= \"abc\"", "token ||= ***"),
             // Code that only names one
@@ -290,6 +323,26 @@ mod tests {
             ("token: Token::Eof,", "token: Token::Eof,"),
             ("fn auth<'a>(token: &'a str) -> Foo<'a> {", "fn auth<'a>(token: &'a str) -> Foo<'a> {"),
             ("    token => token.trim(),", "    token => token.trim(),"),
+            // Statements, fields, the same name, types, a char compared, an index, a comment's apostrophe, lifetimes
+            ("this.token = token;", "this.token = token;"),
+            ("self.password = password", "self.password = password"),
+            ("  token: string;", "  token: string;"),
+            ("  password?: string;", "  password?: string;"),
+            ("    password: str", "    password: str"),
+            ("let token = self.token;", "let token = self.token;"),
+            ("let password = &args.password;", "let password = &args.password;"),
+            ("key = cfg.api_key", "key = cfg.api_key"),
+            ("token: Option<String>, // the agent's token", "token: Option<String>, // the agent's token"),
+            ("token = get_token()  # don't log it", "token = get_token()  # don't log it"),
+            ("auth_token = req.headers['authorization']", "auth_token = req.headers['authorization']"),
+            ("let api_key = c == 'x';", "let api_key = c == 'x';"),
+            ("fn parse(token: Token<'a, 'b>) -> Ast<'a> {", "fn parse(token: Token<'a, 'b>) -> Ast<'a> {"),
+            // Whatever the name: a password in a URL, a Bearer token
+            ("DATABASE_URL=postgres://app:hunter2@db:5432/x", "DATABASE_URL=postgres://app:***@db:5432/x"),
+            ("  \"Authorization\": \"Bearer sk-abc\",", "  \"Authorization\": \"Bearer ***\","),
+            ("see https://example.com:8080/a@b", "see https://example.com:8080/a@b"),
+            ("    token: &str", "    token: &str"),
+            ("token = session.current", "token = session.current"),
             ("    def verify_password(self, raw: str) -> bool:", "    def verify_password(self, raw: str) -> bool:"),
         ] {
             assert_eq!(mask(line), shown, "{line}");
