@@ -65,6 +65,31 @@ You can also open diagrams directly:
 ~/diagwalk/run --help
 ```
 
+## Let the agent see your screen (MCP)
+
+`diagwalk mcp` is an MCP server. Register it, and the agent in your conversation can
+see what you are looking at in the diagwalk window beside it, and point at things
+there. Build once (`~/diagwalk/run --help` does it), then register the built binary,
+not `run` (Codex waits only 10 seconds for an MCP server to start):
+
+```sh
+claude mcp add --scope user diagwalk -- ~/diagwalk/target/release/diagwalk mcp   # Claude Code
+codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                  # Codex
+```
+
+- **`look`:** what you are looking at now: the selected box or line, the mode,
+  highlighted boxes, the code on screen, the question you are typing, and the Q&A
+  there. Ask "what does this do?" and the agent knows what "this" is.
+- **`diagram`:** every box, line, view and cited source, with ids.
+- **`show`:** the agent moves your screen to a box, a line, a view or the cited code
+  while it explains, with a short note. `esc` takes you back to where you were. It
+  won't move the screen while you are typing.
+- **`answer`:** the agent attaches an answer to a place on the diagram. It is saved
+  with your other Q&A, marked "from the conversation".
+
+With several windows open, the agent picks the one opened from its conversation
+(`--session`).
+
 ## What leaves your machine
 
 Diagrams, notes and Q&A are stored locally in `~/.diagwalk`. When you ask a
@@ -78,6 +103,10 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
   and any files the agent reads. Claude is limited to Read, Grep and Glob inside
   `--repo`. Codex runs read-only, but its sandbox does not limit which files it can
   read.
+- **MCP (`look`, `diagram`), if you register it:** the agent gets what is on your
+  screen: the diagram, the selected place, the code lines visible in the code view,
+  what you are typing, and the Q&A there. It goes to the agent's model provider like
+  the rest of the conversation.
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
 `git grep` hits.
@@ -102,4 +131,5 @@ archify の図を、ターミナルで動かしながら読む道具です。Cla
 `/diagwalk <理解したいこと>` と打つと、エージェントが調べて図を作り、会話の隣に開きます。
 箱や線を選ぶ、1 手ずつ再生する、根拠のコードを見る、その場所で質問する、同じ状態の
 HTML を開く、ができます。入れ方は上の Install、`?` で外に渡るものは
-「What leaves your machine」を見てください。
+「What leaves your machine」を見てください。MCP サーバーを登録すると、エージェントが
+diagwalk で見ている所を見て、指し、答えを図に残せます（「Let the agent see your screen」）。
