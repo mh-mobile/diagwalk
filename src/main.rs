@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture
 use ratatui::crossterm::{cursor, execute, style::Print, terminal};
 use ratatui::layout::Position;
 use std::io::{IsTerminal, Write, stdout};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,26 +82,41 @@ struct Args {
     session: Option<String>,
     print: Option<f64>,
     help: bool,
+    /// What was given but isn't used, and why (said on opening)
+    dropped: Vec<String>,
 }
 
-fn args(list: impl Iterator<Item = String>) -> Result<Args, String> {
+/// The arguments as the OS gives them: a path that isn't UTF-8 is still a path.
+fn args(list: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut a = Args::default();
     let mut list = list.peekable();
+    // A flag is never taken as the value of the one before it
+    let not_flag = |s: &OsString| !s.to_string_lossy().starts_with('-');
     while let Some(s) = list.next() {
-        match s.as_str() {
-            "-h" | "--help" => a.help = true,
-            "--repo" => a.repo = Some(list.next().ok_or(tr!("--repo の後に、リポジトリの場所が要る", "--repo needs the repository's path after it"))?.into()),
-            // 置き換わらなかった ${CLAUDE_SESSION_ID} などは、黙って捨てる（なくても開ける）
-            "--session" => a.session = list.next().filter(|s| is_id(s)),
-            "--print" => {
-                let cols = list.peek().and_then(|n| n.parse::<f64>().ok());
+        match s.to_str() {
+            Some("-h" | "--help") => a.help = true,
+            Some("--repo") => a.repo = Some(list.next_if(not_flag).ok_or(tr!("--repo の後に、リポジトリの場所が要る", "--repo needs the repository's path after it"))?.into()),
+            Some("--session") => match list.next_if(not_flag) {
+                Some(id) if id.to_str().is_some_and(is_id) => a.session = id.into_string().ok(),
+                // 置き換わらなかった ${CLAUDE_SESSION_ID} などは捨てる（なくても開ける）。そう言う
+                given => a.dropped.push(match given {
+                    Some(v) if ja() => format!("--session の {} は会話の id ではないので、使わない", v.to_string_lossy()),
+                    Some(v) => format!("--session {} isn't a conversation id, so it isn't used", v.to_string_lossy()),
+                    None => tr!("--session の後に会話の id がないので、使わない", "--session has no conversation id after it, so it isn't used").into(),
+                }),
+            },
+            Some("--print") => {
+                let cols = list.peek().and_then(|n| n.to_str()?.parse::<f64>().ok());
                 if cols.is_some() {
                     list.next();
                 }
+                if cols.is_some_and(|c| !c.is_finite()) {
+                    return Err(tr!("--print の桁数は数で", "--print takes a number of columns").into());
+                }
                 a.print = Some(cols.unwrap_or(100.0).clamp(20.0, 1000.0));
             }
-            s if s.starts_with('-') => return Err(if ja() { format!("{s} は分からない") } else { format!("unknown option: {s}") }),
-            s => a.files.push(s.into()),
+            Some(s) if s.starts_with('-') => return Err(if ja() { format!("{s} は分からない") } else { format!("unknown option: {s}") }),
+            _ => a.files.push(s.into()),
         }
     }
     Ok(a)
@@ -135,6 +151,9 @@ fn newest(home: &Path) -> Option<PathBuf> {
 /// そのときは diagwalk が選んだ図なので、渡された --repo と --session は覚えさせない（前に覚えたものを読むだけ）。
 fn choose(a: &mut Args, home: &Path) -> Result<Vec<PathBuf>, String> {
     if a.files.is_empty() {
+        if a.repo.is_some() || a.session.is_some() {
+            a.dropped.push(tr!("図を渡していないので、--repo と --session は使わない（図かフォルダーと一緒に渡す）", "No diagram was given, so --repo and --session aren't used (give them with a diagram or a folder)").into());
+        }
         (a.repo, a.session) = (None, None);
         return newest(home).map(|d| diagrams(&d)).ok_or_else(|| {
             if ja() {
@@ -144,13 +163,25 @@ fn choose(a: &mut Args, home: &Path) -> Result<Vec<PathBuf>, String> {
             }
         });
     }
+    if let Some(r) = a.repo.as_ref().filter(|r| !r.is_dir()) {
+        return Err(if ja() { format!("--repo の {} はフォルダーではない", r.display()) } else { format!("--repo {} isn't a folder", r.display()) });
+    }
     Ok(a.files.iter().flat_map(|f| if f.is_dir() { diagrams(f) } else { vec![f.clone()] }).filter(|f| is_diagram(f)).collect())
+}
+
+/// A memo beside a diagram is written only over nothing or over a memo: never over a file that holds
+/// something else (a diagram passed as `x.repo`, say). like: what the memo holds.
+fn ours(memo: &Path, like: fn(&str) -> bool) -> bool {
+    match std::fs::read(memo) {
+        Ok(b) => std::str::from_utf8(&b).is_ok_and(|s| s.trim().is_empty() || like(s.trim())),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// 図を作った会話の id を、図の隣に覚えておく。渡されなければ、前に覚えたもの。
 fn remember(file: &Path, session: Option<&str>) -> Option<String> {
     let memo = file.with_extension("session");
-    if let Some(s) = session {
+    if let Some(s) = session.filter(|_| ours(&memo, is_id)) {
         let _ = std::fs::write(&memo, s);
     }
     session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()).filter(|s| is_id(s)))
@@ -160,9 +191,7 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     // 一度渡されたリポジトリを、次からも使う
     let memo = file.with_extension("repo");
     let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
-    if let Some(full) = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir()) {
-        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
-    }
+    let given = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir());
     let repo = repo.or(known.as_deref());
     let mut data = None;
     let mut page = file.to_path_buf();
@@ -176,6 +205,10 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         data = Some(json);
     }
     let mut d = svg::read(&std::fs::read_to_string(&page).map_err(|e| e.to_string())?)?;
+    // Remembered only for a diagram that opened
+    if let Some(full) = given.filter(|_| ours(&memo, |s| s.starts_with('/') && !s.contains('\n'))) {
+        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
+    }
     if let Some(data) = &data {
         svg::add_views(&mut d, data);
     }
@@ -229,10 +262,10 @@ fn main() -> ExitCode {
 
 fn start() -> Result<(), String> {
     // MCP サーバー：標準出力には JSON-RPC だけ
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::serve().map_err(|e| e.to_string());
     }
-    let mut a = args(std::env::args().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
+    let mut a = args(std::env::args_os().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {
         println!("{}", help());
         return Ok(());
@@ -262,15 +295,13 @@ fn start() -> Result<(), String> {
         let n = bad.len();
         tell(&mut views[0].say, if ja() { format!("開けなかった図が {n} 枚ある（終わると理由が出る）") } else { format!("{n} diagrams couldn't be opened (why is shown when you quit)") });
     }
+    for d in &a.dropped {
+        eprintln!("{d}");
+        notices.push(d.clone());
+        tell(&mut views[0].say, d.clone());
+    }
     if let Some(cols) = a.print {
-        let mut out = stdout().lock();
-        for v in &views {
-            let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
-            if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
-                break; // 読み手が先に閉じた
-            }
-        }
-        return Ok(());
+        return print(&views, cols, &mut stdout().lock(), !bad.is_empty());
     }
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
@@ -328,6 +359,17 @@ fn start() -> Result<(), String> {
         let _ = writeln!(stdout(), "{what}{}{}", tr!("：", ": "), path.display());
     }
     if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+}
+
+/// --print: the diagrams as text. Err (so the exit status says so) when some couldn't be opened.
+fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Result<(), String> {
+    for v in views {
+        let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
+        if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
+            break; // 読み手が先に閉じた
+        }
+    }
+    if failed { Err(tr!("開けなかった図がある（理由は上に）", "Some diagrams couldn't be opened (why is above)").into()) } else { Ok(()) }
 }
 
 /// 罫線を全角で出す端末か。
@@ -576,7 +618,7 @@ mod tests {
     use super::*;
 
     fn parse(s: &str) -> Result<Args, String> {
-        args(s.split_whitespace().map(String::from))
+        args(s.split_whitespace().map(OsString::from))
     }
 
     #[test]
@@ -589,6 +631,20 @@ mod tests {
         }
         assert!(parse("").unwrap().files.is_empty());
         assert!(parse("--help").unwrap().help);
+        // A path that isn't UTF-8 is a path, not a crash
+        use std::os::unix::ffi::OsStringExt;
+        let odd = OsString::from_vec(b"a\xff.json".to_vec());
+        assert_eq!(args([odd.clone()].into_iter()).unwrap().files, [PathBuf::from(odd)]);
+        // --session doesn't take the next flag as its id, and says it is dropped
+        let a = parse("--session --repo /r a.json").unwrap();
+        assert_eq!((a.repo, a.session, a.files.len()), (Some("/r".into()), None, 1));
+        assert!(a.dropped[0].contains("会話の id がない"), "{:?}", a.dropped);
+        assert!(parse("--session ${CLAUDE_SESSION_ID} a.json").unwrap().dropped[0].contains("${CLAUDE_SESSION_ID} は会話の id ではない"));
+        // Columns are a number
+        assert!(parse("--repo --print a.json").is_err(), "a flag isn't the repository");
+        for bad in ["--print nan a.json", "--print inf a.json"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         let id = "3001a980-f25f-4182-beda-e82d8010abd5";
         assert_eq!(parse(&format!("a.json --session {id}")).unwrap().session.as_deref(), Some(id));
         for bad in ["--session ${CLAUDE_SESSION_ID}", "--session", "--session ../../x"] {
@@ -662,8 +718,11 @@ mod tests {
         let mut a = Args { repo: Some("/r".into()), session: Some("3001a980-f25f-4182-beda-e82d8010abd5".into()), ..Default::default() };
         assert_eq!(names(choose(&mut a, &home).unwrap()), ["a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json"], "直下の図の JSON がいちばん新しい話題");
         assert_eq!((a.repo, a.session), (None, None), "選んだ図には、渡された --repo と --session を覚えさせない");
+        assert!(a.dropped[0].contains("--repo と --session は使わない"), "and says so");
         let given = ["b-old", "x.json", "x.talk.json", "a-new/", "b-old/a.delivery.json", "b-old/.dot"].map(|f| home.join(f)).to_vec();
-        let opened = names(choose(&mut Args { files: given, repo: Some("/r".into()), ..Default::default() }, &home).unwrap());
+        let opened = names(choose(&mut Args { files: given.clone(), repo: Some(home.clone()), ..Default::default() }, &home).unwrap());
+        let not_a_folder = choose(&mut Args { files: given, repo: Some(home.join("top.json")), ..Default::default() }, &home).unwrap_err();
+        assert!(not_a_folder.contains("フォルダーではない"), "{not_a_folder}");
         assert_eq!(opened, ["b-old/a.json", "b-old/m.json", "b-old/z.json", "x.json", "a-new/1-a.json", "a-new/2-b.json", "a-new/3-c.json", "b-old/.dot/d.json"]);
         for gone in ["a-new", "b-old"] {
             std::fs::remove_dir_all(home.join(gone)).unwrap();
@@ -671,6 +730,33 @@ mod tests {
         assert!(none(&mut Args::default()).contains("/diagwalk"), "直下の図と run/ は話題ではない");
         std::fs::remove_dir_all(&home).unwrap();
         assert!(none(&mut Args::default()).contains("/diagwalk"));
+    }
+
+    #[test]
+    fn a_memo_is_written_only_for_a_diagram_that_opened_and_never_over_another_file() {
+        let dir = std::env::temp_dir().join(format!("diagwalk-memo-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("r")).unwrap();
+        let id = "3001a980-f25f-4182-beda-e82d8010abd5";
+        // A diagram that can't be read
+        std::fs::write(dir.join("bad.html"), "not a diagram").unwrap();
+        assert!(load(&dir.join("bad.html"), Some(&dir.join("r")), Some(id)).is_err());
+        assert!(!dir.join("bad.repo").exists());
+        // A diagram whose name is the memo's
+        let html = svg::tests::page(900, 400, &svg::tests::boxed("a", 1, 1, "A"));
+        for f in ["x.repo", "x.session"] {
+            std::fs::write(dir.join(f), &html).unwrap();
+            load(&dir.join(f), Some(&dir.join("r")), Some(id)).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), html, "{f}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn printing_says_with_its_exit_status_that_a_diagram_failed() {
+        let mut out = vec![];
+        assert!(print(&[view::tests::view()], 80.0, &mut out, false).is_ok());
+        assert!(String::from_utf8(out).unwrap().contains("待ち受け"));
+        assert!(print(&[view::tests::view()], 80.0, &mut vec![], true).is_err());
     }
 
     #[test]
