@@ -1017,9 +1017,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_closed_pane_is_seen_as_a_hangup() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+    /// Runs a test again in a child process, alone: there, no other test spawns a process that could inherit a pty's
+    /// fd (its other end kept open would never hang up), and the test may end the process. None when in the child.
+    fn alone(name: &str) -> Option<std::process::Output> {
+        if std::env::var_os("DIAGWALK_ALONE").is_some() {
+            return None;
+        }
+        Some(std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("DIAGWALK_ALONE", "1").output().unwrap())
+    }
+
+    /// A new pty: (the terminal's end, the program's end).
+    fn pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
         #[cfg_attr(target_os = "linux", link(name = "util"))]
         unsafe extern "C" {
             fn openpty(master: *mut i32, slave: *mut i32, name: *mut std::ffi::c_char, term: *const std::ffi::c_void, size: *const std::ffi::c_void) -> i32;
@@ -1027,7 +1036,18 @@ mod tests {
         let (mut m, mut s) = (-1, -1);
         // SAFETY: openpty fills in two new fds, owned below
         assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
-        let (master, _slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(m), std::os::fd::OwnedFd::from_raw_fd(s)) }
+    }
+
+    #[test]
+    fn a_closed_pane_is_seen_as_a_hangup() {
+        use std::os::fd::AsRawFd;
+        if let Some(out) = alone("tests::a_closed_pane_is_seen_as_a_hangup") {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        let (master, slave) = pty();
+        let s = slave.as_raw_fd();
         assert!(!hung_up(s, 0), "a live terminal with nothing typed");
         std::fs::File::from(master.try_clone().unwrap()).write_all(b"x\n").unwrap();
         assert!(!hung_up(s, 100), "a live terminal with something typed");
