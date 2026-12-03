@@ -64,7 +64,7 @@ fn help_keys() -> Keys {
         ("v", tr!("見どころ（JSON から開いたとき）", "views (when opened from JSON)")),
         ("o", tr!("根拠のコードを読む", "read the cited code")),
         ("?", tr!("いま見ている箱や手について聞く（4 つまで同時に）", "ask about the box or step in view (4 at once)")),
-        ("? tab", tr!("深く聞く。もう一度 tab で、隣の会話に聞く（diagwalk mcp のある会話が開いているとき）", "ask deep; tab again asks the conversation (while it is open, with diagwalk mcp)")),
+        ("? tab", tr!("深く聞く。もう一度で、開いている隣の会話に聞く", "ask deep; tab again: ask the conversation, if open")),
         ("t", tr!("答えの文を選び、その文について聞く", "pick a sentence in an answer and ask about it")),
         ("] / [", tr!("質問のある場所を順に見る", "go through the places with questions")),
         ("a", tr!("答えに出てきた箱を光らせる", "light up the boxes named in the answer")),
