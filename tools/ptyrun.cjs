@@ -6,7 +6,7 @@ const [out, term, cols, rows, keysJson, total, dashes, ...cmd] = process.argv.sl
 if (dashes !== '--' || !cmd.length) { console.error('usage: ptyrun.cjs out.json TERM cols rows keys secs -- cmd...'); process.exit(2); }
 const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 // Node's pipe is a socket, which script doesn't accept, so cat turns it into a real pipe
-// When the program exits, cat would keep sh waiting until the time is up: kill the group (sh, cat) then
+// When the program exits, cat would keep sh waiting until the time is up, so kill the group (sh, cat) then
 const inner = `stty cols ${+cols} rows ${+rows}; sleep .2; exec ${cmd.map(q).join(' ')}`;
 const p = spawn('sh', ['-c', `cat | { script -q /dev/null sh -c ${q(inner)}; kill 0; }`], {
   env: { ...process.env, TERM: term, LANG: process.env.LANG || 'ja_JP.UTF-8', COLORTERM: 'truecolor' }, // pass LANG to get that language

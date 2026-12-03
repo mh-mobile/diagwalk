@@ -75,7 +75,7 @@ pub struct View {
     pub d: Diagram,
     pub page: PathBuf,
     pub repo: Option<PathBuf>,
-    /// The claude conversation that made the diagram. Copied and continued for a deep question
+    /// The agent conversation (Claude or Codex) that made the diagram. Copied and continued for a deep question
     pub session: Option<String>,
     /// The agent that answers questions. The one whose conversation made the diagram
     pub agent: Agent,
