@@ -531,10 +531,7 @@ fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let by = wheel(kind == MouseEventKind::ScrollUp);
             if v.seen.panel.contains(p) {
-                // 会話は終わりから数えている
-                let by = if v.items().is_empty() { by } else { -by };
-                v.focus = None;
-                v.scroll = v.scroll.saturating_add_signed(by as isize);
+                v.scroll_panel(by as isize);
             } else if let Some(c) = &mut v.code {
                 let most = c.lines.as_ref().map_or(0, |l| l.len().saturating_sub(1));
                 c.top = c.top.saturating_add_signed(by as isize).min(most);

@@ -1047,6 +1047,23 @@ mod tests {
     }
 
     #[test]
+    fn page_keys_go_the_right_way_over_questions_too() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let page = |v: &mut View, k: KeyCode| v.key(KeyEvent::new(k, KeyModifiers::NONE));
+        let mut v = view();
+        v.talk.push(said(Place::Whole, None, "問", &(0..80).map(|i| format!("行{i}x\n")).collect::<String>()));
+        assert!(text(&screen(&mut v, 140, 30)).contains("行 79x"), "starts at the end");
+        page(&mut v, KeyCode::PageUp);
+        assert!(!text(&screen(&mut v, 140, 30)).contains("行 79x"), "up, away from the end");
+        page(&mut v, KeyCode::PageDown);
+        assert!(text(&screen(&mut v, 140, 30)).contains("行 79x"), "down, back to it");
+        // Without questions, down is down
+        let mut w = view();
+        page(&mut w, KeyCode::PageDown);
+        assert_eq!(w.scroll, 8);
+    }
+
+    #[test]
     fn the_sentence_chosen_is_always_in_sight() {
         let mut v = view();
         v.talk.push(said(Place::Whole, None, "問", &(0..80).map(|i| format!("文{i}です。")).collect::<String>()));

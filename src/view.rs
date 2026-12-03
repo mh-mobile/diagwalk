@@ -8,7 +8,7 @@ use crate::graph::{self, Lit, Way};
 use crate::page;
 use crate::svg::{Diagram, Owner};
 use crate::talk::{self, AT_ONCE, Place, Talk};
-use crate::text::{flat, ja};
+use crate::text::{flat, ja, trim};
 use crate::tr;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -106,7 +106,10 @@ pub struct View {
     pub from: Option<(usize, usize)>,
     /// いちばん新しく聞いたもの
     pub latest: Option<usize>,
-    sure: bool,
+    /// The question the first x was pressed on: x again right after deletes it
+    sure: Option<usize>,
+    /// What the last x x deleted: esc as the very next key brings it back
+    undo: Vec<usize>,
     pub help: bool,
     pub say: String,
     pub serial: bool,
@@ -184,7 +187,8 @@ impl View {
             focus: None,
             from: None,
             latest: None,
-            sure: false,
+            sure: None,
+            undo: vec![],
             help: false,
             say: String::new(),
             serial,
@@ -401,23 +405,27 @@ impl View {
     }
 
     /// 会話を選んでいるときのキー。
-    fn talk_key(&mut self, k: KeyCode) -> bool {
+    /// sure: the question x was pressed on with the key before this one.
+    fn talk_key(&mut self, k: KeyCode, sure: Option<usize>) -> bool {
         let items = self.items();
         let Some(f) = self.focus else { return false };
         let i = items.iter().position(|&x| x == f).unwrap_or(0);
-        let sure = std::mem::take(&mut self.sure);
         match k {
             KeyCode::Down | KeyCode::Char('j') => self.focus = items.get(i + 1).or(items.last()).copied(),
             KeyCode::Up | KeyCode::Char('k') => self.focus = items.get(i.saturating_sub(1)).copied(),
-            KeyCode::Enter | KeyCode::Char('?') => self.type_question(Some((f.0, f.1.saturating_sub(1)))),
-            KeyCode::Char('x') if sure => {
+            // On the question's own row there is no sentence to ask about: a new question here
+            KeyCode::Enter | KeyCode::Char('?') => self.type_question(f.1.checked_sub(1).map(|s| (f.0, s))),
+            KeyCode::Char('x') if sure == Some(f.0) => {
+                let was: Vec<bool> = self.talk.iter().map(|t| t.gone).collect();
                 talk::remove(&mut self.talk, f.0);
+                self.undo = (0..was.len()).filter(|&i| self.talk[i].gone && !was[i]).collect();
                 self.dirty = true;
                 self.focus = None;
                 self.focus = self.items().first().copied();
+                self.say = tr!("消した（すぐ esc で戻す）", "Deleted (esc right now brings it back)").into();
             }
             KeyCode::Char('x') => {
-                self.sure = true;
+                self.sure = Some(f.0);
                 self.say = tr!("もう一度 x で、この問答と枝を消す", "x again deletes this question and its branches").into();
             }
             KeyCode::Char('t') | KeyCode::Esc => self.focus = None,
@@ -480,11 +488,42 @@ impl View {
 
     /// 押されたキー。終わるなら false。
     pub fn key(&mut self, k: KeyEvent) -> bool {
+        // What changed without a key (the mouse, the agent, a sequence playing on) is tidied first
+        self.tidy();
+        let on = self.act(k);
+        self.tidy();
+        on
+    }
+
+    /// Lets go of what no longer applies: a pick that isn't on the panel (the place moved on),
+    /// and the sentence quoted and the playing to resume, once nothing is typed.
+    fn tidy(&mut self) {
+        if self.focus.is_some_and(|f| !self.items().contains(&f)) {
+            self.focus = None;
+        }
+        if self.typing.is_none() {
+            (self.from, self.resume) = (None, false);
+        }
+    }
+
+    fn act(&mut self, k: KeyEvent) -> bool {
+        // x x and esc after it only count as the very next key
+        let (sure, undo) = (self.sure.take(), std::mem::take(&mut self.undo));
         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c')) {
             return false;
         }
         self.say.clear();
         if std::mem::take(&mut self.help) {
+            return true;
+        }
+        if k.code == KeyCode::Esc && self.typing.is_none() && !undo.is_empty() {
+            // One that was still waiting lost its agent when deleted: it comes back as failed
+            for &n in &undo {
+                self.talk[n].gone = false;
+                self.talk[n].stop();
+            }
+            (self.focus, self.dirty) = (Some((undo[0], 0)), true);
+            self.say = tr!("消した問答を戻した", "The deleted question is back").into();
             return true;
         }
         // エージェントが指していたら、esc で、指される前の所へ（コードも会話の選択も、そのときのまま）
@@ -493,7 +532,7 @@ impl View {
                 self.put(before);
                 return true;
             }
-        if self.typing.is_none() && self.code.is_none() && self.focus.is_some() && self.talk_key(k.code) {
+        if self.typing.is_none() && self.code.is_none() && self.focus.is_some() && self.talk_key(k.code, sure) {
             return true;
         }
         let reach = self.route.is_some();
@@ -572,6 +611,10 @@ impl View {
                 }
             }
             KeyCode::Char('t') => {
+                // The step stays while its answers are read
+                if self.playing_serial() && self.play {
+                    self.go(self.now().0);
+                }
                 if self.items().is_empty() {
                     self.next_place(true);
                 }
@@ -599,12 +642,19 @@ impl View {
                     Err(why) => why,
                 }
             }
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
-            KeyCode::PageDown => self.scroll += 8,
-            KeyCode::Esc => (self.mode, self.zoom, self.play, self.free, self.scroll, self.focus) = (Mode::Play, 1.0, true, false, 0, None),
+            KeyCode::PageUp => self.scroll_panel(-8),
+            KeyCode::PageDown => self.scroll_panel(8),
+            KeyCode::Esc => (self.mode, self.zoom, self.whole, self.play, self.free, self.scroll, self.focus) = (Mode::Play, 1.0, false, true, false, 0, None),
             _ => {}
         }
         true
+    }
+
+    /// Scrolls the side panel by keys or the wheel. Q&A is counted from its end, so then the way turns round.
+    pub fn scroll_panel(&mut self, by: isize) {
+        let by = if self.items().is_empty() { by } else { -by };
+        self.focus = None;
+        self.scroll = self.scroll.saturating_add_signed(by);
     }
 
     fn walk(&mut self, on: bool, last: usize) {
@@ -959,7 +1009,8 @@ impl View {
             Target::Edge(n) => self.go_to(Place::Edge(n)),
             Target::View(n) => (self.mode, self.free, self.scroll, self.focus) = (Mode::View(n), false, 0, None),
         }
-        self.pointed = Some((before, flat(note)));
+        // A note is a few words: a long one would fill the panel
+        self.pointed = Some((before, trim(&flat(note), 200)));
         Ok(())
     }
 
@@ -1343,6 +1394,98 @@ pub mod tests {
         assert!(!v.talk[0].gone, "間にほかのキーを押したら、やり直し");
         press(&mut v, "x");
         assert!(v.talk[0].gone && v.focus.is_none() && v.items().is_empty());
+    }
+
+    #[test]
+    fn a_pick_a_quote_or_a_resume_doesnt_outlast_what_it_was_for() {
+        // The pick goes when the place changes (and enter then quotes nothing)
+        for keys in ["u", "r", "/長\n", "v"] {
+            let mut v = view();
+            v.d.views.push(Sight { label: "見".into(), note: String::new(), focus: vec![0] });
+            let place = if keys == "v" { press(&mut v, "→"); Place::Node(1) } else { Place::Whole };
+            v.talk.push(said(place, None, "問", "一つめの文。二つめの文。"));
+            press(&mut v, "t");
+            assert_eq!(v.focus, Some((0, 1)), "{keys}");
+            press(&mut v, keys);
+            press(&mut v, "\n");
+            assert_eq!((v.focus, v.from), (None, None), "{keys}");
+        }
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "問", "一つめの文。二つめの文。"));
+        press(&mut v, "→←tr→");
+        assert_eq!((v.place(), v.focus), (Place::Node(1), None), "route arrows");
+        let mut s = serial(3);
+        s.talk.push(said(Place::Node(1), None, "問", "一つめの文。二つめの文。"));
+        press(&mut s, " →t ");
+        assert_eq!((s.place(), s.focus), (Place::Edge(0), None), "back to playing");
+        // Reading the answers of a step while it plays stops there (the pick stays good)
+        let mut s = serial(5);
+        s.talk.push(said(Place::Edge(0), None, "問", "答え。"));
+        press(&mut s, "t");
+        s.tick(6.0);
+        assert_eq!((s.play, s.place(), s.focus), (false, Place::Edge(0), Some((0, 1))));
+        // A question given up keeps no quote for the search box
+        let mut v = view();
+        press(&mut v, "→");
+        v.talk.push(said(Place::Node(1), None, "問", "一つめの文。二つめの文。"));
+        press(&mut v, "t↓\n\x1b\x1b/");
+        assert_eq!(v.from, None);
+        // An empty question doesn't leave a resume for the next esc (here, of a search)
+        let mut s = serial(3);
+        s.tick(BEAT + 0.1);
+        press(&mut s, "?\n/\x1b");
+        assert!(!s.play);
+        // Enter on the question's own row starts a new question, quoting nothing
+        let mut v = view();
+        press(&mut v, "→");
+        v.talk.push(said(Place::Node(1), None, "問", "一つめ。二つめ。"));
+        press(&mut v, "t↑\n");
+        assert_eq!((v.focus, v.typing.is_some(), v.from), (Some((0, 0)), true, None));
+    }
+
+    #[test]
+    fn x_x_deletes_only_on_the_same_question_right_away_and_esc_brings_it_back() {
+        let mut v = view();
+        press(&mut v, "→");
+        v.talk.push(said(Place::Node(1), None, "問", "一つめ。二つめ。"));
+        v.talk.push(said(Place::Node(1), None, "別の問", "別の答え。"));
+        // The pick went away without a key (the wheel), then came back
+        press(&mut v, "tx");
+        v.focus = None;
+        press(&mut v, "tx");
+        assert!(!v.talk[0].gone);
+        // A click on another question between the two x
+        v.focus = Some((1, 0));
+        press(&mut v, "x");
+        assert!(!v.talk[1].gone);
+        // The agent pointed, and esc took the user back
+        press(&mut v, "↑↑↑x");
+        v.point(Target::Node(2), "").unwrap();
+        press(&mut v, "\x1bx");
+        assert!(!v.talk[0].gone);
+        press(&mut v, "x");
+        assert!(v.talk[0].gone && v.say.contains("esc"));
+        press(&mut v, "\x1b");
+        assert!(!v.talk[0].gone && v.dirty && v.focus == Some((0, 0)), "{}", v.say);
+        // Only right away
+        press(&mut v, "xx↓\x1b");
+        assert!(v.talk[0].gone);
+        // One still waiting comes back failed (its agent was stopped)
+        let mut w = view();
+        let mut t = Talk::new(Place::Whole, None, None, "待つ".into());
+        t.asking = Some(crate::ask::never());
+        w.talk.push(t);
+        press(&mut w, "txx\x1b");
+        assert!(!w.talk[0].gone && w.talk[0].done && w.talk[0].failed && w.waiting() == 0);
+    }
+
+    #[test]
+    fn esc_also_undoes_f_and_a_note_the_agent_leaves_is_short() {
+        let mut v = view();
+        press(&mut v, "f\x1b");
+        assert!(!v.whole);
+        v.point(Target::Node(1), &"長いメモ ".repeat(800)).unwrap();
+        assert!(crate::text::width(&v.pointed.as_ref().unwrap().1) <= 200);
     }
 
     #[test]
