@@ -559,10 +559,12 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
                 (Event::Key(k), _) if k.kind == KeyEventKind::Release => {}
                 (Event::Key(k), Some(f)) => match k.code {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
-                    KeyCode::Enter if f.done => return Ok(Some(f.draft.clone())),
+                    // A draft that couldn't be made doesn't replace the summary checked before
+                    KeyCode::Enter if f.can_finish() => return Ok(Some(f.draft.clone())),
                     KeyCode::Char('e') if f.done => {
                         let draft = f.draft.clone();
-                        if let Some(text) = edit(term, &draft)? {
+                        // Edited only when changed (a failed draft taken as it is still isn't a summary)
+                        if let Some(text) = edit(term, &draft)?.filter(|t| *t != draft) {
                             (f.draft, f.edited) = (text, true);
                         }
                     }

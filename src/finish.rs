@@ -16,6 +16,8 @@ pub struct Finish {
     asking: Option<Asking>,
     /// The person changed the draft in the editor
     pub edited: bool,
+    /// No draft could be made: it holds why, not a summary
+    failed: bool,
     /// The questions it was drafted from (to know whether a parked draft still fits)
     stamp: Vec<(bool, bool, usize)>,
 }
@@ -82,7 +84,8 @@ fn agent(views: &[View]) -> crate::ask::Agent {
 /// Q again after esc: the parked draft when the questions are as they were. Otherwise Err, with what a new
 /// draft builds on: the draft the person edited, or else the summary they checked before.
 pub fn resume(views: &[View], parked: Option<Finish>) -> Result<Finish, Option<String>> {
-    match parked {
+    // One that failed is drafted again
+    match parked.filter(|f| !f.failed || f.edited) {
         Some(f) if f.stamp == stamp(views) => Ok(f),
         Some(f) if f.edited => Err(Some(f.draft)),
         _ => Err(before(&views[0].page).map(|b| b.0)),
@@ -91,12 +94,17 @@ pub fn resume(views: &[View], parked: Option<Finish>) -> Result<Finish, Option<S
 
 impl Finish {
     pub fn start(views: &[View], earlier: Option<&str>) -> Finish {
-        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, stamp: stamp(views) }
+        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, failed: false, stamp: stamp(views) }
     }
 
     #[cfg(test)]
     pub fn ready(draft: &str) -> Finish {
-        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, stamp: vec![] }
+        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, failed: false, stamp: vec![] }
+    }
+
+    /// Whether enter finishes with this draft: it is there, and isn't the note that none could be made (unless the person rewrote it).
+    pub fn can_finish(&self) -> bool {
+        self.done && (!self.failed || self.edited)
     }
 
     pub fn listen(&mut self) {
@@ -114,6 +122,7 @@ impl Finish {
                         format!("(Couldn't make a draft: {})\n\n## What I learned\n\n## What to add or fix in the diagram\n\n## What to take back to the main task\n", flat(&why))
                     };
                     self.done = true;
+                    self.failed = true;
                 }
             }
         }
@@ -397,6 +406,27 @@ mod tests {
         keep(&a).unwrap();
         assert_eq!(on_disk(&a), ["a2", "b2"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_draft_that_couldnt_be_made_neither_finishes_nor_comes_back() {
+        use crate::ask::given;
+        let mut v = view();
+        v.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
+        let views = std::slice::from_ref(&v);
+        let mut f = Finish { asking: Some(given(vec![Piece::Failed("network down".into())])), ..Finish::ready("") };
+        (f.done, f.stamp) = (false, stamp(views));
+        f.listen();
+        // Done (there is something to show), but enter would put the failure in place of the checked summary
+        assert!(f.done && !f.can_finish() && f.draft.contains("network down"));
+        // esc then Q drafts again instead of showing the failure
+        assert!(resume(views, Some(f)).is_err());
+        // Rewritten in the editor, it is the person's own summary
+        let mut f = Finish { failed: true, edited: true, stamp: stamp(views), ..Finish::ready("- 自分で書いた") };
+        assert!(f.can_finish());
+        f.draft.clear();
+        assert!(resume(views, Some(f)).is_ok());
+        assert!(Finish::ready("- x").can_finish());
     }
 
     fn dir(name: &str) -> PathBuf {
