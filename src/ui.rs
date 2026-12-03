@@ -586,8 +586,10 @@ fn glow(v: &View) -> std::collections::HashMap<(i32, i32), f64> {
             .enumerate()
             .map(|(i, n)| {
                 let size = c.tracks[n].len().max(8) as f64;
-                // They flow as it plays (a paused diagram holds still)
-                (n, ((v.clock * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
+                // They flow as it plays (a paused diagram holds still). A sequence waits at its step while a box
+                // is looked at, its clock stopped: they go on flowing
+                let t = if v.play && v.serial && v.mode != Mode::Play { v.beat } else { v.clock };
+                (n, ((t * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
             })
             .collect()
     };
@@ -1028,6 +1030,16 @@ mod tests {
         let (what, how) = v.state();
         let line = s.lines().find(|l| l.contains("エージェントが指した")).unwrap_or("");
         assert!(what.contains("全体表示") && how == "esc で戻す" && line.contains("escで戻す"), "{what}\n{s}");
+    }
+
+    #[test]
+    fn a_sequence_looking_at_a_box_keeps_its_lines_flowing() {
+        let mut v = serial(3);
+        press(&mut v, "→");
+        assert!(v.play && v.mode != Mode::Play, "{:?}", v.mode);
+        let one = screen(&mut v, 140, 40);
+        v.tick(0.2);
+        assert_ne!(screen(&mut v, 140, 40), one);
     }
 
     #[test]
