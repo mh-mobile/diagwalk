@@ -4,14 +4,15 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
-line=$(q "$here/run")
+# 新しい窓はシェルの設定を読まないことがある（Ghostty、Rex）。cargo を見つけられる、この PATH を渡す
+line="env PATH=$(q "$PATH") $(q "$here/run")"
 for a; do line="$line $(q "$a")"; done
 
 if [ -n "${TMUX:-}" ]; then
     exec tmux split-window -h "$line"
 fi
 if [ -n "${REX_BLOCK:-}" ] && command -v rex >/dev/null 2>&1; then
-    exec rex split -b "$REX_BLOCK" --split=right -- "$here/run" "$@"
+    exec rex split -b "$REX_BLOCK" --split=right -- env PATH="$PATH" "$here/run" "$@"
 fi
 if [ "${TERM_PROGRAM:-}" = ghostty ] && command -v osascript >/dev/null 2>&1; then
     # エージェントの窓は、端末（tty）を持つ一番近い親で分かる
