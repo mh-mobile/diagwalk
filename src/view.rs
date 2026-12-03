@@ -289,6 +289,10 @@ impl View {
 
     pub fn tick(&mut self, dt: f64) {
         self.beat += dt;
+        // What a lit up goes out once the place or the mode changed (a click, a sequence's step): coming back doesn't light it again
+        if self.named().is_none() {
+            self.named = None;
+        }
         // A sequence waits at its step while a box is looked at
         if self.play && (!self.serial || self.mode == Mode::Play) {
             self.clock += dt;
@@ -1024,7 +1028,9 @@ impl View {
     /// The current state, and how to leave it.
     /// What esc does first goes first: put out what a lit up, then go back from where the agent pointed.
     pub fn state(&self) -> (String, &'static str) {
-        let (what, how) = match self.named() {
+        // Over open code esc closes the code (or goes back from where the agent pointed), not what a lit up
+        let named = self.named().filter(|_| self.code.is_none());
+        let (what, how) = match named {
             Some(_) => (tr!("答えに出てきた箱", "Boxes named in the answer"), tr!("esc で戻す", "esc to undo")),
             None => self.mode_state(),
         };
@@ -1032,7 +1038,7 @@ impl View {
         if self.pointed.is_none() {
             return (what, how);
         }
-        let how = if self.named().is_some() { how } else { tr!("esc で元の所へ", "esc to go back") };
+        let how = if named.is_some() { how } else { tr!("esc で元の所へ", "esc to go back") };
         (format!("{}{what}", tr!("エージェントが指した：", "The agent pointed here: ")), how)
     }
 
@@ -1106,7 +1112,7 @@ impl View {
     /// Came over from another diagram. If there's a box with the same name, the way it was picked carries over.
     pub fn come_from(&mut self, at: &str, mode: &Mode) {
         self.forget_x();
-        self.pointed = None;
+        (self.pointed, self.named) = (None, None);
         (self.clock, self.code, self.free, self.focus, self.scroll) = (0.0, None, false, None, 0);
         self.say.clear();
         match (self.d.nodes.iter().position(|n| n.id == at), mode) {
@@ -2080,6 +2086,27 @@ pub mod tests {
         assert_eq!((v.named(), v.pointed.is_some(), v.state().1), (None, true, "esc で元の所へ"));
         press(&mut v, "\x1b");
         assert!(v.pointed.is_none());
+        // Over open code the state line says what esc does there: go back from where the agent pointed
+        let mut v = view();
+        src(&mut v, 0, "a.rs");
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        v.point(Target::Node(0), "").unwrap();
+        press(&mut v, "ao");
+        assert_eq!((v.code.is_some(), v.state().1), (true, "esc で元の所へ"));
+        // Clicking away and back, or another diagram and back, doesn't light them again
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        press(&mut v, "]ta");
+        assert!(v.named().is_some());
+        v.at = 1;
+        v.tick(0.01);
+        v.at = 0;
+        assert!(v.named().is_none(), "a click away and back");
+        press(&mut v, "a");
+        let id = v.d.nodes[0].id.clone();
+        let mode = v.mode.clone();
+        v.come_from(&id, &mode);
+        assert!(v.named().is_none(), "another diagram and back");
         // Over open code, esc closes the code first, as its keys below say
         let mut v = view();
         src(&mut v, 0, "a.rs");
