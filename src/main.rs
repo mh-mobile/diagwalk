@@ -598,7 +598,9 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
             let _ = ask.reply.send(link::answer(views, at, finish.is_some(), &ask.req));
         }
         let now = Instant::now();
-        let dt = (now - last).as_secs_f64().min(0.1);
+        // At most 0.5 s: the waiting dots go on at their pace on a still screen (it wakes every 400 ms), and a stall
+        // (an editor open) doesn't make things jump
+        let dt = (now - last).as_secs_f64().min(0.5);
         last = now;
         catch_up(views);
         pass(&mut views[at], finish.as_mut(), dt);
