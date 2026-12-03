@@ -43,7 +43,7 @@ fn talk_keys() -> Keys {
     ]
 }
 
-fn finish_keys(done: bool) -> Keys {
+fn finish_keys(f: &Finish) -> Keys {
     let mut list = vec![
         ("enter", tr!("これで終わる", "finish")),
         ("e", tr!("エディタで直す", "edit")),
@@ -51,8 +51,12 @@ fn finish_keys(done: bool) -> Keys {
         ("q", tr!("まとめずに終わる", "quit without summary")),
         ("esc", tr!("図へ戻る", "back")),
     ];
-    // Nothing to finish with or edit until the draft is there
-    list.retain(|k| done || !matches!(k.0, "enter" | "e"));
+    // Nothing to finish with or edit until the draft is there, and nothing to finish with when none could be made
+    list.retain(|k| match k.0 {
+        "enter" => f.can_finish(),
+        "e" => f.done,
+        _ => true,
+    });
     list
 }
 
@@ -174,8 +178,8 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
         return;
     }
     pen.fill(all, style(TEXT, BG));
-    let mut list = match () {
-        _ if finish.is_some() => finish_keys(finish.as_ref().is_some_and(|f| f.done)),
+    let mut list = match &finish {
+        Some(f) => finish_keys(f),
         _ if v.typing.is_some() => typing_keys(v.typing.as_ref().map_or('?', |t| t.0)),
         _ if v.code.is_some() => code_keys(),
         _ if v.focus.is_some() => talk_keys(),
@@ -272,6 +276,7 @@ fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish) {
     let x = r.x + (r.width - w as u16) / 2;
     let dots = ".".repeat((f.clock * 2.0) as usize % 4);
     let title = match f.done {
+        true if !f.can_finish() => tr!("下書きを作れなかった（e で自分で書ける。q でまとめずに終わる）", "No draft could be made (e to write one yourself, q to quit without a summary)").into(),
         true => tr!("分かったこと（確かめて、enter で終わる）", "What you learned (check it, then enter to finish)").into(),
         false => format!("{}{dots}", tr!("問答をまとめています", "Summing up the questions")),
     };
@@ -1251,6 +1256,11 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
         let keys = footer(&buf);
         assert!(!keys.contains("これで終わる") && !keys.contains("エディタ") && keys.contains("まとめずに終わる"), "{keys}");
+        // One that couldn't be made: no enter (it would replace the checked summary), but e to write one
+        let mut f = Finish::unmade();
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
+        let (keys, all) = (footer(&buf), text(&buf).replace(' ', ""));
+        assert!(!keys.contains("これで終わる") && keys.contains("エディタ") && all.contains("下書きを作れなかった") && !all.contains("enterで終わる"), "{keys}");
         // A sentence picked and the boxes its answer names lit: esc puts them out first
         let mut v = view();
         v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));

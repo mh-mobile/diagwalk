@@ -16,6 +16,8 @@ pub struct Finish {
     asking: Option<Asking>,
     /// The person changed the draft in the editor
     pub edited: bool,
+    /// No draft could be made: it holds why, not a summary
+    failed: bool,
     /// The questions it was drafted from (to know whether a parked draft still fits)
     stamp: Vec<(bool, bool, usize)>,
 }
@@ -30,12 +32,19 @@ fn stamp(views: &[View]) -> Vec<(bool, bool, usize)> {
     views.iter().flat_map(|v| v.talk.iter().map(|t| (t.gone, t.done, t.a.len()))).collect()
 }
 
+/// A diagram's questions: the talk file's merged with this window's (other windows may have asked more since).
+fn merged(v: &View) -> Vec<talk::Talk> {
+    let disk = std::fs::read(v.page.with_extension("talk.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let disk = disk.as_ref().and_then(serde_json::Value::as_array).map_or(&[][..], Vec::as_slice);
+    talk::load(&v.d, &serde_json::Value::Array(talk::merge(&v.d, &v.talk, disk)))
+}
+
 /// earlier: the summary the person checked before (or edited and left); the new draft builds on it.
 pub fn prompt(views: &[View], earlier: Option<&str>) -> String {
     let mut all = String::new();
-    for v in views.iter().filter(|v| v.talk.iter().any(answered)) {
+    for (v, asked) in views.iter().map(|v| (v, merged(v))).filter(|(_, asked)| asked.iter().any(answered)) {
         let links: String = v.d.edges.iter().map(|e| format!("{} → {}{}{}\n", v.d.nodes[e.from].label, v.d.nodes[e.to].label, tr!("：", ": "), e.label)).collect();
-        all += &format!("<diagram>\n{}\n{}</diagram>\n<talk>\n{}</talk>\n", talk::data(&v.d.title), talk::data(&links), talk::data(&talk::answered(&v.d, &v.talk)));
+        all += &format!("<diagram>\n{}\n{}</diagram>\n<talk>\n{}</talk>\n", talk::data(&v.d.title), talk::data(&links), talk::data(&talk::answered(&v.d, &asked)));
     }
     let (keep, earlier) = match earlier.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if ja() => ("前に確かめたまとめが <summary_before> にある。その中で今も正しいことは残し、新しい問答で分かったことを足して、1 つのまとめにする。", format!("<summary_before>\n{}\n</summary_before>\n", talk::data(s))),
@@ -82,7 +91,8 @@ fn agent(views: &[View]) -> crate::ask::Agent {
 /// Q again after esc: the parked draft when the questions are as they were. Otherwise Err, with what a new
 /// draft builds on: the draft the person edited, or else the summary they checked before.
 pub fn resume(views: &[View], parked: Option<Finish>) -> Result<Finish, Option<String>> {
-    match parked {
+    // One that failed is drafted again
+    match parked.filter(|f| !f.failed || f.edited) {
         Some(f) if f.stamp == stamp(views) => Ok(f),
         Some(f) if f.edited => Err(Some(f.draft)),
         _ => Err(before(&views[0].page).map(|b| b.0)),
@@ -91,12 +101,23 @@ pub fn resume(views: &[View], parked: Option<Finish>) -> Result<Finish, Option<S
 
 impl Finish {
     pub fn start(views: &[View], earlier: Option<&str>) -> Finish {
-        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, stamp: stamp(views) }
+        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, failed: false, stamp: stamp(views) }
     }
 
     #[cfg(test)]
     pub fn ready(draft: &str) -> Finish {
-        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, stamp: vec![] }
+        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, failed: false, stamp: vec![] }
+    }
+
+    /// A draft that couldn't be made.
+    #[cfg(test)]
+    pub fn unmade() -> Finish {
+        Finish { failed: true, ..Finish::ready("(Couldn't make a draft: x)") }
+    }
+
+    /// Whether enter finishes with this draft: it is there, and isn't the note that none could be made (unless the person rewrote it).
+    pub fn can_finish(&self) -> bool {
+        self.done && (!self.failed || self.edited)
     }
 
     pub fn listen(&mut self) {
@@ -114,6 +135,7 @@ impl Finish {
                         format!("(Couldn't make a draft: {})\n\n## What I learned\n\n## What to add or fix in the diagram\n\n## What to take back to the main task\n", flat(&why))
                     };
                     self.done = true;
+                    self.failed = true;
                 }
             }
         }
@@ -152,52 +174,87 @@ fn before(file: &Path) -> Option<(String, bool)> {
 }
 
 /// Kept beside the first tab's diagram (one summary, whichever diagram the questions were on). draft exists only when finishing with a checked summary.
-/// added: questions were added this time (not only deleted). Returns the notes file, and where a notes
-/// file that wasn't diagwalk's was moved (it is never overwritten). Text above diagwalk's first mark is kept.
-pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Result<Option<(PathBuf, Option<PathBuf>)>> {
-    let asked: Vec<&View> = views.iter().filter(|v| v.talk.iter().any(|t| !t.gone)).collect();
-    if asked.is_empty() {
-        return Ok(None);
-    }
-    let path = views[0].page.with_extension("notes.md");
+/// added: questions were added this time (not only deleted). Returns the notes file, and what to tell: a notes
+/// file that wasn't diagwalk's, or was changed by hand where diagwalk writes, is moved aside (never overwritten). Text above diagwalk's first mark is kept.
+pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Result<Option<(PathBuf, Option<String>)>> {
+    let Some(first) = views.first() else { return Ok(None) };
+    let path = first.page.with_extension("notes.md");
+    let _held = lock(&path);
+    // Every window's questions (another window may have asked more since), as the talk files have them
+    let asked: Vec<(&View, Vec<talk::Talk>)> = views.iter().map(|v| (v, merged(v))).filter(|(_, asked)| !asked.is_empty()).collect();
     let old = match std::fs::read(&path) {
         Ok(b) => Some(String::from_utf8(b).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    // With nothing asked, only notes of ours are written again (without the questions deleted, the summary kept)
+    if asked.is_empty() && !old.as_ref().is_some_and(|s| s.as_ref().is_some_and(|s| s.contains(OURS))) {
+        return Ok(None);
+    }
     let (head, before, moved) = match old {
         None => (String::new(), None, None),
+        // An empty file (made to be linked to, say) is written into
+        Some(Some(s)) if s.trim().is_empty() => (String::new(), None, None),
         Some(Some(s)) if s.contains(OURS) => {
             let at = s.find(OURS).unwrap_or(0);
-            (s[..at].to_string(), earlier(&s[at..]), None)
+            // Changed by hand below diagwalk's first mark: that part is written anew, so the old file is kept aside
+            let ours = &s[at..];
+            let n = ours.len().saturating_sub(check("").len());
+            let changed = ours.get(..n).is_none_or(|b| check(b) != ours[n..]);
+            // No check line anywhere: written by a diagwalk from before there was one (it may not have been changed)
+            let checked = ours.lines().any(|l| l.strip_prefix(OURS).and_then(|r| r.strip_suffix(" -->")).is_some_and(|h| h.len() == 17 && h[1..].bytes().all(|b| b.is_ascii_hexdigit())));
+            let why = if checked { "hand" } else { "older" };
+            (s[..at].to_string(), earlier(ours), if changed { Some((aside(&path)?, why)) } else { None })
         }
-        Some(_) => (String::new(), None, Some(aside(&path)?)),
+        Some(_) => (String::new(), None, Some((aside(&path)?, "theirs"))),
     };
     let [confirmed, later, split] = marks(ja());
-    let mut out = head
-        + &match (draft, before) {
-            (Some(d), _) => format!("{confirmed}\n\n{}\n{split}", d.trim()),
-            // A summary checked before is kept. That questions came after it is written only when some were added
-            (None, Some((old, had_later))) if added || had_later => format!("{confirmed}\n\n{old}\n\n{later}\n{split}"),
-            (None, Some((old, _))) => format!("{confirmed}\n\n{old}\n{split}"),
-            (None, None) => tr!("<!-- diagwalk：まとめていない問答 -->\n\n# 問答\n\n", "<!-- diagwalk: questions not summed up -->\n\n# Questions\n\n").into(),
-        };
-    for v in asked {
-        out += &format!("## {}\n\n{}", v.d.title, talk::markdown(&v.d, &v.talk));
+    let mut body = match (draft, before) {
+        (Some(d), _) => format!("{confirmed}\n\n{}\n{split}", d.trim()),
+        // A summary checked before is kept. That questions came after it is written only when some were added
+        (None, Some((old, had_later))) if added || had_later => format!("{confirmed}\n\n{old}\n\n{later}\n{split}"),
+        (None, Some((old, _))) => format!("{confirmed}\n\n{old}\n{split}"),
+        (None, None) => tr!("<!-- diagwalk：まとめていない問答 -->\n\n# 問答\n\n", "<!-- diagwalk: questions not summed up -->\n\n# Questions\n\n").into(),
+    };
+    let mut qa = String::new();
+    for (v, asked) in asked {
+        qa += &format!("## {}\n\n{}", v.d.title, talk::markdown(&v.d, &asked));
     }
-    put(&path, &out)?;
-    Ok(Some((path, moved)))
+    // The questions and answers (agents' too) can't open a comment: one would hide the rest of the notes, or pass for a mark
+    body += &qa.replace("<!--", "<\\!--");
+    put(&path, &(head + &body + &check(&body)))?;
+    let said = moved.map(|(to, why)| match (why, ja()) {
+        ("theirs", true) => format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), to.display()),
+        ("theirs", false) => format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), to.display()),
+        ("hand", true) => format!("{} の diagwalk が書く所が手で変えられていたので、前のものを {} に残した", path.display(), to.display()),
+        ("hand", false) => format!("{} had been changed by hand where diagwalk writes, so the old one was kept as {}", path.display(), to.display()),
+        (_, true) => format!("{} は前の版の diagwalk が書いたもので、手で変えたかどうか分からないので、前のものを {} に残した", path.display(), to.display()),
+        (_, false) => format!("{} was written by an earlier diagwalk and may have been changed by hand, so the old one was kept as {}", path.display(), to.display()),
+    });
+    Ok(Some((path, said)))
+}
+
+/// The last line of a notes file, checking what diagwalk wrote above it (from its first mark): it tells whether that
+/// part was changed by hand since. FNV-1a, so it stays the same across builds.
+fn check(body: &str) -> String {
+    let h = body.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    format!("{OURS} {h:016x} -->\n")
 }
 
 /// Writes through a temp file beside the target, then renames it over the target,
-/// so a crash or a full disk never leaves half a file behind.
+/// so a crash or a full disk never leaves half a file behind. Through a symbolic link, the file it points to is
+/// written (the link stays), and the file keeps its permissions.
 pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::metadata(&path).map_or(Ok(()), |m| std::fs::set_permissions(&tmp, m.permissions())))
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Moves a file aside to `<name>.bak` (`.bak.1`, `.bak.2`… when taken; rename would overwrite). Returns where it went.
@@ -231,18 +288,52 @@ pub fn saved(path: &Path) -> Result<Vec<serde_json::Value>, String> {
     })
 }
 
+unsafe extern "C" {
+    fn flock(fd: i32, op: i32) -> i32;
+}
+
+/// Holds the folder of the files beside a diagram while one window reads, merges and writes them: another window
+/// waits, so it never writes over what it didn't read. Let go when dropped. None where it can't lock (some network
+/// file systems): it goes on without.
+fn lock(file: &Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))).ok()?;
+    loop {
+        // SAFETY: a valid fd. 2 is LOCK_EX on macOS and Linux
+        if unsafe { flock(dir.as_raw_fd(), 2) } == 0 {
+            return Some(dir);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+}
+
 /// Keeps each diagram's questions for the next time it is opened.
 /// A talk file that can't be read is moved aside first and nothing is written this time (Err says so);
-/// the next call writes a new file.
+/// the next call writes all of this window's questions to a new file.
 pub fn keep(v: &View) -> std::io::Result<()> {
     let path = v.page.with_extension("talk.json");
-    let disk = saved(&path).map_err(std::io::Error::other)?;
-    // ponytail: no lock between reading and writing; two windows saving in the same instant can lose one save (the next save puts it back)
+    let _held = lock(&path);
+    let disk = saved(&path).map_err(|why| {
+        // Moved aside: nothing this window wrote there is in a talk file now
+        if !path.exists() {
+            for t in &v.talk {
+                t.seen.replace(None);
+            }
+        }
+        std::io::Error::other(why)
+    })?;
     let list = talk::merge(&v.d, &v.talk, &disk);
     if list.is_empty() {
-        return if path.exists() { std::fs::remove_file(path) } else { Ok(()) };
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    } else {
+        put(&path, &serde_json::to_string_pretty(&serde_json::Value::Array(list.clone())).unwrap_or_default())?;
     }
-    put(&path, &serde_json::to_string_pretty(&serde_json::Value::Array(list)).unwrap_or_default())
+    talk::wrote(&v.d, &v.talk, &disk, &list);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,8 +389,8 @@ mod tests {
         assert_eq!(before(&v.page), Some(("- y".into(), true)));
         // A notes file that isn't diagwalk's is moved aside, not overwritten
         std::fs::write(&path, "人が書いたメモ").unwrap();
-        let (_, moved) = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap();
-        assert_eq!(moved, Some(dir.join("a.notes.md.bak")));
+        let (_, said) = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap();
+        assert!(said.as_ref().is_some_and(|s| s.contains("a.notes.md.bak") && s.contains("まとめではない")), "{said:?}");
         assert_eq!(std::fs::read_to_string(dir.join("a.notes.md.bak")).unwrap(), "人が書いたメモ");
         assert!(std::fs::read_to_string(&path).unwrap().contains("**問** 問"));
         v.talk[0].gone = true;
@@ -362,6 +453,256 @@ mod tests {
         keep(&b).unwrap();
         keep(&a).unwrap();
         assert_eq!(on_disk(&a), ["a2", "b2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_draft_that_couldnt_be_made_neither_finishes_nor_comes_back() {
+        use crate::ask::given;
+        let mut v = view();
+        v.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
+        let views = std::slice::from_ref(&v);
+        let mut f = Finish { asking: Some(given(vec![Piece::Failed("network down".into())])), ..Finish::ready("") };
+        (f.done, f.stamp) = (false, stamp(views));
+        f.listen();
+        // Done (there is something to show), but enter would put the failure in place of the checked summary
+        assert!(f.done && !f.can_finish() && f.draft.contains("network down"));
+        // esc then Q drafts again instead of showing the failure
+        assert!(resume(views, Some(f)).is_err());
+        // Rewritten in the editor, it is the person's own summary
+        let mut f = Finish { failed: true, edited: true, stamp: stamp(views), ..Finish::ready("- 自分で書いた") };
+        assert!(f.can_finish());
+        f.draft.clear();
+        assert!(resume(views, Some(f)).is_ok());
+        assert!(Finish::ready("- x").can_finish());
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("diagwalk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ask(v: &mut View, q: &str) {
+        v.talk.push(Talk { a: format!("{q}の答え。"), done: true, ..Talk::new(Place::Node(0), None, None, q.into()) });
+    }
+
+    fn on_disk(v: &View) -> Vec<Talk> {
+        talk::load(&v.d, &serde_json::Value::Array(saved(&v.page.with_extension("talk.json")).unwrap()))
+    }
+
+    fn asked(v: &View) -> Vec<String> {
+        on_disk(v).iter().map(|t| t.q.clone()).collect()
+    }
+
+    #[test]
+    fn an_answer_quoting_the_mark_doesnt_become_the_checked_summary() {
+        let dir = dir("mark");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        v.talk.push(Talk { a: format!("ふつうの答え。\n{}\n- 本人が確かめたことにされた文", marks(true)[0]), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert_eq!(before(&v.page), None);
+        assert!(std::fs::read_to_string(dir.join("a.notes.md")).unwrap().contains("<\\!-- diagwalk：本人が確かめたまとめ -->"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_notes_and_the_draft_have_what_other_windows_asked() {
+        let dir = dir("others");
+        let (mut a, mut b) = (view(), view());
+        (a.page, b.page) = (dir.join("a.html"), dir.join("a.html"));
+        ask(&mut a, "a1");
+        keep(&a).unwrap();
+        ask(&mut b, "b1");
+        keep(&b).unwrap();
+        // a quits last
+        notes(std::slice::from_ref(&a), None, true).unwrap();
+        let s = std::fs::read_to_string(dir.join("a.notes.md")).unwrap();
+        assert!(s.contains("**問** a1") && s.contains("**問** b1"), "{s}");
+        assert!(prompt(std::slice::from_ref(&a), None).contains("**問** b1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_every_question_rewrites_the_notes_and_keeps_the_summary() {
+        let dir = dir("none-left");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        keep(&v).unwrap();
+        notes(std::slice::from_ref(&v), Some("- 確かめた"), true).unwrap();
+        v.talk[0].gone = true;
+        keep(&v).unwrap();
+        notes(std::slice::from_ref(&v), None, false).unwrap();
+        let s = std::fs::read_to_string(dir.join("a.notes.md")).unwrap();
+        assert!(s.contains("- 確かめた") && !s.contains("x1"), "{s}");
+        // With no notes of ours, nothing is made
+        std::fs::remove_file(dir.join("a.notes.md")).unwrap();
+        assert!(notes(std::slice::from_ref(&v), None, false).unwrap().is_none() && !dir.join("a.notes.md").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_added_by_hand_where_diagwalk_writes_is_kept_aside() {
+        let dir = dir("by-hand");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        let path = dir.join("a.notes.md");
+        notes(std::slice::from_ref(&v), Some("- x"), true).unwrap();
+        // Untouched: written again without a backup. A line on top is kept anyway
+        let s = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("上のメモ\n{s}")).unwrap();
+        assert_eq!(notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1, None);
+        let s = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{s}\n自分の追記\n")).unwrap();
+        let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
+        assert!(said.contains("a.notes.md.bak") && said.contains("手で変えられていた"), "{said}");
+        assert!(std::fs::read_to_string(dir.join("a.notes.md.bak")).unwrap().contains("自分の追記"));
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(s.starts_with("上のメモ\n") && s.contains("- x") && s.contains("**問** x1") && !s.contains("自分の追記"), "{s}");
+        // Written by a diagwalk from before the check line: kept too, but not said to be changed by hand
+        let [c, _, split] = marks(true);
+        std::fs::write(&path, format!("{c}\n\n- 前の版\n{split}## t\n")).unwrap();
+        let said = notes(std::slice::from_ref(&v), None, true).unwrap().unwrap().1.unwrap();
+        assert!(said.contains("a.notes.md.bak.1") && said.contains("前の版の diagwalk") && !said.contains("手で変えられていた"), "{said}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("- 前の版"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_linked_file_is_written_through_the_link_with_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("linked");
+        let real = dir.join("vault.md");
+        std::fs::write(&real, "").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("a.notes.md")).unwrap();
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        notes(std::slice::from_ref(&v), None, true).unwrap();
+        assert!(std::fs::symlink_metadata(dir.join("a.notes.md")).unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("**問** x1"));
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_is_an_error_and_the_next_save_writes_what_it_missed() {
+        let dir = dir("unwritten");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        // A temp file that can't be made, as with a full disk
+        let blocked = dir.join(format!("a.talk.json.{}.tmp", std::process::id()));
+        ask(&mut v, "x1");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(crate::save(&v).is_err(), "nothing was written");
+        std::fs::remove_dir(&blocked).unwrap();
+        keep(&v).unwrap();
+        ask(&mut v, "x2");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(crate::save(&v).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        keep(&v).unwrap();
+        assert_eq!(asked(&v), ["x1", "x2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_talk_file_broken_while_open_gets_all_of_this_windows_questions_again() {
+        let dir = dir("broken-later");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        ask(&mut v, "x1");
+        keep(&v).unwrap();
+        std::fs::write(dir.join("a.talk.json"), "{broken").unwrap();
+        ask(&mut v, "x2");
+        let said = crate::save(&v).unwrap().unwrap();
+        assert!(said.contains("a.talk.json.bak"), "{said}");
+        assert_eq!(asked(&v), ["x1", "x2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_never_read_and_write_the_talk_file_at_once() {
+        let dir = dir("one-at-a-time");
+        let (mut a, mut b) = (view(), view());
+        (a.page, b.page) = (dir.join("a.html"), dir.join("a.html"));
+        ask(&mut a, "a1");
+        keep(&a).unwrap();
+        ask(&mut b, "b1");
+        // While a window holds the folder, another's save waits (else it could write over what it didn't read)
+        let held = lock(&a.page).unwrap();
+        let other = std::thread::spawn(move || keep(&b).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(asked(&a), ["a1"]);
+        drop(held);
+        other.join().unwrap();
+        assert_eq!(asked(&a), ["a1", "b1"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_with_an_old_copy_doesnt_undo_a_late_answer_made_in_another() {
+        let dir = dir("late");
+        let mut a = view();
+        a.page = dir.join("a.html");
+        a.talk.push(Talk { chat: true, sent: Some("ID9".into()), failed: true, done: true, a: "couldn't send".into(), ..Talk::new(Place::Node(0), None, None, "Q9".into()) });
+        keep(&a).unwrap();
+        let mut b = view();
+        b.page = a.page.clone();
+        b.talk = on_disk(&b);
+        // The answer comes after all, in a: changed there since read, so a's wins
+        let mut views = [a];
+        crate::link::answer(&mut views, 0, false, &serde_json::json!({"tool": "answer", "args": {"id": "ID9", "question": "Q9", "answer": "late answer.", "box": "a"}}));
+        assert_eq!(on_disk(&views[0])[0].a, "late answer.");
+        // b saves something of its own: its copy of Q9 is unchanged since read, so the file's stays
+        ask(&mut b, "b1");
+        keep(&b).unwrap();
+        let back = on_disk(&b);
+        assert_eq!((back[0].failed, back[0].a.as_str(), back.len()), (false, "late answer.", 2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_that_failed_on_quitting_takes_its_answer_after_reopening() {
+        let dir = dir("reopened");
+        let mut a = view();
+        a.page = dir.join("a.html");
+        a.talk.push(Talk { chat: true, sent: Some("ID1".into()), ..Talk::new(Place::Node(0), None, None, "Q1".into()) });
+        a.talk[0].stop();
+        keep(&a).unwrap();
+        let mut views = [view()];
+        views[0].page = a.page.clone();
+        views[0].talk = on_disk(&views[0]);
+        assert_eq!(views[0].talk[0].sent.as_deref(), Some("ID1"));
+        crate::link::answer(&mut views, 0, false, &serde_json::json!({"tool": "answer", "args": {"id": "ID1", "question": "Q1", "answer": "A1。", "box": "a"}}));
+        let back = on_disk(&views[0]);
+        assert_eq!(back.iter().map(|t| (t.q.as_str(), t.failed, t.a.as_str())).collect::<Vec<_>>(), [("Q1", false, "A1。")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_brought_back_goes_back_where_it_was() {
+        let dir = dir("undo");
+        let mut v = view();
+        v.page = dir.join("a.html");
+        for q in ["x1", "x2", "x3"] {
+            ask(&mut v, q);
+        }
+        keep(&v).unwrap();
+        // x x saves the deletion at once; esc brings it back (gone again false)
+        v.talk[1].gone = true;
+        keep(&v).unwrap();
+        ask(&mut v, "x4");
+        keep(&v).unwrap();
+        assert_eq!(asked(&v), ["x1", "x3", "x4"]);
+        v.talk[1].gone = false;
+        keep(&v).unwrap();
+        assert_eq!(asked(&v), ["x1", "x2", "x3", "x4"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

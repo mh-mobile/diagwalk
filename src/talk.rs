@@ -5,7 +5,7 @@ use crate::svg::Diagram;
 use crate::text::{clean, flat, ja};
 use crate::tr;
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 /// How many answers are awaited at once.
@@ -40,8 +40,11 @@ pub struct Talk {
     pub sent: Option<String>,
     /// Stays the same across saves and windows; the talk file is merged by it
     pub id: String,
-    /// Was in the talk file when this window last read or wrote it (gone from it since = deleted in another window)
-    pub stored: Cell<bool>,
+    /// This item as this window last read it from the talk file or wrote it there (None: not there). Changed here since,
+    /// this window's wins when saving; unchanged, the file's (another window may have answered it since). Gone from the file since: deleted in another window
+    pub seen: RefCell<Option<Value>>,
+    /// Deleted here and taken out of the talk file from this place in it: brought back (esc), it goes back there
+    pub back: Cell<Option<usize>>,
     /// No answer came (couldn't ask, couldn't send, stopped before it was done): `a` says why.
     /// Shown and kept, but never given to an agent as something answered
     pub failed: bool,
@@ -52,7 +55,7 @@ pub struct Talk {
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None, id: new_id(), stored: Cell::new(false), failed: false, lost: None }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None, id: new_id(), seen: RefCell::new(None), back: Cell::new(None), failed: false, lost: None }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -318,23 +321,24 @@ pub fn save(d: &Diagram, all: &[Talk]) -> Value {
             };
             let parent = t.parent.filter(|p| kept(p.0)).map(|(p, s)| json!([all[p].id, s]));
             let place = t.lost.clone().unwrap_or(place);
-            json!({"id": t.id, "place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "failed": t.failed, "q": t.q, "a": t.a})
+            json!({"id": t.id, "place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "failed": t.failed, "sent": t.sent, "q": t.q, "a": t.a})
         })
         .collect();
     Value::Array(list)
 }
 
+/// This window's items as saved, by id.
+fn forms(d: &Diagram, all: &[Talk]) -> HashMap<String, Value> {
+    save(d, all).as_array().into_iter().flatten().map(|v| (saved_id(v, 0), v.clone())).collect()
+}
+
 /// What to write to a talk file that now holds `disk` (another window may have written it since):
 /// its items stay in their order, this window's deletions are taken out (with what grew from them),
-/// this window's items replace theirs and new ones go at the end. An item this window wrote or read
-/// before but the file no longer has was deleted in another window, and isn't put back.
+/// what this window changed replaces theirs, one brought back (esc) goes back where it was and new ones go at the end.
+/// An item this window read or wrote before but the file no longer has was deleted in another window, and isn't put back.
+/// Nothing is marked as written: `wrote` does that once the file is written.
 pub fn merge(d: &Diagram, all: &[Talk], disk: &[Value]) -> Vec<Value> {
-    let mut mine: HashMap<String, Value> = HashMap::new();
-    let mut order = vec![];
-    for v in save(d, all).as_array().into_iter().flatten() {
-        order.push(saved_id(v, 0));
-        mine.insert(saved_id(v, 0), v.clone());
-    }
+    let mut mine = forms(d, all);
     let gone: HashSet<&str> = all.iter().filter(|t| t.gone).map(|t| t.id.as_str()).collect();
     let mut dropped: HashSet<String> = HashSet::new();
     let mut out = vec![];
@@ -344,27 +348,53 @@ pub fn merge(d: &Diagram, all: &[Talk], disk: &[Value]) -> Vec<Value> {
             dropped.insert(id);
             continue;
         }
-        let mut v = mine.remove(&id).unwrap_or_else(|| disk[n].clone());
+        // Unchanged here since this window read or wrote it: the file's stays (another window may have answered it since)
+        let changed = |m: &Value| all.iter().find(|t| t.id == id).is_none_or(|t| t.seen.borrow().as_ref() != Some(m));
+        let mut v = mine.remove(&id).filter(changed).unwrap_or_else(|| disk[n].clone());
         // Write the old form in the new one: an id, and the parent by id
         v["id"] = json!(id);
         v["parent"] = parent.map_or(Value::Null, |(p, s)| json!([p, s]));
         out.push(v);
     }
-    let stored: HashSet<&str> = all.iter().filter(|t| t.stored.get()).map(|t| t.id.as_str()).collect();
-    for id in order {
-        if let Some(v) = mine.remove(&id) {
-            let parent = v["parent"][0].as_str().unwrap_or("");
-            if !stored.contains(id.as_str()) && !dropped.contains(parent) {
-                out.push(v);
+    let mut back = vec![];
+    let mut new = vec![];
+    for t in all.iter().filter(|t| t.seen.borrow().is_none()) {
+        let Some(v) = mine.remove(&t.id) else { continue };
+        if !dropped.contains(v["parent"][0].as_str().unwrap_or("")) {
+            match t.back.get() {
+                Some(n) => back.push((n, v)),
+                None => new.push(v),
             }
         }
     }
-    let written: HashSet<String> = out.iter().enumerate().map(|(n, v)| saved_id(v, n)).collect();
-    for t in all {
-        // A deleted item that comes back (undo) is new again; one skipped above stays known
-        t.stored.set(written.contains(&t.id) || (t.stored.get() && !t.gone));
+    back.sort_by_key(|b| b.0);
+    for (n, v) in back {
+        out.insert(n.min(out.len()), v);
     }
+    out.extend(new);
     out
+}
+
+/// After `list` (merged from `disk`) was written: what this window now knows the file holds.
+pub fn wrote(d: &Diagram, all: &[Talk], disk: &[Value], list: &[Value]) {
+    let mut mine = forms(d, all);
+    let written: HashSet<String> = list.iter().enumerate().map(|(n, v)| saved_id(v, n)).collect();
+    for t in all {
+        if written.contains(&t.id) {
+            // Where the file's version was kept, this window's is unchanged since `seen`: it stays the baseline
+            if let Some(v) = mine.remove(&t.id) {
+                t.seen.replace(Some(v));
+            }
+            t.back.set(None);
+        } else if t.gone {
+            // Deleted here: no longer in the file. If it had been there, remember where
+            if let Some(n) = (0..disk.len()).find(|&n| saved_id(&disk[n], n) == t.id) {
+                t.back.set(Some(n));
+            }
+            t.seen.replace(None);
+        }
+        // Else not answered yet, or deleted in another window (still seen, so it isn't put back)
+    }
 }
 
 pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
@@ -385,9 +415,13 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
         let lost = place.is_none().then(|| at.clone());
         let parent = saved_parent(list, n).and_then(|(id, s)| Some((out.iter().position(|t| t.id == id)?, s)));
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
-        let t = Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, failed: v["failed"] == true, lost, id: saved_id(v, n), ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) };
-        t.stored.set(true);
+        // sent: the id the question went to the conversation with, so its answer still finds it (even after failing)
+        let t = Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, failed: v["failed"] == true, sent: text(&v["sent"]), lost, id: saved_id(v, n), ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) };
         out.push(t);
+    }
+    // What was read, as this window would save it: unchanged, the file's version is kept (see merge)
+    for (t, v) in out.iter().zip(save(d, &out).as_array().into_iter().flatten()) {
+        t.seen.replace(Some(v.clone()));
     }
     out
 }

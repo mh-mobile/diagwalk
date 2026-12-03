@@ -318,6 +318,7 @@ fn start() -> Result<(), String> {
         }
     };
     let done = run(&mut views, link.as_ref().map(|l| &l.rx));
+    // Everything is saved before the terminal is put back: after a hangup, nothing about the terminal may come first
     // Try every save; say at the end what couldn't be done
     let mut failed: Vec<String> = vec![];
     for v in &mut views {
@@ -332,7 +333,10 @@ fn start() -> Result<(), String> {
         }
     }
     let draft = done.unwrap_or_else(|e| {
-        failed.push(if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") });
+        // After a hangup the screen is gone anyway: not a failure
+        if !STOP.load(Ordering::Relaxed) && !hung_up(0, 0) {
+            failed.push(if ja() { format!("画面を出せません：{e}") } else { format!("can't draw the screen: {e}") });
+        }
         None
     });
     // If the diagrams were only opened and looked at, the earlier summary stays as it is
@@ -341,16 +345,15 @@ fn start() -> Result<(), String> {
     let mut wrote = None;
     if new || draft.is_some() {
         match finish::notes(&views, draft.as_deref(), added) {
-            Ok(Some((path, moved))) => {
-                if let Some(m) = moved {
-                    notices.push(if ja() { format!("{} は diagwalk のまとめではないので、{} に移した", path.display(), m.display()) } else { format!("{} wasn't diagwalk's notes, so it was moved to {}", path.display(), m.display()) });
-                }
+            Ok(Some((path, said))) => {
+                notices.extend(said);
                 wrote = Some(path);
             }
             Ok(None) => {}
             Err(e) => failed.push(if ja() { format!("まとめを書けません：{e}") } else { format!("can't write the notes: {e}") }),
         }
     }
+    restore();
     // The terminal may be gone (closed pane, SIGHUP): never panic on printing
     let mut err = std::io::stderr();
     for n in &notices {
@@ -381,11 +384,14 @@ fn plain() -> bool {
 }
 
 /// Saves a view's questions. A talk file that can't be read is moved aside on the first try (Ok(Some) says so),
-/// and the second try writes a new one.
+/// and the second try writes a new one. Any other failure is an error.
 fn save(v: &View) -> Result<Option<String>, String> {
+    let fail = |e: std::io::Error| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") };
     match finish::keep(v) {
         Ok(()) => Ok(None),
-        Err(first) => finish::keep(v).map(|()| Some(first.to_string())).map_err(|e| if ja() { format!("問答を残せません：{e}") } else { format!("can't save the questions: {e}") }),
+        // Moved aside: it is no longer there
+        Err(first) if !v.page.with_extension("talk.json").exists() => finish::keep(v).map(|()| Some(first.to_string())).map_err(fail),
+        Err(e) => Err(fail(e)),
     }
 }
 
@@ -405,60 +411,111 @@ fn catch_up(views: &mut [View]) {
 
 /// Set when the pane is closed (SIGHUP) or diagwalk is told to stop (SIGTERM): it then quits like q.
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set by the first SIGTERM: a second one ends diagwalk at once (say it is waiting for the editor)
+static TERM: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn stop(_: i32) {
+extern "C" fn stop(sig: i32) {
     STOP.store(true, Ordering::Relaxed);
+    // Never on a second SIGHUP: a closed pane may send two, and the questions must still be saved
+    if sig == 15 && TERM.swap(true, Ordering::Relaxed) {
+        // SAFETY: signal and raise may be called in a signal handler. None is SIG_DFL: SIGTERM's own action ends the process
+        unsafe {
+            signal(15, None);
+            raise(15);
+        }
+    }
 }
 
 unsafe extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn signal(sig: i32, handler: Option<extern "C" fn(i32)>) -> usize;
+    fn raise(sig: i32) -> i32;
 }
 
 /// Quit like q on SIGHUP and SIGTERM (1 and 15 on macOS and Linux): save the questions, put the terminal back.
 fn catch_stop() {
-    // SAFETY: the handler only stores to an atomic, which is allowed in a signal handler
+    // SAFETY: the handler only touches atomics and calls what is allowed in a signal handler
     unsafe {
-        signal(1, stop);
-        signal(15, stop);
+        signal(1, Some(stop));
+        signal(15, Some(stop));
     }
 }
 
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(target_os = "linux")]
+type Nfds = std::ffi::c_ulong;
+#[cfg(not(target_os = "linux"))]
+type Nfds = std::ffi::c_uint;
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, n: Nfds, timeout: i32) -> i32;
+}
+
+/// Waits up to `ms` for input on the terminal `fd`; true when it hung up (the pane was closed).
+/// crossterm can't be left to wait itself: on a hung-up terminal its read gets 0 bytes (or EIO) forever and never returns.
+fn hung_up(fd: i32, ms: i32) -> bool {
+    // POLLIN 1. POLLERR 8, POLLHUP 0x10, POLLNVAL 0x20 (the same on macOS and Linux)
+    let mut p = PollFd { fd, events: 1, revents: 0 };
+    // SAFETY: one valid pollfd. A signal (EINTR, -1) is no hangup: the caller looks at STOP
+    unsafe { poll(&mut p, 1, ms) > 0 && p.revents & 0x38 != 0 }
+}
+
+/// The terminal is left as it was put back (the screen is ended by `start`, after saving).
 fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
-    let mut term = ratatui::try_init()?;
-    // ratatui's panic hook puts the screen back; also stop taking the mouse and pastes
+    // Not ratatui::init: its panic hook reports a failed restore with eprintln!, which panics again (abort) once the pane is closed
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = reach(false);
+        restore();
         hook(info);
     }));
     catch_stop();
+    enter()?;
+    // Never dropped: dropping says with eprintln! when it can't show the cursor, which panics once the pane is closed.
+    // restore() shows the cursor
+    let mut term = std::mem::ManuallyDrop::new(ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))?);
     let plain = plain();
-    let done = reach(true).and_then(|()| term.clear()).and_then(|()| show(&mut term, views, plain, asks));
-    let _ = reach(false);
-    ratatui::restore();
-    done
+    term.clear()?;
+    show(&mut term, views, plain, asks)
 }
 
-/// Turns receiving mouse and paste on or off.
-fn reach(on: bool) -> std::io::Result<()> {
-    if on { execute!(stdout(), EnableMouseCapture, EnableBracketedPaste) } else { execute!(stdout(), DisableMouseCapture, DisableBracketedPaste) }
+/// Raw mode, the alternate screen, and taking the mouse and pastes.
+fn enter() -> std::io::Result<()> {
+    terminal::enable_raw_mode()?;
+    execute!(stdout(), terminal::EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)
+}
+
+/// Puts the terminal back as far as it can. Nothing is said when it can't: the terminal may be gone (closed pane).
+fn restore() {
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, terminal::LeaveAlternateScreen, cursor::Show);
+    let _ = terminal::disable_raw_mode();
 }
 
 /// Edits the draft in an editor. Meanwhile, the screen belongs to the editor.
 fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Option<String>> {
-    let path = std::env::temp_dir().join(format!("diagwalk-draft-{}.md", std::process::id()));
-    std::fs::write(&path, draft)?;
+    let path = draft_file(draft)?;
     let editor = ["VISUAL", "EDITOR"].into_iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())).unwrap_or("vi".into());
-    reach(false)?;
-    ratatui::restore();
+    restore();
     // Passed to the shell so settings like "code --wait" work too. The path goes as an argument, not interpreted
     let done = std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "diagwalk"]).arg(&path).status();
-    *term = ratatui::try_init()?;
-    reach(true)?;
+    enter()?;
     term.clear()?;
     let text = read_draft(&path);
     let _ = std::fs::remove_file(&path);
     Ok(text.filter(|_| done.is_ok_and(|s| s.success())))
+}
+
+/// The draft in a new file for the editor: a name no one can guess, made new (not through a link put there first), that only we can read.
+fn draft_file(draft: &str) -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("diagwalk-draft-{:016x}.md", RandomState::new().hash_one(std::time::SystemTime::now())));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(draft.as_bytes())?;
+    Ok(path)
 }
 
 /// What the editor left. Bytes that aren't UTF-8 are replaced, not refused; None (keep the draft) when it can't be read.
@@ -490,55 +547,50 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
             Some(f) => !f.done,
             None => views[at].moving() || views.iter().any(|v| v.waiting() > 0),
         };
-        if event::poll(Duration::from_millis(if busy { 33 } else { 400 }))? {
-            while event::poll(Duration::ZERO)? {
-                match (event::read()?, &mut finish) {
-                    (Event::Key(k), _) if k.kind == KeyEventKind::Release => {}
-                    (Event::Key(k), Some(f)) => match k.code {
-                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
-                        KeyCode::Enter if f.done => return Ok(Some(f.draft.clone())),
-                        KeyCode::Char('e') if f.done => {
-                            let draft = f.draft.clone();
-                            if let Some(text) = edit(term, &draft)? {
-                                (f.draft, f.edited) = (text, true);
-                            }
-                        }
-                        KeyCode::Char('q') => return Ok(None),
-                        // The draft waits (with what was edited) until Q again
-                        KeyCode::Esc => parked = finish.take(),
-                        KeyCode::Down | KeyCode::Char('j') => f.scroll += 1,
-                        KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
-                        KeyCode::PageDown | KeyCode::Char(' ') => f.scroll += 10,
-                        KeyCode::PageUp => f.scroll = f.scroll.saturating_sub(10),
-                        _ => {}
-                    },
-                    (Event::Mouse(m), Some(f)) => match m.kind {
-                        MouseEventKind::ScrollUp => f.scroll = f.scroll.saturating_sub(3),
-                        MouseEventKind::ScrollDown => f.scroll += 3,
-                        _ => {}
-                    },
-                    (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => {
-                        if views.iter().any(|v| v.waiting() > 0) {
-                            views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
-                        } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
-                            finish = Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
-                        } else {
-                            views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
+        // diagwalk waits for input itself and asks crossterm only for what is already there (see hung_up).
+        // ponytail: a hangup in the microseconds between the two still sends crossterm into its loop; closing it needs reading the terminal ourselves
+        if hung_up(0, if busy { 33 } else { 400 }) {
+            return Ok(None);
+        }
+        while !STOP.load(Ordering::Relaxed) && !hung_up(0, 0) && event::poll(Duration::ZERO)? {
+            match (event::read()?, &mut finish) {
+                (Event::Key(k), _) if k.kind == KeyEventKind::Release => {}
+                (Event::Key(k), Some(f)) => match k.code {
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                    // A draft that couldn't be made doesn't replace the summary checked before
+                    KeyCode::Enter if f.can_finish() => return Ok(Some(f.draft.clone())),
+                    KeyCode::Char('e') if f.done => {
+                        let draft = f.draft.clone();
+                        // Edited only when changed (a failed draft taken as it is still isn't a summary)
+                        if let Some(text) = edit(term, &draft)?.filter(|t| *t != draft) {
+                            (f.draft, f.edited) = (text, true);
                         }
                     }
-                    (Event::Key(k), None) if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && views.len() > 1 && views[at].typing.is_none() && views[at].code.is_none() => {
-                        let (id, mode) = (views[at].d.nodes[views[at].at].id.clone(), views[at].mode.clone());
-                        at = (at + if k.code == KeyCode::Tab { 1 } else { views.len() - 1 }) % views.len();
-                        views[at].come_from(&id, &mode);
-                    }
-                    (Event::Key(k), None)
-                        if !views[at].key(k) => {
-                            return Ok(None);
-                        }
-                    (Event::Paste(s), None) => views[at].paste(&s),
-                    (Event::Mouse(m), None) => mouse(&mut views[at], m.kind, Position { x: m.column, y: m.row }),
+                    KeyCode::Char('q') => return Ok(None),
+                    // The draft waits (with what was edited) until Q again
+                    KeyCode::Esc => parked = finish.take(),
+                    KeyCode::Down | KeyCode::Char('j') => f.scroll += 1,
+                    KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => f.scroll += 10,
+                    KeyCode::PageUp => f.scroll = f.scroll.saturating_sub(10),
                     _ => {}
+                },
+                (Event::Mouse(m), Some(f)) => match m.kind {
+                    MouseEventKind::ScrollUp => f.scroll = f.scroll.saturating_sub(3),
+                    MouseEventKind::ScrollDown => f.scroll += 3,
+                    _ => {}
+                },
+                (Event::Key(k), None) if k.code == KeyCode::Char('Q') && views[at].typing.is_none() && views[at].code.is_none() => finish = summary(views, at, &mut parked),
+                (Event::Key(k), None) if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && views.len() > 1 && views[at].typing.is_none() && views[at].code.is_none() => {
+                    at = switch(views, at, k.code == KeyCode::BackTab);
                 }
+                (Event::Key(k), None)
+                    if !views[at].key(k) => {
+                        return Ok(None);
+                    }
+                (Event::Paste(s), None) => views[at].paste(&s),
+                (Event::Mouse(m), None) => mouse(&mut views[at], m.kind, Position { x: m.column, y: m.row }),
+                _ => {}
             }
         }
         // The agent's requests. Even when still, they wait at most 400 ms
@@ -551,6 +603,30 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         catch_up(views);
         pass(&mut views[at], finish.as_mut(), dt);
     }
+}
+
+/// Q: the summary (a parked one, else a new draft) once something was answered and nothing is awaited; else the view says why not.
+/// An x or esc pressed before means nothing after it (they count only as the very next key).
+fn summary(views: &mut [View], at: usize, parked: &mut Option<Finish>) -> Option<Finish> {
+    views[at].forget_x();
+    if views.iter().any(|v| v.waiting() > 0) {
+        views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
+    } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
+        return Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
+    } else {
+        views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
+    }
+    None
+}
+
+/// tab (back: shift-tab): the next diagram, at the same box where it has it. Returns where it went.
+fn switch(views: &mut [View], at: usize, back: bool) -> usize {
+    // The diagram left forgets an x or esc pressed in it; come_from does the same for the one entered
+    views[at].forget_x();
+    let (id, mode) = (views[at].d.nodes[views[at].at].id.clone(), views[at].mode.clone());
+    let to = (at + if back { views.len() - 1 } else { 1 }) % views.len();
+    views[to].come_from(&id, &mode);
+    to
 }
 
 /// Time passes for what is on the screen: the summary being drafted, else the diagram
@@ -575,6 +651,10 @@ fn pan(v: &mut View, dx: f64, dy: f64) {
 
 fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
     let wheel = |up: bool| if up { -3i32 } else { 3 };
+    // Using the mouse comes between x and the next key (only moving it doesn't)
+    if kind != MouseEventKind::Moved {
+        v.forget_x();
+    }
     match kind {
         // Only over the diagram (a sideways swipe over the right panel or code doesn't move it)
         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if v.code.is_none() && v.seen.map.contains(p) => pan(v, if kind == MouseEventKind::ScrollLeft { -6.0 } else { 6.0 }, 0.0),
@@ -809,6 +889,35 @@ mod tests {
     }
 
     #[test]
+    fn an_x_before_q_or_the_mouse_doesnt_count_after_it() {
+        use view::tests::press;
+        let asked = || {
+            let mut v = view::tests::view();
+            v.talk.push(view::tests::said(talk::Place::Node(0), None, "問", "文。"));
+            v
+        };
+        let gone = |v: &View| v.talk[0].gone;
+        // Q (refused here: another diagram still awaits an answer)
+        let mut waiting = view::tests::view();
+        waiting.talk.push(talk::Talk { asking: Some(ask::never()), ..talk::Talk::new(talk::Place::Whole, None, None, "待つ".into()) });
+        let mut views = [asked(), waiting];
+        press(&mut views[0], "]tx");
+        assert!(summary(&mut views, 0, &mut None).is_none());
+        press(&mut views[0], "x");
+        assert!(!gone(&views[0]), "Q came between");
+        // (tab: coming back to a diagram goes through come_from, which forgets it too)
+        // The wheel, but not just moving the mouse
+        let mut v = asked();
+        press(&mut v, "]tx");
+        mouse(&mut v, MouseEventKind::ScrollDown, (5, 5).into());
+        press(&mut v, "x");
+        assert!(!gone(&v), "the wheel came between");
+        mouse(&mut v, MouseEventKind::Moved, (5, 5).into());
+        press(&mut v, "x");
+        assert!(gone(&v));
+    }
+
+    #[test]
     fn a_sequence_under_the_summary_keeps_its_step() {
         let mut v = view::tests::serial(3);
         let mut f = Finish::ready("x");
@@ -846,6 +955,61 @@ mod tests {
             assert!(STOP.load(Ordering::Relaxed), "{sig}");
         }
         STOP.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_second_sigterm_ends_it_but_a_second_sighup_does_not() {
+        use std::os::unix::process::ExitStatusExt;
+        // Run in a child (this test again): signals to the test runner itself would end it
+        if let Ok(sig) = std::env::var("DIAGWALK_SIGNAL_TWICE") {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            catch_stop();
+            for _ in 0..2 {
+                // SAFETY: signals this child process
+                unsafe { kill(std::process::id() as i32, sig.parse().unwrap()) };
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::process::exit(0);
+        }
+        let twice = |sig: i32| {
+            let name = "tests::a_second_sigterm_ends_it_but_a_second_sighup_does_not";
+            std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("DIAGWALK_SIGNAL_TWICE", sig.to_string()).output().unwrap().status
+        };
+        assert_eq!(twice(15).signal(), Some(15));
+        assert!(twice(1).success());
+    }
+
+    #[test]
+    fn the_draft_goes_to_a_new_file_no_one_can_guess() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (draft_file("x").unwrap(), draft_file("y").unwrap());
+        assert_ne!(a, b);
+        assert!(!a.to_string_lossy().contains(&std::process::id().to_string()));
+        assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::metadata(&a).unwrap().permissions().mode() & 0o777), ("x", 0o600));
+        for f in [a, b] {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_closed_pane_is_seen_as_a_hangup() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        #[cfg_attr(target_os = "linux", link(name = "util"))]
+        unsafe extern "C" {
+            fn openpty(master: *mut i32, slave: *mut i32, name: *mut std::ffi::c_char, term: *const std::ffi::c_void, size: *const std::ffi::c_void) -> i32;
+        }
+        let (mut m, mut s) = (-1, -1);
+        // SAFETY: openpty fills in two new fds, owned below
+        assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
+        let (master, _slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        assert!(!hung_up(s, 0), "a live terminal with nothing typed");
+        std::fs::File::from(master.try_clone().unwrap()).write_all(b"x\n").unwrap();
+        assert!(!hung_up(s, 100), "a live terminal with something typed");
+        drop(master);
+        let t = Instant::now();
+        assert!(hung_up(s, 3000) && t.elapsed() < Duration::from_secs(1), "the other end closed");
     }
 
     #[test]
