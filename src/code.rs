@@ -65,35 +65,40 @@ fn secret(s: &str) -> bool {
 fn hidden(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     let ext = name.rsplit_once('.').map_or("", |n| n.1);
-    name == ".env" || name.starts_with(".env.") || [".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials"].contains(&name.as_str())
-        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials", "secret"].iter().any(|p| name.starts_with(p))
-        || ["pem", "key", "p12", "pfx", "jks", "keystore"].contains(&ext)
+    let stem = name.split('.').find(|s| !s.is_empty()).unwrap_or("");
+    name == ".env" || [".env.", ".env-", ".env_"].iter().any(|p| name.starts_with(p)) || [".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials"].contains(&name.as_str())
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|p| name.starts_with(p))
+        || words(stem).iter().any(|w| ["secret", "secrets", "credential", "credentials"].contains(&w.as_str()))
+        || ["pem", "key", "p12", "pfx", "jks", "keystore", "env"].contains(&ext)
 }
 
 /// A line that sets a secret to a value keeps its name, not the value: from that = or : on, it is hidden.
-/// Every = : := ?= is looked at; the name is the word just before it. The value counts when it is a string or
-/// a number, or a bare word as in .env and YAML (`password: hunter2`). Code isn't (`tokens: &[Token]`,
-/// `token = lexer.next_token()`).
+/// Every = : := ?= += ||= => is looked at; the name is the word just before it. The value counts when it holds a
+/// quoted string (a Rust lifetime `&'a` isn't one) or starts with a number, or (not after =>) is a bare word as in .env, YAML and query strings
+/// (`password: hunter2`, `export TOKEN=abc;`, `api_key=x&y=1`). Code isn't (`tokens: &[Token]`,
+/// `token = lexer.next_token()`, `secrets => none`).
 fn mask(text: &str) -> String {
     let b = text.as_bytes();
     for (i, &c) in b.iter().enumerate() {
         let (before, after) = (i.checked_sub(1).map(|j| b[j]), b.get(i + 1).copied());
+        let arrow = c == b'=' && after == Some(b'>');
         let set = match c {
-            b'=' => !matches!(after, Some(b'=' | b'>' | b'~')) && !matches!(before, Some(b'=' | b'!' | b'<' | b'>')),
+            b'=' => !matches!(after, Some(b'=' | b'~')) && !matches!(before, Some(b'=' | b'!' | b'<' | b'>')),
             b':' => !matches!(after, Some(b':' | b'=')) && before != Some(b':'),
             _ => false,
         };
         if !set {
             continue;
         }
-        let name = text[..i].trim_end_matches([':', '?']).trim_end().trim_end_matches(['"', '\'']);
+        let name = text[..i].trim_end_matches([':', '?', '+', '|', '&']).trim_end().trim_end_matches(['"', '\'']);
         let name = &name[name.rfind(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).map_or(0, |j| j + 1)..];
-        let value = text[i + 1..].trim();
-        let literal = value.starts_with(|c: char| c.is_ascii_digit() || "\"'`".contains(c))
-            || value.contains(['"', '`'])
-            || !value.is_empty() && !value.contains(|c: char| "()[]{}<>&,;".contains(c));
+        let value = text[i + 1..].trim_start_matches('>').trim();
+        let literal = value.starts_with(|c: char| c.is_ascii_digit()) || value.contains(['"', '`'])
+            || value.match_indices('\'').any(|(j, _)| !value[..j].ends_with(['&', '<']))
+            || !arrow && !value.is_empty() && !value.contains(|c: char| "()[]{}<>,".contains(c));
         if literal && secret(name) {
-            return format!("{} ***", &text[..=i]);
+            let end = if arrow { i + 1 } else { i };
+            return format!("{} ***", &text[..=end]);
         }
     }
     text.into()
@@ -244,6 +249,7 @@ mod tests {
             ("tokenizer.rs", false), (".envoy.rs", false), ("src/lexer/token.rs", false), ("src/key_event.rs", false), ("ui/keys/mod.rs", false), ("src/env.rs", false),
             ("auth/password_reset.rs", false), ("app/passwords_controller.rb", false),
             (".env", true), ("config/.env.local", true), ("keys/id_rsa", true), (".npmrc", true), ("certs/server.pem", true), ("tls.key", true), ("docs/secrets.md", true), ("credentials.json", true),
+            ("deploy/prod.env", true), (".env-local", true), (".env_prod", true), ("config/secret_key.txt", true), ("app/secretary.rb", false),
         ] {
             assert_eq!(hidden(path), is, "{path}");
         }
@@ -262,6 +268,16 @@ mod tests {
             ("password: hunter2", "password: ***"),
             ("export API_TOKEN=abc", "export API_TOKEN= ***"),
             ("passwd\t=\tp", "passwd\t= ***"),
+            // A quoted value anywhere after it, an arrow or a compound assignment, a value ended by ; or &
+            ("api_key = os.environ.get('API_KEY', 'sk-live-1')", "api_key = ***"),
+            ("const API_KEY = process.env.KEY || 'sk-live-1';", "const API_KEY = ***"),
+            ("  password: ENV.fetch('X', 'hunter2')", "  password: ***"),
+            ("  'password' => 'hunter2',", "  'password' => ***"),
+            ("  :password => \"hunter2\",", "  :password => ***"),
+            ("GET /x?api_key=sk-1&x=1", "GET /x?api_key= ***"),
+            ("export TOKEN=abc;", "export TOKEN= ***"),
+            ("token += \"abc\"", "token += ***"),
+            ("token ||= \"abc\"", "token ||= ***"),
             // Code that only names one
             ("fn tokenize(x: u8) {}", "fn tokenize(x: u8) {}"),
             ("if token == other {", "if token == other {"),
@@ -272,6 +288,8 @@ mod tests {
             ("struct TokenStream { tokens: Vec<Token> }", "struct TokenStream { tokens: Vec<Token> }"),
             ("let token = lexer.next_token();", "let token = lexer.next_token();"),
             ("token: Token::Eof,", "token: Token::Eof,"),
+            ("fn auth<'a>(token: &'a str) -> Foo<'a> {", "fn auth<'a>(token: &'a str) -> Foo<'a> {"),
+            ("    token => token.trim(),", "    token => token.trim(),"),
             ("    def verify_password(self, raw: str) -> bool:", "    def verify_password(self, raw: str) -> bool:"),
         ] {
             assert_eq!(mask(line), shown, "{line}");
