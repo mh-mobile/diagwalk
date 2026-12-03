@@ -1275,6 +1275,13 @@ mod tests {
         assert!(['┃', '↑', '↓'].iter().all(|&c| fancy.contains(c)), "{fancy}");
         let plain = draw_in(&mut v, true);
         assert!(!plain.contains(['┃', '↑', '↓', '»']), "{plain}");
+        // » is the deep mark in English
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        let mut pen = Pen { buf: &mut buf, plain: true };
+        for (x, c) in "┃↑↓»".chars().enumerate() {
+            pen.put(x as u16, 0, c, Style::default());
+        }
+        assert_eq!(text(&buf), "|^v>\n");
     }
 
     #[test]
