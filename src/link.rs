@@ -332,6 +332,10 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
         out += "over the diagram: the key help is open\n";
     }
     out += &format!("mode: {}\n", mode(v));
+    if let Some(list) = v.named() {
+        let names: Vec<String> = list.iter().map(|&n| node(v, n)).collect();
+        out += &format!("lit up: the boxes named in the answer: {}\n", names.join(", "));
+    }
     out += &format!("selected: {}\n", selected(v));
     if let Place::Node(n) = v.place() {
         let b = &v.d.nodes[n];
@@ -369,7 +373,8 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
         Some((c, s)) => out += &format!("typing: a {}question about the selected place: \"{s}\"\n", if *c == deep() { "deep " } else { "" }),
         None => {}
     }
-    if let Some((n, s)) = v.focus {
+    // A pick hidden behind open code isn't shown, so don't report it
+    if let Some((n, s)) = v.focus.filter(|f| v.items().contains(f)) {
         let t = &v.talk[n];
         let what = if s == 0 { format!("the question \"{}\"", t.q) } else { format!("the sentence \"{}\"", t.sentences().get(s - 1).cloned().unwrap_or_default()) };
         out += &format!("picked in the side pane: {what}\n");
@@ -598,6 +603,23 @@ pub mod tests {
         press(&mut views[0], "\x1b\x1b");
         let r = answer(&mut views, 0, true, &json!({"tool": "show", "args": {"box": "a"}}));
         assert!(r["ok"] == false && r["text"].as_str().unwrap().contains("Q のまとめ"));
+    }
+
+    #[test]
+    fn look_names_lit_boxes_and_only_picks_that_are_shown() {
+        let mut v = view();
+        (v.d.nodes[0].label, v.d.nodes[2].label) = ("Alpha".into(), "Gamma".into());
+        v.talk.push(crate::view::tests::said(Place::Node(1), None, "問", "Alpha と Gamma が要る。"));
+        v.talk.push(crate::view::tests::said(Place::Node(2), None, "よその問", "よその答"));
+        press(&mut v, "→ta");
+        assert!(v.named().is_some(), "{}", v.say);
+        let mut views = [v];
+        let s = look(&views, 0, false);
+        assert!(s.contains("lit up: the boxes named in the answer: box a \"Alpha\", box c \"Gamma\""), "{s}");
+        assert!(s.contains("picked in the side pane"), "{s}");
+        // A pick that isn't in the side pane (behind open code, or at another place) isn't reported
+        views[0].focus = Some((1, 0));
+        assert!(!look(&views, 0, false).contains("picked in the side pane"));
     }
 
     #[test]
