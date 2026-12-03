@@ -3,9 +3,12 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 bin="$here/target/release/diagwalk"
-# Messages follow the same rule as the app: the first non-empty of LC_ALL, LC_MESSAGES, LANG starting with "ja"
+# Messages follow the same rule as the app: the first non-empty of LC_ALL, LC_MESSAGES, LANG starting with "ja",
+# or the macOS language when none is set
+locale="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+if [ -z "$locale" ] && [ "$(uname)" = Darwin ]; then locale=$(defaults read -g AppleLocale 2>/dev/null || true); fi
 say() {
-    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ja*) echo "$1" >&2 ;; *) echo "$2" >&2 ;; esac
+    case "$locale" in ja*) echo "$1" >&2 ;; *) echo "$2" >&2 ;; esac
 }
 # In a pane opened by beside, keep the pane open on failure, so the reason can be read
 if [ "${1:-}" = --pane ]; then

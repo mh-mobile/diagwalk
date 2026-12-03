@@ -11,7 +11,8 @@ archify diagram, and opens it beside your conversation.
 ![diagwalk showing a sequence diagram in the terminal](docs/screenshot.png)
 
 > The interface is in English, or in Japanese when the first set of `LC_ALL`,
-> `LC_MESSAGES` and `LANG` starts with `ja`.
+> `LC_MESSAGES` and `LANG` starts with `ja`. On macOS, if none of them is set,
+> the system language decides. Answers come in the language you ask in.
 
 ## What you can do
 
