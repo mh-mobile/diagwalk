@@ -10,9 +10,22 @@ macro_rules! tr {
     };
 }
 
-/// LC_ALL、LC_MESSAGES、LANG のうち、空でない最初のものが ja で始まれば日本語。
-pub fn japanese(lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&str>) -> bool {
-    [lc_all, lc_messages, lang].into_iter().flatten().find(|s| !s.is_empty()).is_some_and(|s| s.starts_with("ja"))
+/// Japanese when the first non-empty of LC_ALL, LC_MESSAGES and LANG starts with "ja". When all are empty,
+/// `system` (the OS language, e.g. macOS's AppleLocale) decides; terminals started from the Dock often set none.
+pub fn japanese(lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&str>, system: impl FnOnce() -> Option<String>) -> bool {
+    match [lc_all, lc_messages, lang].into_iter().flatten().find(|s| !s.is_empty()) {
+        Some(s) => s.starts_with("ja"),
+        None => system().is_some_and(|s| s.starts_with("ja")),
+    }
+}
+
+/// macOS's language setting, e.g. "ja_JP".
+fn system_locale() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("defaults").args(["read", "-g", "AppleLocale"]).stderr(std::process::Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// 画面を日本語で出すか。調べるのは一度だけ。
@@ -21,7 +34,7 @@ pub fn ja() -> bool {
     static JA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *JA.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok();
-        japanese(var("LC_ALL").as_deref(), var("LC_MESSAGES").as_deref(), var("LANG").as_deref())
+        japanese(var("LC_ALL").as_deref(), var("LC_MESSAGES").as_deref(), var("LANG").as_deref(), system_locale)
     })
 }
 
@@ -144,15 +157,20 @@ mod tests {
 
     #[test]
     fn the_language_follows_the_locale() {
-        assert!(japanese(None, None, Some("ja_JP.UTF-8")));
-        assert!(japanese(Some("ja_JP.UTF-8"), None, Some("en_US.UTF-8")));
-        assert!(!japanese(Some("en_US.UTF-8"), None, Some("ja_JP.UTF-8")), "LC_ALL が先");
-        assert!(japanese(Some(""), Some(""), Some("ja_JP.UTF-8")), "空は飛ばす");
-        assert!(!japanese(None, Some("C"), Some("ja_JP.UTF-8")));
+        let no = || None;
+        assert!(japanese(None, None, Some("ja_JP.UTF-8"), no));
+        assert!(japanese(Some("ja_JP.UTF-8"), None, Some("en_US.UTF-8"), no));
+        assert!(!japanese(Some("en_US.UTF-8"), None, Some("ja_JP.UTF-8"), no), "LC_ALL が先");
+        assert!(japanese(Some(""), Some(""), Some("ja_JP.UTF-8"), no), "空は飛ばす");
+        assert!(!japanese(None, Some("C"), Some("ja_JP.UTF-8"), no));
         for other in ["C", "POSIX", "en_US.UTF-8"] {
-            assert!(!japanese(None, None, Some(other)), "{other}");
+            assert!(!japanese(None, None, Some(other), no), "{other}");
         }
-        assert!(!japanese(None, None, None));
+        assert!(!japanese(None, None, None, no));
+        // Nothing set: the OS language decides, and an English one stays English
+        assert!(japanese(None, Some(""), None, || Some("ja_JP".into())));
+        assert!(!japanese(None, None, None, || Some("en_US".into())));
+        assert!(!japanese(None, None, Some("en_US.UTF-8"), || Some("ja_JP".into())), "a set LANG wins over the OS");
     }
 
     #[test]
