@@ -197,7 +197,13 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
     }
     // 前に聞いたこと
     match finish::saved(&v.page.with_extension("talk.json")) {
-        Ok(list) => v.talk = talk::load(&v.d, &serde_json::Value::Array(list)),
+        Ok(list) => {
+            v.talk = talk::load(&v.d, &serde_json::Value::Array(list));
+            let lost = v.talk.iter().filter(|t| t.lost.is_some()).count();
+            if lost > 0 {
+                tell(&mut v.say, if ja() { format!("前の問答 {lost} 件は、図から消えた箱や線のものなので、全体に付けた（元の場所も覚えている）") } else { format!("{lost} earlier questions were about boxes or lines no longer in the diagram; they are under the whole diagram (their place is kept)") });
+            }
+        }
         Err(why) => {
             eprintln!("{why}");
             tell(&mut v.say, why);

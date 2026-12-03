@@ -45,11 +45,14 @@ pub struct Talk {
     /// No answer came (couldn't ask, couldn't send, stopped before it was done): `a` says why.
     /// Shown and kept, but never given to an agent as something answered
     pub failed: bool,
+    /// The place it was saved with, when the diagram no longer has it (redrawn with other ids). Shown under
+    /// the whole diagram meanwhile, and saved back as it was, so a later diagram that has it again finds it
+    pub lost: Option<Value>,
 }
 
 impl Talk {
     pub fn new(place: Place, parent: Option<(usize, usize)>, code: Option<String>, q: String) -> Talk {
-        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None, id: new_id(), stored: Cell::new(false), failed: false }
+        Talk { place, parent, code, q, a: String::new(), done: false, asking: None, deep: false, reading: String::new(), gone: false, chat: false, sent: None, id: new_id(), stored: Cell::new(false), failed: false, lost: None }
     }
 
     pub fn sentences(&self) -> Vec<String> {
@@ -192,6 +195,22 @@ pub fn before(all: &[Talk], place: Place, parent: Option<(usize, usize)>) -> Str
     list.iter().filter(|&&i| !all[i].failed).map(|&i| format!("{q}{}\n{a}{}\n", all[i].q, all[i].a)).collect()
 }
 
+/// A line by what it joins and says (its key may change when the diagram is redrawn).
+fn ends(d: &Diagram, n: usize) -> Value {
+    let e = &d.edges[n];
+    json!([d.nodes[e.from].label, d.nodes[e.to].label, e.label])
+}
+
+/// Where a question was asked, when the diagram no longer has that place.
+pub fn was(t: &Talk) -> Option<String> {
+    let at = t.lost.as_ref()?;
+    Some(match &at["name"] {
+        Value::String(s) => s.clone(),
+        Value::Array(e) => format!("{} → {}", e.first()?.as_str()?, e.get(1)?.as_str()?),
+        _ => at["node"].as_str().or(at["edge"].as_str())?.to_string(),
+    })
+}
+
 /// Text from files (the diagram, code, earlier answers) going between tags in a prompt: a closing tag
 /// in it (`</code>`, `</diagram>`…) can't end that part and pass the rest off as instructions.
 pub fn data(s: &str) -> String {
@@ -233,7 +252,8 @@ fn written(d: &Diagram, all: &[Talk], failed: bool) -> String {
                 }
             let code = t.code.as_ref().map_or(String::new(), |c| if ja() { format!("（{c}）") } else { format!(" ({c})") }) + if t.deep { tr!("（コードを読んで答えた）", " (answered after reading the code)") } else { "" }
                 + if t.chat { tr!("（会話から）", " (from the conversation)") } else { "" }
-                + if t.failed { tr!("（答えは得られなかった）", " (no answer)") } else { "" };
+                + if t.failed { tr!("（答えは得られなかった）", " (no answer)") } else { "" }
+                + &was(t).map_or(String::new(), |w| if ja() { format!("（元は「{w}」）") } else { format!(" (was on \"{w}\")") });
             out += &format!("**{}** {}{code}\n\n{}{}\n\n", tr!("問", "Q"), t.q, t.a, t.cut());
         }
     }
@@ -272,10 +292,12 @@ pub fn save(d: &Diagram, all: &[Talk]) -> Value {
             let t = &all[i];
             let place = match t.place {
                 Place::Whole => json!({}),
-                Place::Node(n) => json!({"node": d.nodes[n].id}),
-                Place::Edge(n) => json!({"edge": d.edges[n].key}),
+                // With the names, to find the place again when a redraw changed the ids
+                Place::Node(n) => json!({"node": d.nodes[n].id, "name": d.nodes[n].label}),
+                Place::Edge(n) => json!({"edge": d.edges[n].key, "name": ends(d, n)}),
             };
             let parent = t.parent.filter(|p| kept(p.0)).map(|(p, s)| json!([all[p].id, s]));
+            let place = t.lost.clone().unwrap_or(place);
             json!({"id": t.id, "place": place, "parent": parent, "code": t.code, "deep": t.deep, "chat": t.chat, "failed": t.failed, "q": t.q, "a": t.a})
         })
         .collect();
@@ -331,17 +353,19 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
     let mut out: Vec<Talk> = vec![];
     for (n, v) in list.iter().enumerate() {
         let at = &v["place"];
+        // By id, else by name (a redraw may change the ids)
         let place = if let Some(id) = at["node"].as_str() {
-            d.nodes.iter().position(|n| n.id == id).map(Place::Node)
+            d.nodes.iter().position(|n| n.id == id).or_else(|| d.nodes.iter().position(|n| at["name"].as_str() == Some(n.label.as_str()))).map(Place::Node)
         } else if let Some(key) = at["edge"].as_str() {
-            d.edges.iter().position(|e| e.key == key).map(Place::Edge)
+            d.edges.iter().position(|e| e.key == key).or_else(|| (0..d.edges.len()).find(|&e| at["name"] == ends(d, e))).map(Place::Edge)
         } else {
             Some(Place::Whole)
         };
-        // 図から消えた場所の問答は、全体に付ける
+        // 図から消えた場所の問答は、全体に付ける（元の場所は覚えておく）
+        let lost = place.is_none().then(|| at.clone());
         let parent = saved_parent(list, n).and_then(|(id, s)| Some((out.iter().position(|t| t.id == id)?, s)));
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
-        let t = Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, failed: v["failed"] == true, id: saved_id(v, n), ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) };
+        let t = Talk { a: text(&v["a"]).unwrap_or_default(), done: true, deep: v["deep"] == true, chat: v["chat"] == true, failed: v["failed"] == true, lost, id: saved_id(v, n), ..Talk::new(place, parent, text(&v["code"]), text(&v["q"]).unwrap_or_default()) };
         t.stored.set(true);
         out.push(t);
     }
@@ -478,6 +502,26 @@ mod tests {
         let back = load(&d, &save(&d, &all));
         assert_eq!(back.iter().map(|t| (t.q.as_str(), t.failed)).collect::<Vec<_>>(), [("前", false), ("落ちた", true), ("途中", true), ("送った", true), ("四つめ", true)]);
         assert!(!before(&back, Place::Node(0), None).contains("落ちた"));
+    }
+
+    #[test]
+    fn a_question_keeps_its_place_when_the_diagram_is_redrawn() {
+        use Place::*;
+        let d = three();
+        let saved = save(&d, &[talk(Node(1), None, "箱", "a。"), talk(Edge(1), None, "線", "b。")]);
+        let at = |back: &[Talk]| back.iter().map(|t| (t.place, t.lost.is_some())).collect::<Vec<_>>();
+        // Redrawn with other ids: found again by name
+        let mut renamed = three();
+        (renamed.nodes[1].id, renamed.edges[1].key) = ("b2".into(), "x".into());
+        assert_eq!(at(&load(&renamed, &saved)), [(Node(1), false), (Edge(1), false)]);
+        // No longer in the diagram: under the whole one, saying where it was, and saved back as it was
+        let mut gone = three();
+        (gone.nodes[1].id, gone.nodes[1].label, gone.edges[1].key) = ("z".into(), "Z".into(), "x".into());
+        let back = load(&gone, &saved);
+        assert_eq!(at(&back), [(Whole, true), (Whole, true)]);
+        assert_eq!((was(&back[0]).as_deref(), was(&back[1]).as_deref()), (Some("B"), Some("B → とても長い名前の、箱に入らない箱")));
+        assert!(markdown(&gone, &back).contains("**問** 箱（元は「B」）"), "{}", markdown(&gone, &back));
+        assert_eq!(at(&load(&d, &save(&gone, &back))), [(Node(1), false), (Edge(1), false)]);
     }
 
     #[test]

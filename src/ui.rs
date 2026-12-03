@@ -687,6 +687,9 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         if let Some(code) = &t.code {
             add(&mut rows, code, Look::Dim, None);
         }
+        if let Some(w) = talk::was(t) {
+            add(&mut rows, &if ja() { format!("元の場所：{w}（図から消えた）") } else { format!("Asked at: {w} (no longer in the diagram)") }, Look::Dim, None);
+        }
         if t.chat {
             add(&mut rows, tr!("会話から", "from the conversation"), Look::Dim, None);
         }
