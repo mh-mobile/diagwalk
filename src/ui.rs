@@ -247,7 +247,10 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     if v.code.is_none() && map.height > 3 {
         let (what, how) = v.state();
         let color = if v.pointed.is_some() { hue("frontend") } else if v.mode == Mode::Play && v.play { hue("backend") } else { MARK };
-        let x = map.x + 1 + pen.write(map.x + 1, map.y, map.width - 2, &format!(" {what} "), style(DARK, color).add_modifier(Modifier::BOLD));
+        // How to leave it is the part to keep: on a narrow screen the state gets cut, not the esc
+        let room = map.width.saturating_sub(2);
+        let keep = (width(how) as u16 + 2).min(room);
+        let x = map.x + 1 + pen.write(map.x + 1, map.y, room - keep, &format!(" {what} "), style(DARK, color).add_modifier(Modifier::BOLD));
         pen.write(x, map.y, (map.right()).saturating_sub(x), &format!(" {how} "), style(MUTE, BG));
     }
     if v.help {
@@ -1016,6 +1019,15 @@ mod tests {
                 }
             }
         }
+        // The longest state on the narrowest screen: the state is cut, not how to leave it (English is longer still)
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        v.point(crate::view::Target::Node(0), "").unwrap();
+        press(&mut v, "af");
+        let s = text(&screen(&mut v, 50, 14)).replace(' ', "");
+        let (what, how) = v.state();
+        let line = s.lines().find(|l| l.contains("エージェントが指した")).unwrap_or("");
+        assert!(what.contains("全体表示") && how == "esc で戻す" && line.contains("escで戻す"), "{what}\n{s}");
     }
 
     #[test]
