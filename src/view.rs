@@ -527,12 +527,16 @@ impl View {
 
     fn code_key(&mut self, k: KeyCode) {
         let page = self.seen.code_rows.max(2) - 1;
+        let half = (self.seen.code_rows / 2).max(1);
         let Some(c) = &mut self.code else { return };
         match k {
             KeyCode::Down | KeyCode::Char('j') => c.top += 1,
             KeyCode::Up | KeyCode::Char('k') => c.top = c.top.saturating_sub(1),
             KeyCode::PageDown | KeyCode::Char(' ') => c.top += page,
             KeyCode::PageUp | KeyCode::Char('b') => c.top = c.top.saturating_sub(page),
+            // less や vim と同じく、半ページずつ
+            KeyCode::Char('d') => c.top += half,
+            KeyCode::Char('u') => c.top = c.top.saturating_sub(half),
             KeyCode::Char('g') => c.top = c.line.saturating_sub(1 + page / 3),
             KeyCode::Char('o') | KeyCode::Tab => {
                 let next = (c.source + 1) % self.d.sources.get(&self.at).map_or(1, Vec::len);
@@ -952,6 +956,12 @@ pub mod tests {
         assert_eq!(v.code.as_ref().unwrap().top, 4);
         press(&mut v, "kkkkkkkkkg");
         assert_eq!(v.code.as_ref().unwrap().top, 2);
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0 });
+        v.seen.code_rows = 10;
+        press(&mut v, "dd");
+        assert_eq!(v.code.as_ref().unwrap().top, 10);
+        press(&mut v, "u");
+        assert_eq!(v.code.as_ref().unwrap().top, 5);
     }
 
     #[test]
