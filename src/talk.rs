@@ -1,4 +1,4 @@
-//! 質問と答え。図のどこについて聞いたかに結び付き、答えの中の文から枝分かれする。
+//! Questions and answers. Tied to the part of the diagram asked about, and branching from sentences in an answer.
 
 use crate::ask::{Asking, Piece};
 use crate::svg::Diagram;
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-/// 一度に待つ答えの数。
+/// How many answers are awaited at once.
 pub const AT_ONCE: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,23 +20,23 @@ pub enum Place {
 
 pub struct Talk {
     pub place: Place,
-    /// どの問答の、何番目の文から聞いたか
+    /// Which question's answer, and which sentence of it, this was asked from
     pub parent: Option<(usize, usize)>,
-    /// コードを開いて聞いたなら、その場所
+    /// Where the code was, if asked with the code open
     pub code: Option<String>,
     pub q: String,
     pub a: String,
     pub done: bool,
     pub asking: Option<Asking>,
-    /// コードを読んで答えた（深く聞いた）
+    /// Answered by reading code (asked deep)
     pub deep: bool,
-    /// 深く聞いて、いま読んでいるもの
+    /// What is being read now, when asked deep
     pub reading: String,
-    /// 消した問答。番号がずれないように残す
+    /// A deleted question. Kept so the numbers don't shift
     pub gone: bool,
-    /// ? で聞いたのでなく、会話のエージェントが付けた（MCP の answer）
+    /// Added by the conversation's agent (MCP answer), not asked with ?
     pub chat: bool,
-    /// 隣の会話に送った文の id。答え（MCP の answer）が来るまでは、待っている
+    /// The id of the text sent to the conversation beside. Waiting until the answer (MCP answer) comes
     pub sent: Option<String>,
     /// Stays the same across saves and windows; the talk file is merged by it
     pub id: String,
@@ -59,18 +59,18 @@ impl Talk {
         sentences(&self.a)
     }
 
-    /// 届いた分を受け取る。
+    /// Takes what has arrived.
     pub fn listen(&mut self) {
         let Some(asking) = &self.asking else { return };
         while let Ok(p) = asking.rx.try_recv() {
             match p {
                 Piece::Text(t) => self.a.push_str(&clean(&t).replace('`', "")),
-                // ひとまとめに届く答えは、前に届いた前置きと置き換える
+                // An answer that arrives whole replaces the preface that arrived before
                 Piece::Whole(t) => self.a = clean(&t).replace('`', ""),
-                // 道具を使う前の前置きは、答えではない
+                // A preface before using a tool isn't the answer
                 Piece::Reading(r) => (self.a, self.reading) = (String::new(), clean(&r)),
                 Piece::Done => {
-                    // 言っても箇条書きにすることがある。頭の記号だけ落とす
+                    // It may use bullet points even when told not to. Only drop the leading marks
                     self.a = self.a.lines().map(|l| l.strip_prefix("- ").or(l.strip_prefix("* ")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
                     self.done = true;
                 }
@@ -104,7 +104,7 @@ impl Talk {
     }
 }
 
-/// 文に分ける。「。」などのあとと、改行で。
+/// Splits into sentences: after a full stop and the like (Japanese ones too), and at line breaks.
 pub fn sentences(s: &str) -> Vec<String> {
     let mut out = vec![];
     let mut now = String::new();
@@ -116,7 +116,7 @@ pub fn sentences(s: &str) -> Vec<String> {
         }
         let end = match c {
             '\n' => true,
-            // 「…。」のあとの閉じ括弧は、その文に入れる
+            // A closing bracket right after a Japanese full stop belongs to that sentence
             '。' | '！' | '？' => !next.is_some_and(|n| "」』）。！？".contains(*n)),
             '」' | '』' | '）' => i > 0 && "。！？".contains(chars[i - 1]),
             '.' | '!' | '?' => next == Some(&' '),
@@ -130,7 +130,7 @@ pub fn sentences(s: &str) -> Vec<String> {
     out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// その場所の問答を、枝分かれの順に。(番号, 深さ)
+/// The questions at that place, in branching order. (index, depth)
 pub fn thread(all: &[Talk], place: Place) -> Vec<(usize, usize)> {
     fn under(all: &[Talk], n: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
         out.push((n, depth));
@@ -149,7 +149,7 @@ pub fn thread(all: &[Talk], place: Place) -> Vec<(usize, usize)> {
     out
 }
 
-/// 質問のある場所を、聞いた順に。
+/// The places that have questions, in the order asked.
 pub fn places(all: &[Talk]) -> Vec<Place> {
     let mut out: Vec<Place> = vec![];
     for t in all.iter().filter(|t| !t.gone) {
@@ -165,7 +165,7 @@ pub fn count(all: &[Talk], place: Place) -> (usize, bool) {
     (here.clone().count(), here.clone().any(|t| !t.done))
 }
 
-/// その問答と、そこから枝分かれしたものを消す。
+/// Deletes that question and the ones that branched from it.
 pub fn remove(all: &mut [Talk], n: usize) {
     all[n].gone = true;
     all[n].asking = None;
@@ -176,7 +176,7 @@ pub fn remove(all: &mut [Talk], n: usize) {
     }
 }
 
-/// 質問に添える、それまでの問答。枝なら元の問答から順に、そうでなければ同じ場所の最近のもの。
+/// Earlier questions sent along with a question. For a branch, the questions it came from in order; otherwise recent ones at the same place.
 pub fn before(all: &[Talk], place: Place, parent: Option<(usize, usize)>) -> String {
     let mut list = vec![];
     if let Some((mut n, _)) = parent {
@@ -229,7 +229,7 @@ pub fn name(d: &Diagram, place: Place) -> String {
     }
 }
 
-/// 問答を Markdown に。枝は引用でつなぐ。
+/// The questions as Markdown. Branches are linked with quotes.
 pub fn markdown(d: &Diagram, all: &[Talk]) -> String {
     written(d, all, true)
 }
@@ -283,7 +283,7 @@ fn saved_parent(list: &[Value], n: usize) -> Option<(String, usize)> {
     }
 }
 
-/// 次に開いたときのために。場所は名前で覚える（番号は、図を直すと変わる）。
+/// For the next time it's opened. Places are remembered by name (the numbers change when the diagram is fixed).
 pub fn save(d: &Diagram, all: &[Talk]) -> Value {
     let kept = |i: usize| !all[i].gone && all[i].done;
     let list: Vec<Value> = (0..all.len())
@@ -361,7 +361,7 @@ pub fn load(d: &Diagram, saved: &Value) -> Vec<Talk> {
         } else {
             Some(Place::Whole)
         };
-        // 図から消えた場所の問答は、全体に付ける（元の場所は覚えておく）
+        // Questions at a place gone from the diagram go to the whole diagram (the original place is remembered)
         let lost = place.is_none().then(|| at.clone());
         let parent = saved_parent(list, n).and_then(|(id, s)| Some((out.iter().position(|t| t.id == id)?, s)));
         let place = parent.map_or(place.unwrap_or(Place::Whole), |p| out[p.0].place);
@@ -438,12 +438,12 @@ mod tests {
         assert_eq!(thread(&back, Place::Node(0)).iter().map(|&(i, n)| (back[i].q.as_str(), n)).collect::<Vec<_>>(), [("一", 0), ("枝", 1), ("枝の枝", 2)]);
         assert_eq!(places(&back), [Place::Node(0), Place::Edge(1)]);
         assert!(back.iter().all(|t| t.done && t.asking.is_none()));
-        // 図から消えた場所、壊れた記録
+        // A place gone from the diagram, broken records
         let lost = load(&d, &json!([{"place": {"node": "nobody"}, "q": "q\u{1b}[31m", "a": "a", "parent": [7, 0]}, {"place": {"node": "c"}, "q": 3}, 5]));
         assert_eq!(lost.iter().map(|t| (t.place, t.q.as_str(), t.parent)).collect::<Vec<_>>(), [(Place::Whole, "q[31m", None), (Place::Node(2), "", None), (Place::Whole, "", None)]);
         assert!(load(&d, &json!({"not": "a list"})).is_empty());
-        assert!(!load(&d, &json!([{"q": "前の版", "a": "a"}]))[0].chat, "chat のない前の版は、? で聞いたもの");
-        // 会話に送って答えを待っている問いも、答えの途中と同じく残さない。まとめには、来なかったと書く
+        assert!(!load(&d, &json!([{"q": "前の版", "a": "a"}]))[0].chat, "an older version without chat was asked with ?");
+        // A question sent to the conversation and awaiting its answer isn't kept either, like an answer still arriving. The summary says none came
         let sent = vec![Talk { chat: true, sent: Some("1".into()), ..Talk::new(Place::Node(1), None, None, "送った".into()) }];
         assert!(load(&d, &save(&d, &sent)).is_empty());
         assert!(markdown(&d, &sent).contains("**問** 送った（会話から）\n\n（会話に送ったが、答えは来なかった）"), "{}", markdown(&d, &sent));
@@ -460,7 +460,7 @@ mod tests {
         t.asking = Some(given(vec![Text("- `a.rs:1` の答え。\n* 次。\n-1 は残す".into()), Done]));
         t.listen();
         assert_eq!((t.a.as_str(), t.done), ("a.rs:1 の答え。\n次。\n-1 は残す", true));
-        // Codex はひとまとめに届く。道具を使わずに前置きのあと答えが来ても、前置きは残らない
+        // Codex's answer arrives whole. When the answer follows a preface without a tool used, the preface isn't kept
         let mut c = Talk::new(Place::Whole, None, None, "q".into());
         c.asking = Some(given(vec![Whole("確認します。\n".into()), Whole("`a.rs:1` です。".into()), Done]));
         c.listen();

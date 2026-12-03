@@ -1,7 +1,7 @@
-//! エージェントとつなぐ口。`diagwalk mcp`（エージェントの MCP サーバー）が、開いている窓に頼む。
-//! 窓は ~/.diagwalk/run/<pid>.sock で待ち、1 行の JSON に 1 行で返す。
-//! 図の状態を読み書きするのは、画面を回している本体だけ。ここの糸は受け取って渡し、返事を待つ。
-//! hello（窓を選ぶための、開いている図と会話の id）だけは、本体が手を離せなくても糸が答える。
+//! The link to agents. `diagwalk mcp` (the agent's MCP server) makes requests to open windows.
+//! A window waits at ~/.diagwalk/run/<pid>.sock and answers one line of JSON with one line.
+//! Only the main loop, which runs the screen, reads and writes the diagram's state. The threads here take requests, pass them on and wait for the reply.
+//! Only hello (the open diagrams and conversation ids, for choosing a window) is answered by the thread even when the main loop is busy.
 
 use crate::finish;
 use crate::graph::Way;
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// 本体へ渡す頼みと、返事を入れる口。
+/// A request passed to the main loop, and where the reply goes.
 pub struct Ask {
     pub req: Value,
     pub reply: Sender<Value>,
@@ -33,7 +33,7 @@ const QUEUED: u8 = 0;
 const TAKEN: u8 = 1;
 const GIVEN_UP: u8 = 2;
 
-/// 本体の返事を待つ長さ。
+/// How long to wait for the main loop's reply.
 pub const WAIT: Duration = Duration::from_secs(3);
 
 impl Ask {
@@ -50,7 +50,7 @@ impl Ask {
     }
 }
 
-/// 待っている口。なくなるとき（終わる、落ちて巻き戻る）に、ソケットを消す。
+/// A listening socket. Removes the socket file when dropped (on exit, or when unwinding after a crash).
 pub struct Link {
     sock: PathBuf,
     stop: Arc<AtomicBool>,
@@ -68,12 +68,12 @@ impl Drop for Link {
     }
 }
 
-/// 窓が待つ場所。
+/// Where windows wait.
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".diagwalk/run")
 }
 
-/// run の中に <pid>.sock を作って待つ。run には本人しか入れない（0700）。
+/// Makes <pid>.sock in run and waits there. Only the user can enter run (0700).
 pub fn open(run: &Path, hello: Value) -> std::io::Result<Link> {
     listen(sock_in(run)?, hello, None)
 }
@@ -105,12 +105,12 @@ fn sock_in(run: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub fn listen(sock: PathBuf, hello: Value, key: Option<String>) -> std::io::Result<Link> {
-    let _ = std::fs::remove_file(&sock); // 同じ pid で前に落ちた窓のもの
+    let _ = std::fs::remove_file(&sock); // left by a window with the same pid that died before
     let listener = UnixListener::bind(&sock)?;
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
-    // つなぎごとに糸を立てる。返事を待っている頼みがあっても、hello はすぐ返す
+    // A thread per connection. hello is answered at once even while a request awaits its reply
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             if stopped.load(Ordering::Relaxed) {
@@ -138,7 +138,7 @@ fn serve(s: UnixStream, hello: &Value, key: Option<&str>, tx: &Sender<Ask>) -> s
             match tx.send(Ask { req, reply: back, at: Instant::now(), state: state.clone() }) {
                 Ok(()) => match answer.recv_timeout(WAIT) {
                     Ok(r) => r,
-                    // 本体がエディタを開いている間（Q のあとの e）は、返せない. Given up for good: it won't be done later
+                    // While the main loop has an editor open (e after Q), it can't reply. Given up for good: it won't be done later
                     Err(_) if state.compare_exchange(QUEUED, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_ok() => {
                         no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))
                     }
@@ -163,13 +163,13 @@ fn no(text: impl Into<String>) -> Value {
     json!({"ok": false, "text": text.into()})
 }
 
-/// 窓を選ぶための、開いている図と、それを開いた会話。
+/// The open diagrams, and the conversations that opened them, for choosing a window.
 pub fn hello(views: &[View]) -> Value {
     let list: Vec<Value> = views.iter().map(|v| json!({"title": v.d.title, "file": v.page.display().to_string(), "session": v.conversation, "repo": v.repo.as_ref().map(|r| r.display().to_string())})).collect();
     json!({"pid": std::process::id(), "diagrams": list})
 }
 
-/// 本体で答える。at は見ている図、summing は Q のまとめを開いているか。
+/// Answers on the main loop. at is the diagram being viewed; summing is whether Q's summary is open.
 pub fn answer(views: &mut [View], at: usize, summing: bool, req: &Value) -> Value {
     let args = &req["args"];
     match req["tool"].as_str().unwrap_or("") {
@@ -205,7 +205,7 @@ fn selected(v: &View) -> String {
     }
 }
 
-/// box か line の id。どちらもなければ、いま見ている所。
+/// The id of a box or line. With neither, the place being viewed now.
 fn place(v: &View, args: &Value) -> Result<Place, String> {
     if let Some(id) = args["box"].as_str() {
         return v.d.nodes.iter().position(|n| n.id == id).map(Place::Node).ok_or(format!("No box with id {id:?}. The diagram tool lists the ids."));
@@ -241,8 +241,9 @@ fn target(v: &View, args: &Value) -> Result<Target, String> {
     }
 }
 
-/// 会話の答えを、場所に付けて残す。? で聞いた問答と同じ形で、会話から来た印を付ける。
-/// 画面から会話へ送った問いがあれば（id か、待っている同じ場所の同じ問い）、それに入れる。同じ id で二度来たら、置き換える。
+/// Keeps a conversation's answer attached to a place. Same shape as a question asked with ?, marked as coming from the conversation.
+/// If a question was sent from the screen to the conversation (by id, or the same waiting question at the same place),
+/// it goes into that. The same id coming twice replaces it.
 /// The id is looked up in every tab (the user may have moved to another one since asking).
 fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     let (q, a) = (flat(args["question"].as_str().unwrap_or("")), clean(args["answer"].as_str().unwrap_or("")).replace('`', "").trim().to_string());
@@ -257,7 +258,7 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
         Some((i, n)) if views[i].talk[n].gone => {
             return ok("Not attached: the user deleted that question in diagwalk. Don't call answer for it again (not even without id); the answer in the conversation is enough.".into());
         }
-        // id で分かれば、場所は送ったときの所（box や line が違っていても）
+        // Found by id: the place is where it was sent from (even if box or line differ)
         Some(found) => found,
         None => {
             let v = &mut views[at];
@@ -282,7 +283,7 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     v.latest = Some(n);
     let name = talk::name(&v.d, place);
     v.say = if ja() { format!("会話からの答えが付いた：{name}") } else { format!("An answer from the conversation was added: {name}") };
-    // 落ちても消えないよう、すぐ残す
+    // Saved at once, so a crash doesn't lose it
     let saved = match finish::keep(v) {
         Ok(()) => String::new(),
         Err(e) => format!(" It couldn't be saved yet ({e}); diagwalk tries again when it closes."),
@@ -311,7 +312,7 @@ fn mode(v: &View) -> String {
     }
 }
 
-/// いま画面に出ているもの。
+/// What's on the screen now.
 fn look(views: &[View], at: usize, summing: bool) -> String {
     let v = &views[at];
     let mut out = format!("diagram: \"{}\" ({})\n", v.d.title, v.page.display());
@@ -395,7 +396,7 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
     out
 }
 
-/// 図の全部：箱、線、見どころ、根拠。id は show と answer に使える。
+/// The whole diagram: boxes, lines, views, sources. The ids work for show and answer.
 fn diagram(v: &View) -> String {
     let mut out = format!("diagram: \"{}\" ({})\n", v.d.title, v.page.display());
     if let Some(rev) = &v.d.rev {
@@ -430,7 +431,7 @@ pub mod tests {
     use crate::view::tests::{press, view};
     use std::os::unix::fs::PermissionsExt;
 
-    /// テストごとの場所（ソケットの名前は 104 バイトまでなので、短く）。
+    /// A folder per test (socket names are limited to 104 bytes, so keep it short).
     pub fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dw-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -438,8 +439,8 @@ pub mod tests {
         d
     }
 
-    /// 落ちた口（ファイルだけ残っている）が、つなぐと断るようになるまで待つ。
-    /// ほかのテストが子を起こすと、exec までの間、子が口を持っていることがある。
+    /// Waits until a dead socket (only the file left) refuses connections.
+    /// When another test starts a child, the child may hold the socket until exec.
     pub fn dead(sock: &Path) {
         for _ in 0..100 {
             if UnixStream::connect(sock).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
@@ -462,10 +463,10 @@ pub mod tests {
         let mut views = vec![view()];
         views[0].conversation = Some("s1".into());
         let link = open(&run, hello(&views)).unwrap();
-        assert_eq!(std::fs::metadata(&run).unwrap().permissions().mode() & 0o777, 0o700, "本人だけが入れる");
+        assert_eq!(std::fs::metadata(&run).unwrap().permissions().mode() & 0o777, 0o700, "only the user can get in");
         let sock = run.join(format!("{}.sock", std::process::id()));
         assert!(sock.exists());
-        // エージェントの側（MCP）は別の糸で。窓の側は、この糸で頼みを受けて答える
+        // The agent's side (MCP) on another thread. The window's side takes requests and answers on this thread
         let input = [
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diagram","arguments":{"session":"s1"}}}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"show","arguments":{"line":"bc","note":"ここで書く"}}}"#,
@@ -488,12 +489,12 @@ pub mod tests {
         let out = agent.join().unwrap();
         let text = |i: usize| out[i]["result"]["content"][0]["text"].as_str().unwrap().to_string();
         assert!(out.iter().all(|r| r["result"]["isError"] == false), "{out:?}");
-        // diagram が出す id で、そのまま指せる
+        // The ids diagram prints can be pointed at as they are
         assert!(text(0).contains("  b \"B\" [backend]\n") && text(0).contains("  bc: b → c \"書く\"\n"), "{}", text(0));
         assert_eq!(views[0].place(), Place::Edge(1));
         assert!(text(2).contains("selected: line bc: b → c \"書く\"") && text(2).contains("pointed: you pointed here (note: ここで書く)"), "{}", text(2));
         drop(link);
-        assert!(!sock.exists(), "終わったら、ソケットは残さない");
+        assert!(!sock.exists(), "no socket left after it ends");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -515,7 +516,7 @@ pub mod tests {
         asks[1].reply.send(ok("done".into())).unwrap();
         assert_eq!(slow.join().unwrap(), "done");
         assert!(idle.join().unwrap().contains("手を離せない"));
-        // 本体が戻ってきても、もう効かせない（エージェントがやり直すと二重になる）
+        // Even when the main loop comes back, it no longer takes effect (it would double up when the agent retries)
         assert!(asks[0].late());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -562,7 +563,7 @@ pub mod tests {
             assert!(s.contains(part), "{part}\n{s}");
         }
         assert!(!s.contains("line7") && !s.contains("よその"), "{s}");
-        // 打っている間は動かさない。Q のまとめの間も
+        // Doesn't move while typing. Nor during Q's summary
         let (ok, why) = call(&mut views, "show", json!({"box": "a"}));
         assert!(!ok && why.contains("質問を打っている") && views[0].at == 1, "{why}");
         press(&mut views[0], "\x1b\x1b");
@@ -591,20 +592,20 @@ pub mod tests {
         assert!(views[0].code.as_ref().is_some_and(|c| c.source == 0) && views[0].at == 0);
     }
 
-    /// 窓の側で受けた頼み（中継の口に届いた tell）を待つ。
+    /// Waits for a request taken on the window's side (a tell that reached the relay).
     fn told(relay: &Link) -> Ask {
         relay.rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
-    /// ? のあと tab 2 回で、会（隣の会話へ送る）になったのを確かめてから打つ。
-    /// なっていないまま Enter を押すと、ふつうの ? になって、本物のエージェントを起こしてしまう。
+    /// Types only after checking that ? then tab twice switched to chat (sending to the conversation beside).
+    /// Pressing Enter before that would make it an ordinary ? and start a real agent.
     fn ask_chat(v: &mut View, keys: &str) {
         press(v, "?\t\t");
         assert_eq!(v.typing.as_ref().map(|t| t.0), Some(chat()), "{}", v.say);
         press(v, keys);
     }
 
-    /// 送った結果を受け取るまで、listen を回す。
+    /// Runs listen until the result of sending comes back.
     fn settle(v: &mut View, until: impl Fn(&View) -> bool) {
         for _ in 0..500 {
             v.listen();
@@ -639,22 +640,22 @@ pub mod tests {
         views[0].listen();
         let t = &views[0].talk[0];
         assert_eq!((t.place, t.chat, t.done, t.gone), (Place::Node(1), true, false, false));
-        // look には、待っている id が出る
+        // look shows the waiting id
         assert!(look(&views, 0, false).contains(&format!("A: (sent to this conversation as [diagwalk] {id}; waiting for your answer)")));
-        // 待っている間は残さない（? の答えの途中と同じ）
+        // Not saved while waiting (like a ? answer still arriving)
         crate::finish::keep(&views[0]).unwrap();
         assert!(!dir.join("a.talk.json").exists());
-        // id で分かれば、box が違っていても、待っている問いに入れる（重ねない）
+        // Found by id: goes into the waiting question even with a different box (not added on top)
         let (ok, said) = call(&mut views, "answer", json!({"question": "なぜ？（言い換え）", "answer": "B が待つから。", "box": "c", "id": id}));
         assert!(ok && said.contains("Attached to box b"), "{said}");
         let t = &views[0].talk;
         assert_eq!(t.len(), 1);
         assert_eq!((t[0].q.as_str(), t[0].a.as_str(), t[0].done), ("なぜ？", "B が待つから。", true));
-        // 同じ id でもう一度来たら（やり直しなど）、重ねずに置き換える
+        // The same id again (a retry and such) replaces it, not added on top
         assert!(call(&mut views, "answer", json!({"question": "なぜ？", "answer": "B が待つから。直した。", "id": id})).0);
         assert_eq!((views[0].talk.len(), views[0].talk[0].a.as_str()), (1, "B が待つから。直した。"));
         views[0].talk[0].a = "B が待つから。".into();
-        // id がなくても、同じ場所の同じ問いなら入れる。どちらでもなければ、新しく付ける
+        // Without an id, the same question at the same place still gets it. Otherwise it's attached as new
         ask_chat(&mut views[0], "どこ？\n");
         told(&relay).reply.send(json!({"ok": true})).unwrap();
         assert!(call(&mut views, "answer", json!({"question": "どこ？", "answer": "b.rs です。", "box": "b"})).0);
@@ -663,7 +664,7 @@ pub mod tests {
         assert_eq!(got, [("なぜ？", "B が待つから。", true), ("どこ？", "b.rs です。", true), ("どこ？", "二度目。", true)]);
         let saved = talk::load(&views[0].d, &serde_json::from_str(&std::fs::read_to_string(dir.join("a.talk.json")).unwrap()).unwrap());
         assert_eq!(saved.iter().map(|t| (t.place, t.q.as_str(), t.a.as_str(), t.chat)).collect::<Vec<_>>(), [(Place::Node(1), "なぜ？", "B が待つから。", true), (Place::Node(1), "どこ？", "b.rs です。", true), (Place::Node(1), "どこ？", "二度目。", true)]);
-        // 送れなかったら、待つ印を消して、わけを言う
+        // If it couldn't be sent, remove the waiting mark and say why
         ask_chat(&mut views[0], "届かない\n");
         told(&relay).reply.send(json!({"ok": false, "text": "受信箱がない"})).unwrap();
         settle(&mut views[0], |v| v.talk[3].failed);
@@ -672,7 +673,7 @@ pub mod tests {
         let id = views[0].talk[3].sent.clone().unwrap();
         assert!(call(&mut views, "answer", json!({"question": "届かない", "answer": "届いていた。", "id": id})).0);
         assert_eq!((views[0].talk[3].a.as_str(), views[0].talk[3].failed), ("届いていた。", false));
-        // 中継の口がなくなったら、会はもう出ない
+        // Once the relay is gone, chat isn't offered any more
         drop(relay);
         press(&mut views[0], "?\t\t");
         assert_eq!(views[0].typing.as_ref().unwrap().0, '?');
@@ -715,7 +716,7 @@ pub mod tests {
     fn a_codex_conversation_is_asked_only_while_its_diagwalk_mcp_is_running() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tmp("codex");
-        // codex の代わり：渡された引数を書き足す
+        // Stands in for codex: appends the arguments it got
         let (codex, args) = (dir.join("codex"), dir.join("codex.args"));
         std::fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.args\"\n").unwrap();
         std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -730,10 +731,10 @@ pub mod tests {
             mark
         };
         assert_eq!(tab(&mut views[0]), '?');
-        // その会話から頼みが来ただけでは、会は出ない（閉じた会話に入れると、次に開いたときに動いてしまう）
+        // A request merely coming from that conversation doesn't offer chat (put into a closed conversation, it would act the next time it's opened)
         answer(&mut views, 0, false, &json!({"tool": "look", "args": {}, "thread": "t1"}));
         assert_eq!(tab(&mut views[0]), '?');
-        // その会話の diagwalk mcp が中継の口を開いている間だけ。その会話で開いた図だけ
+        // Only while that conversation's diagwalk mcp has the relay open. Only for diagrams opened in that conversation
         let relay = crate::chat::relay(&dir.join("run"), "t1".into(), crate::chat::To::Codex(codex.display().to_string())).unwrap();
         assert_eq!((tab(&mut views[0]), tab(&mut views[1])), (crate::view::chat(), '?'));
         press(&mut views[0], "?\tなに");
@@ -743,13 +744,13 @@ pub mod tests {
         press(&mut views[0], "\n");
         settle(&mut views[0], |_| std::fs::read_to_string(&args).is_ok_and(|s| s.ends_with("なに\n")));
         assert!(std::fs::read_to_string(&args).unwrap().starts_with(&format!("queue\n--thread=t1\n--message\n{MARK} ")));
-        // 打っている間に会話が閉じたら、送らずに、送れなかったと言う
+        // If the conversation closes while typing, don't send; say it couldn't be sent
         ask_chat(&mut views[0], "閉じたあと");
         drop(relay);
         press(&mut views[0], "\n");
         settle(&mut views[0], |v| v.talk.last().is_some_and(|t| t.failed));
         assert!(views[0].say.contains("「閉じたあと」を会話に送れなかった：会話が閉じている"), "{}", views[0].say);
-        assert!(!std::fs::read_to_string(&args).unwrap().contains("閉じたあと"), "閉じた会話には入れない");
+        assert!(!std::fs::read_to_string(&args).unwrap().contains("閉じたあと"), "nothing is put into a closed conversation");
         assert_eq!(tab(&mut views[0]), '?');
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -758,7 +759,7 @@ pub mod tests {
     fn a_question_that_may_not_have_arrived_keeps_waiting_for_its_answer() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tmp("maybe");
-        // 終わらない codex
+        // A codex that never finishes
         let codex = dir.join("codex");
         std::fs::write(&codex, "#!/bin/sh\nexec sleep 5\n").unwrap();
         std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -769,7 +770,7 @@ pub mod tests {
         ask_chat(&mut views[0], "届いた？\n");
         settle(&mut views[0], |v| !v.say.contains("隣の会話に送った"));
         assert!(views[0].say.contains("「届いた？」が会話に届いたか分からない：codex queue が間に合わなかった"), "{}", views[0].say);
-        // 届いていれば答えが来るので、待つ印は残す（消してから届くと、やり直しと二重になる）
+        // If it arrived, an answer will come, so the waiting mark stays (arriving after removal would double up with a retry)
         let t = &views[0].talk[0];
         assert_eq!((t.gone, t.done, t.chat), (false, false, true));
         let id = t.sent.clone().unwrap();
@@ -787,7 +788,7 @@ pub mod tests {
         assert!(!call(&mut views, "answer", json!({"question": "q", "answer": "a", "box": "nobody"})).0);
         let (ok, text) = call(&mut views, "answer", json!({"question": "なぜ\u{1b}[31m？\n二行", "answer": "`a.rs:1` で動く。\u{1b}]0;x\u{7}次の文。\u{202e}", "line": "bc"}));
         assert!(ok && text.contains("Attached to line bc"), "{text}");
-        // 場所を言わなければ、いま見ている所
+        // Without a place given, the place being viewed now
         press(&mut views[0], "→");
         assert!(call(&mut views, "answer", json!({"question": "ここは", "answer": "B です。"})).0);
         assert!(views[0].say.contains("会話からの答えが付いた：B"));
@@ -795,7 +796,7 @@ pub mod tests {
         let back = talk::load(&views[0].d, &saved);
         let got: Vec<_> = back.iter().map(|t| (t.place, t.q.as_str(), t.a.as_str(), t.chat, t.done)).collect();
         assert_eq!(got, [(Place::Edge(1), "なぜ[31m？ 二行", "a.rs:1 で動く。]0;x次の文。", true, true), (Place::Node(1), "ここは", "B です。", true, true)]);
-        assert_eq!(back[0].sentences(), ["a.rs:1 で動く。", "]0;x次の文。"], "t で文を選べる");
+        assert_eq!(back[0].sentences(), ["a.rs:1 で動く。", "]0;x次の文。"], "t picks a sentence");
         assert!(talk::markdown(&views[0].d, &back).contains("**問** ここは（会話から）"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

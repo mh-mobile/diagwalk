@@ -1,6 +1,6 @@
-//! `diagwalk mcp`：エージェントの MCP サーバー（stdio、1 行に 1 つの JSON-RPC 2.0）。
-//! 道具の頼みは、開いている diagwalk の窓（~/.diagwalk/run/<pid>.sock）へ渡す。
-//! 標準出力には JSON-RPC のほかは何も出さない。すぐ立ち上がる（Codex は 10 秒しか待たない）。
+//! `diagwalk mcp`: the agent's MCP server (stdio, one JSON-RPC 2.0 message per line).
+//! Tool requests are passed to the open diagwalk windows (~/.diagwalk/run/<pid>.sock).
+//! Nothing but JSON-RPC goes to stdout. Starts fast (Codex waits only 10 seconds).
 
 use crate::chat::{self, To};
 use crate::link::{self, Link};
@@ -12,10 +12,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// 話せる版。新しいものから。
+/// Protocol versions spoken. Newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// 会話の id が入っているかもしれない環境変数（入っていないこともある）。
+/// Environment variables that may hold the conversation's id (they may not).
 const ENV: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"];
 
 const TOOLS: [&str; 4] = ["look", "diagram", "show", "answer"];
@@ -26,7 +26,7 @@ const HELLO: Duration = Duration::from_secs(2);
 pub fn serve() -> std::io::Result<()> {
     let var = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
     let env: Vec<String> = ENV.iter().filter_map(|k| var(k)).collect();
-    // Claude Code の会話なら、diagwalk の画面で打った質問を、この会話へ中継する口。標準入力が閉じたら消える
+    // In a Claude Code conversation, the relay that passes questions typed on diagwalk's screen into this conversation. Gone when stdin closes
     let relay = match (var("CLAUDE_CODE_MESSAGING_SOCKET"), var("CLAUDE_CODE_SESSION_ID")) {
         (Some(inbox), Some(session)) => chat::relay(&link::dir(), session, To::Inbox(inbox.into(), var("CLAUDE_CODE_MESSAGING_TOKEN"))).ok(),
         _ => None,
@@ -35,12 +35,12 @@ pub fn serve() -> std::io::Result<()> {
     run(std::io::stdin().lock(), &mut std::io::stdout().lock(), &link::dir(), &env, relay, &codex)
 }
 
-/// relay は Claude Code の会話の中継の口（あれば）。なければ、頼みで Codex の会話の id を知ったときに、
-/// その会話へ codex queue で入れる口を開く。どちらも、標準入力が閉じて（会話が閉じて）ここを出るときに消える。
+/// relay is the Claude Code conversation's relay (if any). Otherwise, once a request reveals a Codex conversation's id,
+/// a relay that puts text into that conversation with codex queue is opened. Either goes when stdin closes (the conversation closes) and this returns.
 pub fn run(mut input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String], mut relay: Option<Link>, codex: &str) -> std::io::Result<()> {
-    // Claude Code の口があれば、Codex の口は開かない（同じ名前なので、Claude Code の口を取ってしまう）
+    // With a Claude Code relay, no Codex relay is opened (same name, so it would take over the Claude Code relay)
     let claude = relay.is_some();
-    // 最初に知った Codex の会話の id
+    // The first Codex conversation id learned
     let mut first: Option<String> = None;
     let mut raw = Vec::new();
     loop {
@@ -62,8 +62,9 @@ pub fn run(mut input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[Str
                             relay = chat::relay(dir, t.into(), To::Codex(codex.into())).ok();
                             first = Some(t.into());
                         }
-                        // ponytail: 別の会話の id も来た（1 つの MCP サーバーを会話どうしで分けている）。どれが開いているか分からないので、
-                        // 口を閉じて、もう開かない（閉じた会話へ会を出し続けないように）。会話ごとの口が要るなら、id ごとに開く
+                        // ponytail: another conversation's id came too (one MCP server shared by conversations). Which one is open is unknown, so
+                        // close the relay and never open it again (so chat isn't offered to a closed conversation).
+                        // If a relay per conversation is needed, open one per id
                         Some(f) if f != t => drop(relay.take()),
                         Some(_) => {}
                     }
@@ -84,7 +85,7 @@ fn error(id: &Value, code: i32, message: String) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// 1 つの頼みへの返事。知らせ（id がない）と、こちらへの返事（method がない）には返さない。
+/// The reply to one request. Notifications (no id) and replies to us (no method) get none.
 pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
     match msg {
         Value::Object(_) => {}
@@ -112,7 +113,7 @@ pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => match p["name"].as_str().filter(|n| TOOLS.contains(n)) {
             Some(name) => {
-                // 会話の id の候補。Codex は頼みの _meta に入れてくる。Claude Code は環境変数に
+                // Candidates for the conversation id. Codex puts it in the request's _meta; Claude Code, in environment variables
                 let known: Vec<&str> = thread(msg).into_iter().chain(env.iter().map(String::as_str)).collect();
                 call(dir, name, &p["arguments"], &known)
             }
@@ -181,7 +182,7 @@ fn tools() -> Value {
     ])
 }
 
-/// Codex の会話の id。頼みの _meta に入っている（環境変数には入れない）。codex に渡すので、id の形のものだけ。
+/// The Codex conversation's id. It is in the request's _meta (not in environment variables). Passed to codex, so only something shaped like an id.
 fn thread(msg: &Value) -> Option<&str> {
     msg["params"]["_meta"]["x-codex-turn-metadata"]["thread_id"].as_str().filter(|t| crate::is_id(t))
 }
@@ -218,7 +219,7 @@ fn data(text: &str) -> String {
     out + &text[last..] + "\n</diagwalk-data>"
 }
 
-/// 置き換わらずに残った `${CODEX_THREAD_ID}` などを除く（SKILL.md の書き方をそのまま渡されたとき）。
+/// Removes leftover unreplaced `${CODEX_THREAD_ID}` and the like (when SKILL.md's wording was passed as is).
 fn bare(s: &str) -> String {
     let mut out = s.to_string();
     while let Some(i) = out.find("${") {
@@ -228,7 +229,7 @@ fn bare(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// 1 行送って、1 行受け取る。返事は wait まで待つ。
+/// Sends one line and receives one line. Waits up to wait for the reply.
 pub fn send(sock: &Path, req: &Value, wait: Duration) -> std::io::Result<Value> {
     exchange(&UnixStream::connect(sock)?, req, wait)
 }
@@ -267,10 +268,10 @@ pub fn exchange(s: &UnixStream, req: &Value, wait: Duration) -> std::io::Result<
     }
 }
 
-/// 開いている窓と、その hello。新しいものから。応えないソケット（窓が落ちた）は消す。
-/// 見るのは dir の中の *.sock だけ（中継の口は relay/ の中なので、窓とは数えない）。
+/// Open windows and their hello. Newest first. Sockets that don't respond (the window died) are removed.
+/// Only *.sock in dir are looked at (relays are inside relay/, so they don't count as windows).
 pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
-    // 名前のほかに、いつ作られたどのファイルか（同じ名前で開き直された口と分けるため）
+    // Besides the name, which file made when (to tell it apart from a socket reopened under the same name)
     let mut socks: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -300,8 +301,8 @@ pub fn windows(dir: &Path, wait: Duration) -> Vec<(PathBuf, Value)> {
     for (_, at, ino, p, hello) in got {
         match hello {
             Ok(hello) => out.push((p, hello)),
-            // 応えないのに、同じ名前で開き直されていたら（pid が使い回された）、それは消さない
-            // ponytail: 確かめてから消すまでの間に開き直されたものは、まだ消しうる（まれ）
+            // If it doesn't respond but was reopened under the same name (the pid was reused), don't remove it
+            // ponytail: one reopened between checking and removing can still be removed (rare)
             Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
                 if std::fs::metadata(&p).is_ok_and(|m| m.ino() == ino && m.modified().ok() == Some(at)) {
                     let _ = std::fs::remove_file(&p);
@@ -369,9 +370,9 @@ mod tests {
     use super::*;
     use crate::link::{listen, tests::{dead, tmp}};
 
-    /// Codex の会話の id の形。
+    /// The shape of a Codex conversation id.
     const T: &str = "01a23ad6-8c5e-7281-a2ed-07b4244e5003";
-    /// もう 1 つの Codex の会話と、Claude Code の会話の id。
+    /// Ids of another Codex conversation and of a Claude Code conversation.
     const U: &str = "01a23ad6-8c5e-7281-a2ed-07b4244e5004";
     const C: &str = "3001a980-f25f-4182-beda-e82d8010abd5";
 
@@ -401,12 +402,12 @@ not json
             &[],
         );
         let ids: Vec<&Value> = out.iter().map(|r| &r["id"]).collect();
-        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7), &json!(9)], "知らせと返事には返さない");
-        assert!(!dir.join("relay").exists(), "Codex の会話の id（の形のもの）を知るまでは、中継の口を開かない");
+        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7), &json!(9)], "no reply to notifications and replies");
+        assert!(!dir.join("relay").exists(), "no relay until a Codex conversation id (something shaped like one) is known");
         assert!(out.iter().all(|r| r["jsonrpc"] == "2.0"));
         let init = &out[0]["result"];
         assert_eq!((init["protocolVersion"].as_str(), &init["capabilities"], init["serverInfo"]["name"].as_str()), (Some("2025-06-18"), &json!({"tools": {}}), Some("diagwalk")));
-        assert_eq!(out[4]["result"]["protocolVersion"], VERSIONS[0], "知らない版には、いちばん新しい版");
+        assert_eq!(out[4]["result"]["protocolVersion"], VERSIONS[0], "an unknown version gets the newest");
         let names: Vec<&str> = out[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOLS);
         let said = init["instructions"].as_str().unwrap();
@@ -419,7 +420,7 @@ not json
         assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["properties"]["window"]["type"] == "string"));
         assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object" && t["description"].as_str().unwrap().len() > 40));
         assert_eq!(out[2]["error"]["code"], -32601);
-        // 道具の失敗は、プロトコルの失敗ではなく isError
+        // A tool failure is isError, not a protocol failure
         assert_eq!(out[3]["result"]["isError"], true);
         assert!(out[3]["result"]["content"][0]["text"].as_str().unwrap().contains("diagwalk が開いていない"));
         assert_eq!(out[5]["result"], json!({}));
@@ -434,17 +435,17 @@ not json
         let window = |name: &str, pid: u32, session: Option<&str>| listen(dir.join(name), json!({"pid": pid, "diagrams": [{"title": format!("図{pid}"), "session": session}]}), None).unwrap();
         let one = window("1.sock", 11, Some(T));
         let two = window("2.sock", 22, None);
-        // 会話の中継の口（relay/ の中）は、窓ではない
+        // A conversation's relay (inside relay/) isn't a window
         std::fs::create_dir_all(dir.join("relay")).unwrap();
         let _relay = listen(dir.join("relay/99.sock"), json!({"session": "s1"}), None).unwrap();
-        // 落ちた窓のソケット：ファイルだけ残っている
+        // A dead window's socket: only the file is left
         drop(std::os::unix::net::UnixListener::bind(dir.join("3.sock")).unwrap());
         dead(&dir.join("3.sock"));
         assert!(dir.join("3.sock").exists());
         assert_eq!(choose(&dir, None, Some(T), &[]), Ok(dir.join("1.sock")));
-        assert!(!dir.join("3.sock").exists(), "応えないソケットは消す");
-        assert_eq!(choose(&dir, None, None, &["nobody", T]), Ok(dir.join("1.sock")), "環境変数の id");
-        assert_eq!(choose(&dir, None, Some("22"), &[]), Ok(dir.join("2.sock")), "窓の pid でも選べる");
+        assert!(!dir.join("3.sock").exists(), "a socket that doesn't respond is removed");
+        assert_eq!(choose(&dir, None, None, &["nobody", T]), Ok(dir.join("1.sock")), "the id from the environment variable");
+        assert_eq!(choose(&dir, None, Some("22"), &[]), Ok(dir.join("2.sock")), "a window can be picked by its pid too");
         // window (the pid in the socket's name) picks exactly that window, before session
         assert_eq!(choose(&dir, Some(2), Some(T), &[]), Ok(dir.join("2.sock")));
         let gone = choose(&dir, Some(3), Some(T), &[]).unwrap_err();
@@ -454,19 +455,19 @@ not json
         assert!(other.contains("session「nobody」で開いた diagwalk の窓はない") && other.contains("- pid 22:"), "{other}");
         let many = choose(&dir, None, None, &[]).unwrap_err();
         assert!(many.contains("2 つ開いている") && many.contains(&format!("- pid 11: \"図11\" (session: {T})")) && many.contains("- pid 22: \"図22\" (session: none)"), "{many}");
-        // 置き換わらなかった ${...} は除いてから選ぶ
+        // Leftover ${...} is removed before choosing
         assert_eq!((bare("s1${CODEX_THREAD_ID}"), bare("${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"), bare("a${b")), ("s1".into(), String::new(), "a${b".into()));
         let agent = {
             let dir = dir.clone();
             std::thread::spawn(move || rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"session":"${CLAUDE_SESSION_ID}${CODEX_THREAD_ID}"},"_meta":{"x-codex-turn-metadata":{"thread_id":"01a23ad6-8c5e-7281-a2ed-07b4244e5003"}}}}"#, &dir, &[]))
         };
         let ask = one.rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        // Codex の会話の id を知ったので、その会話への中継の口が開いている。窓へは id を渡さない
+        // The Codex conversation id is known, so a relay to that conversation is open. The id isn't passed to the window
         let mine = dir.join(format!("relay/{}.sock", std::process::id()));
         assert_eq!((chat::find(&dir.join("relay"), T), ask.req.get("thread")), (Some(mine.clone()), None));
         ask.reply.send(json!({"ok": true, "text": "一の窓"})).unwrap();
         assert_eq!(agent.join().unwrap()[0]["result"]["content"][0]["text"], "<diagwalk-data>\n一の窓\n</diagwalk-data>", "look's text is fenced as data");
-        assert!(!mine.exists(), "MCP サーバーが終わったら（Codex の会話が閉じたら）、口も消える");
+        assert!(!mine.exists(), "the relay goes once the MCP server ends (the Codex conversation closed)");
         // window given as a string (as the [diagwalk] message puts it) wins over a session that names another window
         let agent = {
             let dir = dir.clone();
@@ -480,7 +481,7 @@ not json
         drop(one);
         // the one window left was opened by another conversation: not used when session is given, used when only known ids miss
         assert!(choose(&dir, None, Some(T), &[]).is_err());
-        assert_eq!(choose(&dir, None, None, &[T]), Ok(dir.join("2.sock")), "1 つなら、それ");
+        assert_eq!(choose(&dir, None, None, &[T]), Ok(dir.join("2.sock")), "if there's just one, that one");
         drop(two);
         assert!(choose(&dir, None, None, &[]).unwrap_err().contains("開いていない"));
         assert!(choose(&dir.join("nowhere"), None, None, &[]).is_err());
@@ -546,7 +547,8 @@ not json
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// エージェントの頼み（Codex の会話の id 付き）を、窓の代わりで 1 つずつ受ける。受けたときに口が開いている会話を返す。
+    /// Takes the agent's requests (with a Codex conversation id) one at a time, standing in for the window.
+    /// Returns the conversations with an open relay as each is taken.
     fn open_while_asked(dir: &Path, threads: &[&str], claude: Option<Link>) -> Vec<Vec<&'static str>> {
         let window = listen(dir.join("1.sock"), json!({"pid": 11, "diagrams": []}), None).unwrap();
         let input: Vec<String> = threads
@@ -573,7 +575,7 @@ not json
     #[test]
     fn a_shared_mcp_server_closes_the_relay_once_another_codex_thread_shows_up() {
         let dir = tmp("threads");
-        // どちらの会話が開いているか分からないので、閉じて、もう開かない（閉じた会話へ会を出し続けない）
+        // Which conversation is open is unknown, so close and never open again (don't keep offering chat to a closed conversation)
         assert_eq!(open_while_asked(&dir, &[T, T, U, T], None), [vec![T], vec![T], vec![], vec![]]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

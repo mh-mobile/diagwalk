@@ -1,10 +1,11 @@
-//! 質問を、図を作ったエージェント（Claude Code か Codex）に渡し、答えを届いた順に受け取る。
-//! 本人の設定（MCP、hooks、通知）は読ませない。
+//! Passes a question to the agent that made the diagram (Claude Code or Codex) and receives the answer in the order it arrives.
+//! The user's own settings (MCP, hooks, notifications) aren't loaded.
 //!
-//! - Claude：ふつうは道具なし。深く聞くときは Read、Grep、Glob だけ、作業の場所の中だけ。
-//!   図を作った会話があれば `--resume --fork-session` で写して続ける（元の会話に書かず、写しも残さない）。
-//! - Codex：道具を外せないので、読むだけのサンドボックスで動かす（書けないが、読むのは場所を選ばない）。
-//!   図を作った会話があれば `exec fork` で写して続ける（`--ephemeral` で写しは残さない）。
+//! - Claude: normally no tools. For a deep question, only Read, Grep and Glob, and only inside the working folder.
+//!   If there is the conversation that made the diagram, it is copied with `--resume --fork-session` and continued
+//!   (nothing is written to the original, and the copy isn't kept).
+//! - Codex: its tools can't be removed, so it runs in a read-only sandbox (it can't write, but it can read anywhere).
+//!   If there is the conversation that made the diagram, it is copied with `exec fork` and continued (`--ephemeral` keeps no copy).
 
 use crate::tr;
 use serde_json::Value;
@@ -16,11 +17,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Piece {
-    /// 答えの続き（Claude は少しずつ届く）
+    /// More of the answer (Claude's arrives bit by bit)
     Text(String),
-    /// 答えの全文。前に届いたものと置き換える（Codex はひとまとめに届く）
+    /// The whole answer. Replaces what arrived before (Codex's arrives all at once)
     Whole(String),
-    /// 道具を使った（深く聞いたとき）。何を読んでいるか
+    /// A tool was used (on a deep question). What is being read
     Reading(String),
     Done,
     Failed(String),
@@ -40,13 +41,13 @@ impl Agent {
         }
     }
 
-    /// その会話の記録が、どちらにあるか。なければ写せない。
+    /// Which of the two holds that conversation's record. Without one, it can't be copied.
     pub fn of(session: &str) -> Option<Agent> {
         let (claude, codex) = homes(&env);
         Agent::found(&claude, &codex, session)
     }
 
-    /// Claude は projects/<場所>/<id>.jsonl、Codex は sessions/<年>/<月>/<日>/rollout-<時刻>-<id>.jsonl。
+    /// Claude: projects/<place>/<id>.jsonl; Codex: sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl.
     fn found(claude: &Path, codex: &Path, session: &str) -> Option<Agent> {
         let mine = std::fs::read_dir(claude.join("projects")).into_iter().flatten().flatten().any(|d| d.path().join(format!("{session}.jsonl")).is_file());
         if mine {
@@ -58,7 +59,7 @@ impl Agent {
         }
     }
 
-    /// 会話が分からないとき：DIAGWALK_AGENT、なければ入っているほう（claude を先に）。
+    /// When the conversation isn't known: DIAGWALK_AGENT, else whichever is installed (claude first).
     pub fn guess() -> Agent {
         match std::env::var("DIAGWALK_AGENT").as_deref() {
             Ok("codex") => Agent::Codex,
@@ -69,7 +70,7 @@ impl Agent {
     }
 }
 
-/// その名前で終わるファイルが、下のどこかにあるか（Codex は日付のフォルダーに分けて置く）。
+/// Whether a file ending with that name is anywhere below (Codex puts them in date folders).
 fn has(dir: &Path, end: &str) -> bool {
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
         let p = e.path();
@@ -115,7 +116,7 @@ impl Drop for Asking {
     }
 }
 
-/// 1 行の JSON から、答えの続きを取り出す。Claude（stream-json）と Codex（exec --json）の両方。
+/// Takes the next piece of the answer from one line of JSON. Both Claude (stream-json) and Codex (exec --json).
 fn piece(line: &str) -> Option<Piece> {
     let v: Value = serde_json::from_str(line).ok()?;
     let item = &v["item"];
@@ -133,7 +134,7 @@ fn piece(line: &str) -> Option<Piece> {
         "item.completed" if item["type"] == "agent_message" => Some(Piece::Whole(item["text"].as_str()?.into())),
         "item.started" if item["type"] == "command_execution" => {
             let command = item["command"].as_str()?;
-            // 「/bin/zsh -lc 'cat a.rs'」の、中のコマンドだけ
+            // Only the command inside "/bin/zsh -lc 'cat a.rs'"
             Some(Piece::Reading(command.split_once(" -lc ").map_or(command, |c| c.1.trim_matches('\'')).into()))
         }
         "turn.completed" => Some(Piece::Done),
@@ -143,10 +144,11 @@ fn piece(line: &str) -> Option<Piece> {
     }
 }
 
-/// 答え方。数で縛らず、問いに合わせる（ほかの道具も、Claude Code 2.0 も Codex の新しい版もそうしている）。
-/// 最初の文で答えるのは、途中で読むのをやめても要点が伝わるように。60 字は「公用文作成の考え方」の目安。
-/// 「どこ」は目安だけだと 4〜5 文になった（呼び出し元や断り書きを足す）。例を 1 つ見せると 1 文で止まる（3 回とも）。
-/// 英語では、60 字の代わりに 20 語くらい。
+/// How to answer. No fixed counts; fit the question (other tools do the same, as do Claude Code 2.0 and newer Codex versions).
+/// The answer comes in the first sentence so the point gets across even if reading stops partway.
+/// 60 characters is the guideline from the Japanese official-writing guide ("Koyobun sakusei no kangaekata").
+/// For "where", the guideline alone gave 4 to 5 sentences (callers and caveats got added). Showing one example stops it at 1 sentence (all 3 tries).
+/// In English, about 20 words instead of 60 characters.
 pub fn how() -> &'static str {
     tr!(
         "最初の 1 文で、問いに直接答える。「どこ」「どれ」「はい・いいえ」の問いは、その 1 文で終える\
@@ -160,13 +162,13 @@ pub fn how() -> &'static str {
     )
 }
 
-/// 深く聞くとき：読んでよい場所と、写す会話。
+/// For a deep question: the folder it may read, and the conversation to copy.
 pub struct Deep {
     pub dir: Option<PathBuf>,
     pub session: Option<String>,
 }
 
-/// Codex の道具のうち、答えるのに要らないもの（本人の MCP、ブラウザ、画面の操作、Web、画像、目標、ほかのエージェント）は外す。
+/// Codex tools not needed to answer (the user's MCP, browser, screen control, web, images, goals, other agents) are removed.
 const CODEX: &[&str] = &[
     "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
     "--disable", "browser_use", "--disable", "computer_use", "--disable", "apps", "--disable", "in_app_browser",
@@ -182,17 +184,17 @@ fn command(agent: Agent, deep: Option<Deep>, var: &dyn Fn(&str) -> Option<String
             let mut cmd = Command::new(var("DIAGWALK_CLAUDE").unwrap_or("claude".into()));
             cmd.arg("-p");
             if let Some(d) = &deep {
-                // 答え方は system prompt にも。質問の中だけだと、読んだコードの後ろで遠くなり、守られなかった
+                // How to answer goes in the system prompt too. Only in the question, it ended up far behind the code read, and wasn't followed
                 cmd.args(["--effort", "low", "--append-system-prompt", how()]);
                 if let Some(s) = &d.session {
                     cmd.args(["--resume", s, "--fork-session"]);
                 }
             }
             match deep.and_then(|d| d.dir) {
-                // 作業の場所がなければ、道具は渡さない（一時フォルダーを読ませない）
+                // Without a working folder, no tools are given (so it doesn't read the temp folder)
                 // --tools "" leaves MCP tools in (claude's own connectors), so those are refused by name
                 None => cmd.args(["--tools", "", "--disallowedTools", "mcp__*"]).current_dir(std::env::temp_dir()),
-                // 許していない道具は、聞かずに断る（dontAsk）。作業の場所の外も読めない
+                // Tools not allowed are refused without asking (dontAsk). Nothing outside the working folder can be read either
                 // The setting also blocks reads outside it explicitly (Claude Code 2.1.257+; older ones rely on dontAsk)
                 Some(dir) => {
                     let tools = ["--tools", "Read,Grep,Glob", "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk"];
@@ -212,7 +214,7 @@ fn command(agent: Agent, deep: Option<Deep>, var: &dyn Fn(&str) -> Option<String
                 cmd.args(["fork", s]);
             }
             cmd.arg("-").args(CODEX);
-            // 既定は Codex の既定のモデル（本人の設定は読まない）
+            // The default is Codex's default model (the user's settings aren't read)
             if let Some(m) = model {
                 cmd.args(["-m", &m]);
             }
@@ -269,13 +271,13 @@ fn start(mut cmd: Command, prompt: String, agent: Agent) -> Asking {
     Asking { rx, child: Some(Arc::new(Mutex::new(child))) }
 }
 
-/// 答えの来ない質問。
+/// A question whose answer never comes.
 #[cfg(test)]
 pub fn never() -> Asking {
     Asking { rx: channel().1, child: None }
 }
 
-/// 決まった答えが届く質問。
+/// A question that gets a fixed answer.
 #[cfg(test)]
 pub fn given(pieces: Vec<Piece>) -> Asking {
     let (tx, rx) = channel();
@@ -311,7 +313,7 @@ mod tests {
         assert_eq!(Agent::found(&claude, &codex, "aaa"), Some(Agent::Claude));
         assert_eq!(Agent::found(&claude, &codex, "bbb"), Some(Agent::Codex));
         assert_eq!(Agent::found(&claude, &codex, "ccc"), None);
-        assert_eq!(Agent::found(&claude, &codex, "b"), None, "id の終わりだけでは合わない");
+        assert_eq!(Agent::found(&claude, &codex, "b"), None, "the end of an id alone doesn't match");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -400,7 +402,7 @@ mod tests {
         assert!(gone, "the agent's child {pid} is still running");
     }
 
-    /// 実際に codex exec --json が出した行（2026-12-02、codex-cli 0.167.0）。
+    /// Lines codex exec --json actually printed (2026-12-02, codex-cli 0.167.0).
     #[test]
     fn a_codex_answer_comes_whole() {
         let lines = [

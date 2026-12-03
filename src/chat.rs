@@ -1,15 +1,16 @@
-//! `?` のあと tab で「会」：打った質問を、隣で開いている会話（Claude Code か Codex）そのものに送る。
-//! 会話のエージェントは、会話の中で答え、MCP の answer で図にも付ける。
+//! `?` then tab for the chat mode: sends the typed question to the conversation open beside (Claude Code or Codex) itself.
+//! The conversation's agent answers in the conversation, and also attaches the answer to the diagram with the MCP answer.
 //!
-//! - Claude Code：`diagwalk mcp`（会話の MCP サーバー）が、run/relay/<pid>.sock で中継の口を開く。
-//!   受け取った文を、その会話の受信箱（CLAUDE_CODE_MESSAGING_SOCKET）へ入れる。会話の子が送るので、
-//!   すべて許すモードでも止められずに届く。口は MCP サーバーと同じだけ生きる（会話が開いている間）。
-//! - Codex：`diagwalk mcp` が、頼みの _meta でその会話の id を知ったら、同じく中継の口を開き、`codex queue` で入れる。
-//!   Codex は会話ごとに MCP サーバーを起こし、会話を閉じると止める。だから口がある間は、入れた文がすぐ動く
-//!   （閉じた会話に入れると、次に開いたときに動いてしまう）。窓は、口がある間だけ会を出す。
+//! - Claude Code: `diagwalk mcp` (the conversation's MCP server) opens a relay at run/relay/<pid>.sock.
+//!   It puts the text it receives into that conversation's inbox (CLAUDE_CODE_MESSAGING_SOCKET). A child of the conversation sends it, so
+//!   it gets through without being stopped, even in allow-everything mode. The relay lives as long as the MCP server (while the conversation is open).
+//! - Codex: once `diagwalk mcp` learns the conversation's id from a request's _meta, it opens a relay the same way and puts text in with `codex queue`.
+//!   Codex starts an MCP server per conversation and stops it when the conversation closes. So while the relay exists, text put in acts at once
+//!   (put into a closed conversation, it would act the next time that is opened). The window offers chat only while the relay exists.
 //!
-//! 口は、窓が「手を離せない」と受け取る前に、必ず返す（間に合わない codex は止める）。止めたときや、返事が来ないときは、
-//! 届いたか分からないと返し、窓は待つ印を残す（送れなかったときだけ消す。消したあとに届くと、やり直しと二重になる）。
+//! The relay always replies before the window takes the request as "busy" (a codex that can't make it is stopped). When stopped, or when no reply comes,
+//! it replies that it's unknown whether the text arrived, and the window keeps the waiting mark
+//! (removed only when it couldn't be sent; arriving after removal would double up with a retry).
 
 use crate::link::{self, Link, WAIT};
 use crate::mcp;
@@ -25,20 +26,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-/// 送る文の頭。これで始まらない文は、中継しない。
+/// The head of text to send. Text that doesn't start with it isn't relayed.
 pub const MARK: &str = "[diagwalk]";
-/// 中継する文の長さ（字）。
+/// The length of relayed text (characters).
 const MOST: usize = 6000;
-/// 残りがこれより短い頼みは、送らない（送り終える前に、窓が「手を離せない」と受け取ってしまう）。
+/// A request with less time left than this isn't sent (the window would take it as "busy" before sending finished).
 const SOON: Duration = Duration::from_millis(300);
 
-/// 送った結果。
+/// The result of sending.
 #[derive(Debug, PartialEq)]
 pub enum Sent {
     Yes,
-    /// 送れなかった。そのわけ
+    /// Couldn't send. Why
     No(String),
-    /// 届いたか分からない（codex が間に合わなかった、返事が来なかった）。そのわけ
+    /// Unknown whether it arrived (codex didn't make it in time, no reply came). Why
     Maybe(String),
 }
 
@@ -52,20 +53,20 @@ impl Sent {
     }
 }
 
-/// その会話の中継の口。応えない口は消す。
+/// That conversation's relay. Relays that don't respond are removed.
 pub fn find(relays: &Path, session: &str) -> Option<PathBuf> {
     mcp::windows(relays, Duration::from_millis(500)).into_iter().find(|(_, hello)| hello["session"] == session).map(|(p, _)| p)
 }
 
-/// 送るたびに違う、短い id（Claude Code は、同じ文を続けて送ると黙って捨てる）。
+/// A short id, different on each send (Claude Code silently drops the same text sent twice in a row).
 pub fn id() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
     let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u32);
     format!("{:08x}", (micros ^ std::process::id().rotate_left(16)).wrapping_add(N.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9)))
 }
 
-/// 会話 session の中継の口へ送る。画面を止めないよう、別の糸で。結果は、あとで受け取る。
-/// 口がもうなければ（会話が閉じた）、送れなかったと返る。口が別の会話のものになっていたら、口が断る。
+/// Sends to the relay of conversation session. On another thread, so the screen doesn't stop. The result is received later.
+/// If the relay is gone (the conversation closed), it returns as not sent. If the relay now belongs to another conversation, the relay refuses.
 pub fn send(sock: PathBuf, session: String, text: String) -> Receiver<Sent> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -80,7 +81,7 @@ fn post(sock: &Path, req: &Value) -> Sent {
         Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => return Sent::No(tr!("会話が閉じている", "the conversation is closed").into()),
         Err(e) => return Sent::No(e.to_string()),
     };
-    // つないだあとの失敗は、口が受け取ったあとかもしれない。口は WAIT までに返すので、それより長く待つ
+    // A failure after connecting may come after the relay received it. The relay replies within WAIT, so wait longer than that
     match mcp::exchange(&s, req, WAIT + Duration::from_secs(2)) {
         Ok(r) if r["ok"] == true => Sent::Yes,
         Ok(r) => {
@@ -93,24 +94,24 @@ fn post(sock: &Path, req: &Value) -> Sent {
     }
 }
 
-// --- diagwalk mcp の側 ---------------------------------------------------------
+// --- diagwalk mcp side ---------------------------------------------------------
 
-/// 中継した文を入れる先。どれも、この MCP サーバーを起こした会話のもの（頼みからは受け取らない）。
+/// Where relayed text goes. Each belongs to the conversation that started this MCP server (never taken from a request).
 pub enum To {
-    /// Claude Code の会話の受信箱（CLAUDE_CODE_MESSAGING_SOCKET）と、その token
+    /// The Claude Code conversation's inbox (CLAUDE_CODE_MESSAGING_SOCKET) and its token
     Inbox(PathBuf, Option<String>),
-    /// Codex の会話。中の文字列は、走らせる codex
+    /// A Codex conversation. The string is the codex to run
     Codex(String),
 }
 
-/// 中継の口を開く。session は、この MCP サーバーを起こした会話の id。
-/// 返した Link がなくなると（標準入力が閉じて MCP サーバーが終わると）、口も消える。
+/// Opens the relay. session is the id of the conversation that started this MCP server.
+/// When the returned Link is gone (stdin closed and the MCP server ended), the relay goes too.
 /// It is keyed: a request (hello too) must carry the key from relay/<pid>.key (0600), so only who can read that file
 /// (the user's windows) can put text into the conversation or learn its id.
 pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
     let mut link = link::open_keyed(&run.join("relay"), json!({"session": session}))?;
     let asks = std::mem::replace(&mut link.rx, channel().1);
-    // 頼みは 1 つずつ。どれも、窓が「手を離せない」と受け取る前に返し終える
+    // One request at a time. Each is fully answered before the window takes it as "busy"
     std::thread::spawn(move || {
         for ask in asks {
             // The window was already told it couldn't be sent: don't send it now
@@ -123,8 +124,8 @@ pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
     Ok(link)
 }
 
-/// Codex の会話に 1 通入れる。開いていれば、いまの番が終わったあとに答える。
-/// 標準出力は MCP の JSON-RPC の道なので、何も出させない。
+/// Puts one message into a Codex conversation. If it is open, it answers after the current turn ends.
+/// Stdout is the MCP JSON-RPC channel, so nothing is let out there.
 pub fn queue(codex: &str, thread: &str, text: &str) -> Command {
     let mut cmd = Command::new(codex);
     cmd.args(["queue", &format!("--thread={thread}"), "--message", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -137,7 +138,8 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// 中継の頼みは tell だけ。文は [diagwalk] で始まるものだけ、端末を動かす字を落とし、長さを切って、この会話へ。
+/// The only relay request is tell. Only text starting with [diagwalk] goes into this conversation,
+/// with terminal-driving characters dropped and cut to length.
 /// end is when it must be done, so the reply reaches the window in time. Not sent when too little is left, checked right
 /// before sending (sent after the window gave up, it would double the user's retry).
 pub fn tell(to: &To, session: &str, req: &Value, end: Instant) -> Sent {
@@ -150,7 +152,7 @@ pub fn tell(to: &To, session: &str, req: &Value, end: Instant) -> Sent {
     if !text.starts_with(MARK) {
         return no("text must start with [diagwalk]");
     }
-    // 窓が覚えていた口の名前（pid）が、別の会話の MCP サーバーに使い回されていたら
+    // If the relay name (pid) the window remembered was reused by another conversation's MCP server
     if req["session"] != session {
         return no(tr!("送り先の口は、もう別の会話のもの", "that relay now belongs to another conversation"));
     }
@@ -165,7 +167,7 @@ pub fn tell(to: &To, session: &str, req: &Value, end: Instant) -> Sent {
             Ok(_) if left() < SOON => late(),
             Ok(mut s) => match s.set_write_timeout(Some(left())).and_then(|()| s.write_all(envelope(session, token.as_deref(), &text).as_bytes())).and_then(|()| s.flush()) {
                 Ok(()) => Sent::Yes,
-                // 書きかけで止まった。読まれたかもしれない
+                // Stopped partway through writing. It may have been read
                 Err(e) => Sent::Maybe(format!("{}{e}", tr!("会話の受信箱に書き切れない：", "couldn't finish writing to the conversation's inbox: "))),
             },
         },
@@ -173,8 +175,8 @@ pub fn tell(to: &To, session: &str, req: &Value, end: Instant) -> Sent {
     }
 }
 
-/// 走らせて、end まで待つ。終わらなければ止めて、届いたか分からないと返す。
-/// 標準エラーは別の糸で読む（孫が持ったままでも、待ち続けない）。
+/// Runs it and waits until end. If it doesn't finish, stops it and replies that it's unknown whether it arrived.
+/// Stderr is read on another thread (so it doesn't keep waiting if a grandchild holds it).
 fn until(mut cmd: Command, end: Instant) -> Sent {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -191,7 +193,7 @@ fn until(mut cmd: Command, end: Instant) -> Sent {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Sent::Yes,
             Ok(Some(status)) => {
-                // わけは、最後の行に出る（前の行は警告など）
+                // The reason is on the last line (earlier lines are warnings and such)
                 let b = err.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
                 let last = clean(&String::from_utf8_lossy(&b)).lines().map(str::trim).rfind(|l| !l.is_empty()).map(|l| l.chars().take(300).collect());
                 return Sent::No(last.unwrap_or(format!("{} failed ({status})", cmd.get_program().to_string_lossy())));
@@ -207,7 +209,7 @@ fn until(mut cmd: Command, end: Instant) -> Sent {
     }
 }
 
-/// Claude Code の受信箱へ書く行。token があれば先に auth の行。あとから来た文として、いまの番が終わってから読ませる（later）。
+/// The lines written to Claude Code's inbox. With a token, an auth line first. Read as a message that came later, after the current turn ends (later).
 ///
 /// session_id is the CLAUDE_CODE_SESSION_ID the MCP server started with. Read from the Claude Code 2.1.335 binary, not
 /// tried with a running one: the inbox drops a line whose session_id isn't the current session ("[uds-messaging] Dropping
@@ -232,7 +234,7 @@ mod tests {
         Instant::now() + Duration::from_secs(2)
     }
 
-    /// 受信箱の代わり。届いた行を返す。
+    /// Stands in for the inbox. Returns the lines received.
     fn inbox(sock: &Path) -> std::thread::JoinHandle<Vec<String>> {
         let l = UnixListener::bind(sock).unwrap();
         std::thread::spawn(move || {
@@ -241,7 +243,7 @@ mod tests {
         })
     }
 
-    /// codex の代わり。
+    /// Stands in for codex.
     fn fake(dir: &Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -272,7 +274,7 @@ mod tests {
         assert_eq!((&user["type"], &user["priority"], &user["session_id"], &user["message"]["role"]), (&json!("user"), &json!("later"), &json!("own"), &json!("user")), "{user}");
         let content = user["message"]["content"].as_str().unwrap();
         assert!(content.starts_with(&format!("{MARK} ab[31mc\nあ")) && content.chars().count() == MOST, "{}", &content[..40]);
-        // token がなければ auth の行はない
+        // No token, no auth line
         assert_eq!(envelope("s", None, "x").lines().count(), 1);
         let nowhere = To::Inbox(dir.join("nowhere.sock"), None);
         for (req, why) in [
@@ -282,7 +284,7 @@ mod tests {
             (json!({"tool": "tell"}), "needs text"),
             (json!({"tool": "answer", "text": MARK}), "only"),
             (json!(["tell", MARK]), "only"),
-            // 窓が覚えていた口が、いまは別の会話のもの
+            // The relay the window remembered now belongs to another conversation
             (json!({"tool": "tell", "text": MARK, "session": "someone-else"}), "別の会話"),
             (json!({"tool": "tell", "text": MARK}), "別の会話"),
         ] {
@@ -291,7 +293,7 @@ mod tests {
         }
         let ok = json!({"tool": "tell", "text": MARK, "session": "own"});
         assert!(says(&tell(&nowhere, "own", &ok, plenty()), "受信箱"));
-        // 窓が「手を離せない」と受け取ったあとの頼みは、送らない
+        // A request after the window took it as "busy" isn't sent
         assert!(says(&tell(&nowhere, "own", &ok, Instant::now()), "間に合わない"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -320,13 +322,13 @@ mod tests {
         assert_eq!(find(&run.join("relay"), "s2"), None);
         assert_eq!(find(&run.join("relay"), "s1"), Some(mine.clone()));
         assert_eq!(find(&dir.join("nowhere"), "s1"), None);
-        // 中継の口は、窓とは数えない
+        // The relay isn't counted as a window
         assert!(mcp::windows(&run, Duration::from_secs(1)).is_empty());
         assert_eq!(sent(send(mine.clone(), "s1".into(), format!("{MARK} 1"))), Sent::Yes);
         let lines = got.join().unwrap();
         assert!(lines.len() == 1 && lines[0].contains("\"session_id\":\"s1\"") && lines[0].contains(&format!("{MARK} 1")), "{lines:?}");
         drop(link);
-        assert!(!mine.exists() && !key.exists(), "MCP サーバーが終わったら、口は残さない");
+        assert!(!mine.exists() && !key.exists(), "no relay left once the MCP server ends");
         assert!(says(&sent(send(mine, "s1".into(), format!("{MARK} 2"))), "会話が閉じている"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -344,13 +346,13 @@ mod tests {
     #[test]
     fn a_relay_left_behind_by_a_killed_mcp_server_is_a_closed_conversation_and_is_cleared() {
         let dir = tmp("left");
-        // 殺された MCP サーバー（Codex が会話を閉じたとき）：口のファイルだけが残る
+        // A killed MCP server (when Codex closes the conversation): only the relay's file is left
         let sock = dir.join("9.sock");
         drop(UnixListener::bind(&sock).unwrap());
         dead(&sock);
         assert_eq!(sent(send(sock.clone(), "t1".into(), format!("{MARK} 1"))), Sent::No("会話が閉じている".into()));
         assert_eq!(find(&dir, "t1"), None);
-        assert!(!sock.exists(), "応えない口は消す");
+        assert!(!sock.exists(), "a relay that doesn't respond is removed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -359,7 +361,7 @@ mod tests {
         let dir = tmp("noreply");
         let l = UnixListener::bind(dir.join("r.sock")).unwrap();
         let rx = send(dir.join("r.sock"), "t1".into(), format!("{MARK} 1"));
-        // 受け取ってから、返す前に落ちた（会話が閉じて MCP サーバーが止まった）
+        // Fell over after receiving, before replying (the conversation closed and the MCP server stopped)
         let (s, _) = l.accept().unwrap();
         BufReader::new(&s).read_line(&mut String::new()).unwrap();
         drop(s);
@@ -370,35 +372,35 @@ mod tests {
     #[test]
     fn a_codex_relay_queues_only_marked_text_to_its_own_thread() {
         let dir = tmp("queue");
-        // codex の代わり：渡された引数を書き残す
+        // Stands in for codex: writes down the arguments it got
         let codex = fake(&dir, "codex", r#"printf '%s\n' "$@" > "$0.args""#);
         let args = format!("{codex}.args");
         let link = relay(&dir.join("run"), "t1".into(), To::Codex(codex.clone())).unwrap();
         let mine = dir.join(format!("run/relay/{}.sock", std::process::id()));
         assert_eq!(find(&dir.join("run/relay"), "t1"), Some(mine.clone()));
-        // 頼みに別の thread が書いてあっても、入れるのは、この MCP サーバーの会話
+        // Even if a request names another thread, text goes into this MCP server's conversation
         let r = mcp::send(&mine, &json!({"tool": "tell", "text": format!("{MARK} q\u{1b}[2J"), "thread": "t9", "session": "t1", "key": link::key_of(&mine)}), Duration::from_secs(10)).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(std::fs::read_to_string(&args).unwrap(), format!("queue\n--thread=t1\n--message\n{MARK} q[2J\n"));
-        // 別の会話あて（窓が覚えていた口が使い回された）や、印のない文では、codex を走らせない
+        // For another conversation (the relay the window remembered was reused) or text without the mark, codex isn't run
         std::fs::remove_file(&args).unwrap();
         assert!(says(&sent(send(mine.clone(), "t9".into(), format!("{MARK} q"))), "別の会話"));
         assert!(says(&sent(send(mine.clone(), "t1".into(), "q".into())), "start with"));
         assert!(!Path::new(&args).exists());
-        // codex が失敗したら、わけ（最後の行。前は警告など）を返す。わけを言わなければ、終わり方を
+        // If codex fails, the reason (last line; earlier ones are warnings and such) is returned. Without a reason, how it ended
         let ask = json!({"tool": "tell", "text": MARK, "session": "t1"});
         let broken = fake(&dir, "broken", "echo 'warning: x' >&2; echo 'no thread' >&2; echo >&2; exit 1");
         assert_eq!(tell(&To::Codex(broken), "t1", &ask, plenty()), Sent::No("no thread".into()));
         let silent = fake(&dir, "silent", "exit 3");
         assert!(says(&tell(&To::Codex(silent), "t1", &ask, plenty()), "exit status: 3"));
-        // 孫が標準エラーを持ったままでも、待ち続けない
+        // Doesn't keep waiting when a grandchild holds stderr
         let holder = fake(&dir, "holder", "sleep 3 & exit 4");
         let start = Instant::now();
         assert!(says(&tell(&To::Codex(holder), "t1", &ask, plenty()), "exit status: 4"));
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert!(says(&tell(&To::Codex(dir.join("none").display().to_string()), "t1", &ask, plenty()), "none"));
         drop(link);
-        assert!(!mine.exists(), "MCP サーバーが終わったら（Codex の会話が閉じたら）、口は残さない");
+        assert!(!mine.exists(), "no relay left once the MCP server ends (the Codex conversation closed)");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -416,9 +418,9 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(2), "codex didn't start");
             std::thread::sleep(Duration::from_millis(10));
         }
-        // codex を待っている間も、hello には答える（窓は会を出したまま）
+        // hello is still answered while waiting for codex (the window keeps offering chat)
         assert_eq!(find(&relays, "t1"), Some(mine.clone()));
-        // 窓が「手を離せない」と受け取る前に止めて、届いたか分からないと返す（送れなかったとは言わない）
+        // Stopped before the window takes it as "busy", replying that it's unknown whether it arrived (not that it couldn't be sent)
         let got = sent(rx);
         assert!(matches!(&got, Sent::Maybe(w) if w.contains("間に合わなかった")), "{got:?}");
         assert!(start.elapsed() < WAIT, "{:?}", start.elapsed());
@@ -447,11 +449,11 @@ mod tests {
     fn a_tell_the_window_gave_up_on_is_not_sent_later() {
         let dir = tmp("gaveup");
         let codex = fake(&dir, "codex", r#"printf '%s\n' "$@" > "$0.args""#);
-        // 中継の口が、手前の頼みで手を離せなかった
+        // The relay was busy with an earlier request
         let link = link::listen(dir.join("r.sock"), json!({"session": "t1"}), None).unwrap();
         let got = sent(send(dir.join("r.sock"), "t1".into(), format!("{MARK} 1")));
         assert!(matches!(got, Sent::No(_)), "{got:?}");
-        // 手が空いても、もう送らない（窓は送れなかったと言った。あとで届くと、やり直しと二重になる）
+        // Not sent even once free (the window said it couldn't be sent; arriving later would double up with a retry)
         let ask = link.rx.try_recv().unwrap();
         assert!(ask.late());
         assert!(says(&tell(&To::Codex(codex.clone()), "t1", &ask.req, ask.end()), "間に合わない"));
