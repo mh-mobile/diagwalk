@@ -191,17 +191,31 @@ impl Canvas {
         self.spans = d.nodes.iter().map(|n| self.span(n.rect)).collect();
         let boxes = self.spans.clone();
         for t in notes {
-            let s = trim(&t.s, 60);
-            let r = self.row(t.y - t.size / 3.0);
-            let mut c = self.start(t, width(&s)).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
+            let mut s = trim(&t.s, 60);
+            let w = width(&s) as i32;
+            let on = |r: i32, c: i32| boxes.iter().filter(move |b| b.top <= r && r <= b.bottom && b.left < c + w && c <= b.right);
             // 頭だけ箱にかかる名前は、箱の右へずらす（あとで描く箱に隠れて「loop」が「oop」になっていた）
             // ずらした先がまた箱にかかるなら、ずらさない（名前が箱の両側に分かれる）
-            let w = width(&s) as i32;
-            let hit = |c: i32| boxes.iter().find(|b| b.top <= r && r <= b.bottom && b.left < c + w && c <= b.right);
-            if let Some(b) = hit(c).filter(|b| b.left <= c && c + w > b.right + 1)
-                && hit(b.right + 1).is_none()
-            {
-                c = b.right + 1;
+            let at = |r: i32| {
+                let c = self.start(t, w as usize).max(0).max(ends.get(&r).map_or(0, |e| e + 1));
+                match on(r, c).find(|b| b.left <= c && c + w > b.right + 1) {
+                    Some(b) if on(r, b.right + 1).next().is_none() => b.right + 1,
+                    _ => c,
+                }
+            };
+            let mut r = self.row(t.y - t.size / 3.0);
+            let mut c = at(r);
+            // A box over part of it leaves scraps on both sides ("sg┌──┐00"): use the row above or below,
+            // else cut it before the box, else leave it out. One all under a box stays hidden, as before
+            let hidden = on(r, c).any(|b| b.left <= c && c + w <= b.right + 1);
+            if !hidden && on(r, c).next().is_some() {
+                if let Some(free) = [r - 1, r + 1].into_iter().map(|r| (r, at(r))).find(|&(r, c)| on(r, c).next().is_none()) {
+                    (r, c) = free;
+                } else if let Some(first) = on(r, c).map(|b| b.left).min().filter(|&left| left > c + 1) {
+                    s = trim(&s, (first - c - 1) as usize);
+                } else {
+                    continue;
+                }
             }
             self.write(r, c, &s, Owner::Back, Part::Note);
             ends.insert(r, c + width(&s) as i32);
@@ -572,7 +586,20 @@ mod tests {
         assert!(all.contains("Planning loop"), "{all}");
         let d = read(&page(900, 400, &(boxed("a", 20, 20, "A") + &boxed("b", 215, 20, "B") + note))).unwrap();
         let all = Canvas::new(&d, square(9.0)).text().join("\n");
-        assert!(!all.contains("Planning loop") && !all.contains("│Pl"), "箱の間に分けない：{all}");
+        assert!(!all.contains("Planning loop") && !all.contains("│Pl") && !all.contains("nin"), "箱の間に分けない：{all}");
+    }
+
+    #[test]
+    fn a_note_with_a_box_over_its_middle_isnt_left_in_scraps() {
+        let note = |y: i32| format!(r#"<text x="250" y="{y}">a note running under the box</text>"#);
+        // The row above is free: it goes there whole
+        let d = read(&page(900, 400, &(note(60) + &boxed("a", 300, 60, "A")))).unwrap();
+        let all = Canvas::new(&d, square(9.0)).text().join("\n");
+        assert!(all.contains("a note running under the box"), "{all}");
+        // A tall box: cut before it
+        let d = read(&page(900, 400, &(note(120) + &boxed("a", 300, 60, "A").replace(r#"height="60""#, r#"height="200""#)))).unwrap();
+        let all = Canvas::new(&d, square(9.0)).text().join("\n");
+        assert!(all.contains("a n…") && !all.contains("box"), "{all}");
     }
 
     #[test]
