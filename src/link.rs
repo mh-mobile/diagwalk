@@ -126,7 +126,7 @@ pub fn answer(views: &mut [View], at: usize, summing: bool, req: &Value) -> Valu
                 Err(why) => no(why),
             }
         }
-        "answer" => keep(&mut views[at], args),
+        "answer" => keep(views, at, args),
         other => no(format!("unknown tool: {other}")),
     }
 }
@@ -186,30 +186,38 @@ fn target(v: &View, args: &Value) -> Result<Target, String> {
 
 /// 会話の答えを、場所に付けて残す。? で聞いた問答と同じ形で、会話から来た印を付ける。
 /// 画面から会話へ送った問いがあれば（id か、待っている同じ場所の同じ問い）、それに入れる。同じ id で二度来たら、置き換える。
-fn keep(v: &mut View, args: &Value) -> Value {
+/// The id is looked up in every tab (the user may have moved to another one since asking).
+fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     let (q, a) = (flat(args["question"].as_str().unwrap_or("")), clean(args["answer"].as_str().unwrap_or("")).replace('`', "").trim().to_string());
     if q.is_empty() || a.is_empty() {
         return no("Both question and answer are needed.");
     }
     let waiting = |t: &Talk| !t.gone && !t.done && t.sent.is_some();
     let id = args["id"].as_str().filter(|s| !s.is_empty());
-    let n = match v.talk.iter().position(|t| !t.gone && t.sent.is_some() && t.sent.as_deref() == id) {
+    let sent = id.and_then(|id| views.iter().enumerate().find_map(|(i, v)| v.talk.iter().position(|t| t.sent.as_deref() == Some(id)).map(|n| (i, n))));
+    let (i, n) = match sent {
+        // Deleted: attach nothing, and keep the agent from retrying without id (that would land on the current place)
+        Some((i, n)) if views[i].talk[n].gone => {
+            return ok("Not attached: the user deleted that question in diagwalk. Don't call answer for it again (not even without id); the answer in the conversation is enough.".into());
+        }
         // id で分かれば、場所は送ったときの所（box や line が違っていても）
-        Some(n) => n,
+        Some(found) => found,
         None => {
+            let v = &mut views[at];
             let place = match place(v, args) {
                 Ok(p) => p,
                 Err(why) => return no(why),
             };
             match v.talk.iter().position(|t| waiting(t) && t.place == place && flat(&t.q) == q) {
-                Some(n) => n,
+                Some(n) => (at, n),
                 None => {
                     v.talk.push(Talk { chat: true, ..Talk::new(place, None, None, q) });
-                    v.talk.len() - 1
+                    (at, v.talk.len() - 1)
                 }
             }
         }
     };
+    let v = &mut views[i];
     let t = &mut v.talk[n];
     (t.a, t.done) = (a, true);
     let place = t.place;
@@ -584,6 +592,38 @@ pub mod tests {
         drop(relay);
         press(&mut views[0], "?\t\t");
         assert_eq!(views[0].typing.as_ref().unwrap().0, '?');
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_finds_its_question_in_any_tab_and_a_deleted_one_takes_nothing() {
+        let dir = tmp("tabs");
+        let relays = dir.join("relay");
+        std::fs::create_dir_all(&relays).unwrap();
+        let mut views = [view(), view()];
+        for (v, name) in views.iter_mut().zip(["a", "b"]) {
+            (v.conversation, v.relays, v.page) = (Some("s1".into()), relays.clone(), dir.join(format!("{name}.html")));
+        }
+        let relay = listen(relays.join("1.sock"), json!({"session": "s1"})).unwrap();
+        press(&mut views[0], "→");
+        for q in ["なぜ？\n", "消す\n"] {
+            ask_chat(&mut views[0], q);
+            told(&relay).reply.send(json!({"ok": true})).unwrap();
+        }
+        let ids: Vec<String> = views[0].talk.iter().map(|t| t.sent.clone().unwrap()).collect();
+        // the user has moved to the second tab (at = 1) when the answer comes
+        let r = answer(&mut views, 1, false, &json!({"tool": "answer", "args": {"question": "なぜ？", "answer": "B が待つから。", "box": "b", "id": ids[0]}}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(views[1].talk.is_empty(), "nothing lands on the tab the user is looking at");
+        assert_eq!((views[0].talk[0].a.as_str(), views[0].talk[0].done), ("B が待つから。", true));
+        assert!(dir.join("a.talk.json").exists() && !dir.join("b.talk.json").exists());
+        // the user deleted the second question: its answer attaches nowhere
+        talk::remove(&mut views[0].talk, 1);
+        for at in [0, 1] {
+            let r = answer(&mut views, at, false, &json!({"tool": "answer", "args": {"question": "消す", "answer": "x", "id": ids[1]}}));
+            assert!(r["text"].as_str().unwrap().contains("deleted"), "{r}");
+        }
+        assert_eq!((views[0].talk.len(), views[1].talk.len(), views[0].talk[1].done), (2, 0, false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
