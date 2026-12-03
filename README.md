@@ -1,5 +1,7 @@
 # diagwalk
 
+English | [日本語](README.ja.md)
+
 Read an [archify](https://archify.si) diagram in your terminal: step through it,
 follow relations, open the code behind each box, and ask questions right where you
 are looking. It is a skill for Claude Code and Codex: ask the agent
@@ -118,6 +120,10 @@ message queued to a closed conversation the next time it is opened). If sending 
 long, diagwalk says the question may not have arrived and keeps waiting for its answer
 instead of dropping it.
 
+The question goes to the agent like any other message, so the agent reads it with that
+conversation's current permissions. diagwalk asks it to investigate read-only and to ask
+you in the conversation before changing anything.
+
 Codex starts MCP servers with only a few environment variables (`HOME`, `PATH`, `USER`,
 `SHELL`, `TMPDIR` and the like). If you run Codex with `CODEX_HOME`, or point diagwalk at
 another codex with `DIAGWALK_CODEX`, pass them when you register the server, or `codex
@@ -136,11 +142,14 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
 
 - **`?`:** the diagram (titles, boxes, lines, notes), the code around the cited
   lines, `git grep` hits for names in the question, and earlier Q&A at that place.
-  No tools are given to Claude.
+  No tools are given to Claude. Codex can't run without tools, so it runs read-only,
+  but its sandbox does not limit which files it can read.
 - **Deep question (`Tab`):** the above, plus the conversation that built the diagram
   and any files the agent reads. Claude is limited to Read, Grep and Glob inside
   `--repo`. Codex runs read-only, but its sandbox does not limit which files it can
   read.
+- **`Q`:** the titles and lines of the diagrams you asked about, and all of their Q&A,
+  to draft the notes, with the same tools as for `?`.
 - **MCP (`look`, `diagram`), if you register it:** the agent gets what is on your
   screen: the diagram, the selected place, the code lines visible in the code view,
   what you are typing, and the Q&A there. It goes to the agent's model provider like
@@ -160,14 +169,3 @@ Don't put secrets in diagrams. Files whose names look like secrets are not sent 
 ## License
 
 MIT OR Apache-2.0, at your option.
-
----
-
-## 日本語
-
-archify の図を、ターミナルで動かしながら読む道具です。Claude Code か Codex で
-`/diagwalk <理解したいこと>` と打つと、エージェントが調べて図を作り、会話の隣に開きます。
-箱や線を選ぶ、1 手ずつ再生する、根拠のコードを見る、その場所で質問する、同じ状態の
-HTML を開く、ができます。入れ方は上の Install、`?` で外に渡るものは
-「What leaves your machine」を見てください。MCP サーバーを登録すると、エージェントが
-diagwalk で見ている所を見て、指し、答えを図に残せます（「Let the agent see your screen」）。
