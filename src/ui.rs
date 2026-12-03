@@ -1,4 +1,4 @@
-//! 画面。
+//! The screen.
 
 use crate::canvas::{Canvas, Cell, Ink, Part};
 use crate::code;
@@ -104,7 +104,7 @@ fn code_keys() -> Keys {
     ]
 }
 
-/// 罫線を全角で出す端末では、ASCII にする。
+/// On terminals that draw box-drawing characters full-width, use ASCII.
 const PLAIN: &[(char, char)] = &[
     ('─', '-'), ('╌', '-'), ('┄', '-'), ('━', '='), ('│', '|'), ('╎', '|'), ('┊', ':'), ('┌', '+'), ('┐', '+'), ('└', '+'), ('┘', '+'), ('╭', '+'), ('╮', '+'), ('╰', '+'), ('╯', '+'),
     ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'), ('┃', '|'), ('↑', '^'), ('↓', 'v'), ('»', '>'),
@@ -132,7 +132,7 @@ impl Pen<'_> {
         }
     }
 
-    /// 書いた桁数。
+    /// The number of columns written.
     fn write(&mut self, x: u16, y: u16, room: u16, s: &str, st: Style) -> u16 {
         let mut used = 0;
         for ch in s.chars() {
@@ -161,7 +161,7 @@ impl Pen<'_> {
     }
 }
 
-/// 名前のならび（いま開いている図は 0 から数えて at 番目）と、その図。
+/// The list of names (the open diagram is number at, counting from 0), and that diagram.
 pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: Option<&mut Finish>) {
     let all = *pen.buf.area();
     v.seen.hits.clear();
@@ -181,7 +181,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
         _ if v.focus.is_some() => talk_keys(),
         _ => main_keys(),
     };
-    // エージェントが指している間、esc は指される前の所へ戻る
+    // While the agent is pointing, esc goes back to where it was before being pointed
     if v.pointed.is_some() && finish.is_none() && v.typing.is_none() {
         for k in list.iter_mut().filter(|k| k.0 == "esc") {
             k.1 = tr!("元の所へ", "go back");
@@ -203,7 +203,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     if let Some(f) = finish {
         return finish_pane(pen, body, f);
     }
-    // 横に余裕があれば、説明は右に。なければ下に
+    // With room to the side, the explanation goes on the right. Otherwise below
     let side = body.width >= 112;
     let (map, panel) = if side {
         let w = (body.width / 4).clamp(38, 58);
@@ -217,7 +217,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     if v.code.is_some() {
         code_pane(pen, map, v);
     } else {
-        // いちばん上の 1 行は、いまの状態
+        // The top row is the current state
         let below = if map.height > 3 { Rect { y: map.y + 1, height: map.height - 1, ..map } } else { map };
         picture(pen, below, v);
     }
@@ -281,13 +281,13 @@ fn finish_pane(pen: &mut Pen, r: Rect, f: &mut Finish) {
 
 fn head(pen: &mut Pen, titles: &[String], at: usize, w: u16) {
     pen.fill(Rect { x: 0, y: 0, width: w, height: 1 }, style(MUTE, DARK));
-    // 開いている図の名前は、必ず全部見せる。入るなら、どの名前も全部。入らなければ、ほかの図を短くし、
-    // 前の図から入るところまで並べ、入らない図の数を「+N」で出す
+    // The open diagram's name is always shown whole. If they fit, every name whole. If not, other diagrams' names are shortened,
+    // listed from the earlier diagrams as far as they fit, and the number that don't fit shown as "+N"
     let many = titles.len() > 1;
     let count = if many { format!("{}/{} ", at + 1, titles.len()) } else { String::new() };
     let room = (w as usize).saturating_sub(1 + width(&count));
     let all: usize = titles.iter().map(|t| width(t) + 3).sum();
-    let more = if all <= room { 0 } else { 5 }; // 「 +NN」の分
+    let more = if all <= room { 0 } else { 5 }; // room for " +NN"
     // Even the open diagram's name leaves room for it
     let names: Vec<String> = titles
         .iter()
@@ -331,19 +331,20 @@ fn keys(list: &[(&'static str, &'static str)], many: bool, w: u16) -> Vec<Vec<(&
     lines
 }
 
-// --- 図 ---------------------------------------------------------------------
+// --- Diagram ----------------------------------------------------------------
 
-/// 1 桁と 1 行の長さ。横は、名前がたいてい読める大きさで入るなら全体を入れ、縦は、つぶれない範囲で全体を入れる。
+/// The length of one column and one row. Across, the whole diagram if names are mostly readable at that size;
+/// down, the whole of it unless it gets squashed.
 fn scale(v: &View, map: Rect) -> (f64, f64) {
     let (fit_w, fit_h) = (v.d.area[2] / (map.width as f64 - 2.0), v.d.area[3] / (map.height as f64 - 1.0));
     let x = if v.whole || fit_w <= v.readable * 1.9 {
-        fit_w.max(v.readable * 0.65) // 広い窓では、広く使う
+        fit_w.max(v.readable * 0.65) // use a wide window widely
     } else if v.serial {
-        fit_w.min(v.readable * 1.9) // 横は、なるべく全部
+        fit_w.min(v.readable * 1.9) // across, as much of it as possible
     } else {
         v.readable * 1.15
     };
-    // 1 行がこれより長いと、となりの線や箱と重なりはじめる
+    // With a row longer than this, neighboring lines and boxes start to overlap
     let most = if v.serial { 19.0 } else { 24.0 };
     let y = if v.whole || fit_h <= most { fit_h.max(1.25 * x).max(8.0) } else { (2.0 * x).clamp(12.0, 20.0) };
     ((x / v.zoom).clamp(0.8, 400.0), (y / v.zoom).clamp(1.6, 800.0))
@@ -354,7 +355,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     v.canvas(per);
     let (c, b) = (v.drawn(), v.drawn().bounds);
     let (cw, ch, mw, mh) = (b.right - b.left + 1, b.bottom - b.top + 1, map.width as i32, map.height as i32);
-    // シーケンス図は、下へ進んでも登場者を上に残す
+    // A sequence diagram keeps its participants at the top even when moving down
     let pin = if v.serial && ch > mh { c.spans.iter().map(|s| s.bottom).max().unwrap_or(0) - b.top + 1 } else { 0 };
     let pin = if pin < mh - 4 { pin } else { 0 };
     let (focus_x, focus_y) = match v.step().map(|n| &v.d.edges[n].points) {
@@ -372,7 +373,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     if !v.free {
         v.aim = aim;
     }
-    // 動かしても、図の外へは画面の半分まで（ホイールを回し続けて、何もない所に出ないように）
+    // Even when moved, at most half a screen outside the diagram (so turning the wheel on doesn't end in empty space)
     let edge = |lo: i32, hi: i32, room: i32| ((lo - room / 2) as f64, ((hi - room / 2).max(lo - room / 2)) as f64);
     let ((xl, xh), (yl, yh)) = (edge(b.left, b.right, mw), edge(b.top, b.bottom, mh));
     let cam = v.cam.get_or_insert(aim);
@@ -382,7 +383,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
         v.aim = cam;
     }
     let (x0, y0) = (cam.0.round() as i32, cam.1.round() as i32);
-    // 登場者を上に残すなら、図の上端より上は見せない（見せると、残した登場者の下に本物がもう一度出る）
+    // When the participants are kept at the top, nothing above the diagram's top edge is shown (else the real ones would show again below the kept ones)
     let y0 = if pin > 0 { y0.max(b.top) } else { y0 };
     let (lit, glow, spot) = (v.lit(), glow(v), v.step());
     let mut hits = vec![];
@@ -400,7 +401,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
             let (mut fg, bg, bold) = paint(v, &cell, &lit, spot);
             let mut ch = match cell.ink {
                 Ink::Ch(ch) => ch,
-                Ink::Tail => ' ', // 左端で切れた全角
+                Ink::Tail => ' ', // a full-width character cut at the left edge
             };
             if wide(ch) == 2 && x + 1 >= mw {
                 ch = ' ';
@@ -431,13 +432,13 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     let over = cw > mw || ch > mh;
     v.seen.hits.extend(hits);
     marks(pen, map, v, (x0, y0), pin);
-    // シーケンス図は、右の一覧が全体を見せている
+    // For a sequence diagram, the list on the right shows the whole
     if over && !v.serial && mw >= 56 && mh >= 14 {
         mini(pen, map, v, (x0, y0));
     }
 }
 
-/// 質問した場所の印。箱は右上の角、線は真ん中。
+/// Marks where questions were asked. Top-right corner for a box, the middle for a line.
 fn marks(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32), pin: i32) {
     for place in talk::places(&v.talk) {
         let c = v.drawn();
@@ -473,7 +474,7 @@ fn marks(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32), pin: i32)
     }
 }
 
-/// 右下の小さな全体図。
+/// The small overview at the bottom right.
 fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
     let c = v.drawn();
     let b = c.bounds;
@@ -512,7 +513,7 @@ fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb,
         Owner::Back => {
             let fg = match cell.part {
                 Part::Frame => mix(LINE, BG, 0.72),
-                // 動いている間の帯は、点線のライフラインより濃く
+                // The bar while working is stronger than the dotted lifeline
                 Part::Life if cell.ink == Ink::Ch('┃') => LINE,
                 Part::Life => mix(LINE, BG, 0.6),
                 _ => MUTE,
@@ -555,13 +556,13 @@ fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb,
     }
 }
 
-/// 流れている粒の場所と明るさ（1 が粒、それより小さいのは尾）。
+/// Where the flowing dots are, and how bright (1 is a dot; less than that, its tail).
 fn glow(v: &View) -> std::collections::HashMap<(i32, i32), f64> {
     const TAIL: usize = 7;
     let c: &Canvas = v.drawn();
     let todo: Vec<(usize, f64)> = if v.playing_serial() {
         let (n, done) = v.now();
-        // 止めているあいだは、その手をくり返す
+        // While paused, that step repeats
         let done = if v.play { done } else { (v.beat % 1.6) / 1.1 };
         if done < 1.0 { vec![(n, done)] } else { vec![] }
     } else {
@@ -589,7 +590,7 @@ fn glow(v: &View) -> std::collections::HashMap<(i32, i32), f64> {
     out
 }
 
-// --- 説明の欄 -----------------------------------------------------------------
+// --- Explanation panel --------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
 enum Look {
@@ -597,11 +598,11 @@ enum Look {
     Bold,
     Dim,
     Mark,
-    /// 会話で選んでいる文
+    /// The sentence picked in the Q&A
     Pick,
 }
 
-/// 欄の 1 行。会話なら、その場所。
+/// One row of the panel. For a Q&A row, its place in the Q&A.
 struct Row {
     s: String,
     look: Look,
@@ -741,7 +742,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
 }
 
 fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
-    // 打っている欄と知らせは、下に固定
+    // The typing field and notices are fixed at the bottom
     let mut under: Vec<(String, Look)> = vec![];
     if let Some((what, s)) = &v.typing {
         if let Some(quote) = v.from.and_then(|(n, i)| v.talk[n].sentences().get(i).cloned()) {
@@ -759,7 +760,7 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         let (hint, look) = if v.say.is_empty() { (hint, Look::Dim) } else { (v.say.as_str(), Look::Mark) };
         under.extend(wrap(hint, r.width as usize).into_iter().map(|l| (l, look)));
     } else {
-        // エージェントが指している。コードを開いていると上に状態の行がないので、ここにも出す
+        // The agent is pointing. With the code open there's no state row on top, so show it here too
         if let Some((_, note)) = &v.pointed {
             let (what, how) = v.state();
             for (s, look) in [(what, Look::Mark), (note, Look::Bold), (how, Look::Dim)] {
@@ -781,7 +782,7 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
     let all = lines(v, r.width as usize);
     let most = all.len().saturating_sub(room);
     v.scroll = v.scroll.min(most);
-    // 会話があれば終わりから、なければ先頭から。選んでいる文や、シーケンス図のいまの手は、見えるように
+    // With Q&A, from the end; otherwise from the top. The picked sentence and a sequence diagram's current step stay visible
     let talking = all.iter().any(|l| l.item.is_some());
     let last = |f: &dyn Fn(&Row) -> bool| all.iter().rposition(f);
     let picked = last(&|l| l.look == Look::Pick);
@@ -825,7 +826,7 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
     }
 }
 
-// --- コード -------------------------------------------------------------------
+// --- Code ---------------------------------------------------------------------
 
 fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     v.seen.code_rows = r.height.saturating_sub(1) as usize;
@@ -876,7 +877,7 @@ mod tests {
         b.content().chunks(w).map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n").collect()
     }
 
-    /// 全角のあとの升は空けてあり、全角が右端からはみ出さない。
+    /// The cell after a full-width character is left empty, and full-width characters don't stick out past the right edge.
     fn whole(b: &Buffer) {
         for row in b.content().chunks(b.area().width as usize) {
             for (x, c) in row.iter().enumerate() {
@@ -905,11 +906,11 @@ mod tests {
     #[test]
     fn the_kept_participants_are_not_shown_twice() {
         let mut v = serial(60);
-        // 図の中だけを数える（右の欄にも名前が出る）
+        // Count only inside the diagram (the names also show in the right panel)
         let names = |b: &Buffer, m: Rect| b.content().chunks(120).map(|r| r[..m.right() as usize].iter().map(|c| c.symbol()).collect::<String>()).filter(|r| r.contains("AAA")).count();
         let b = screen(&mut v, 120, 30);
         assert_eq!(names(&b, v.seen.map), 1);
-        // 引っぱったり大きくしたりして、図の上端より上へ行っても
+        // Even after dragging or zooming past the diagram's top edge
         let cam = v.cam.unwrap();
         (v.free, v.cam) = (true, Some((cam.0, cam.1 - 20.0)));
         v.aim = v.cam.unwrap();
@@ -961,10 +962,10 @@ mod tests {
                 draw(&mut Pen { buf: &mut buf, plain: false }, &titles, at, &mut view(), None);
                 let top = text(&buf).lines().next().unwrap().to_string();
                 assert!(top.contains(&format!("number {at} with")) && top.contains(&format!("{}/12", at + 1)), "{w} {at} {top}");
-                assert!(top.contains('+'), "入らない図があると分かる：{w} {at} {top}");
+                assert!(top.contains('+'), "shows that some diagrams don't fit: {w} {at} {top}");
             }
         }
-        // 入るなら、どの名前も切らない
+        // If they fit, no name is cut
         let two = ["issue #225：look が画面ストリームでも効く".to_string(), "issue #225：PNG の look で tap がずれる".to_string()];
         let mut buf = Buffer::empty(Rect::new(0, 0, 120, 30));
         draw(&mut Pen { buf: &mut buf, plain: false }, &two, 1, &mut view(), None);
@@ -1022,7 +1023,7 @@ mod tests {
         }
         screen(&mut v, 150, 30);
         for _ in 0..100 {
-            v.tick(0.05); // 目の前まで動く
+            v.tick(0.05); // moves until it arrives
         }
         let s = text(&screen(&mut v, 150, 30));
         assert!(s.contains("AAA") && s.contains("L50") && s.contains("► 51 L50"), "{s}");
@@ -1072,7 +1073,7 @@ mod tests {
         press(&mut v, "t");
         let b = screen(&mut v, 150, 40);
         let y = v.seen.lines.iter().filter(|l| Some(*l.1) == v.focus).map(|l| *l.0).min().unwrap();
-        assert_eq!(b[(148, y)].style().bg, Some(rgb(mix(BG, MARK, 0.28))), "選んでいる文は、行ごと色が付く");
+        assert_eq!(b[(148, y)].style().bg, Some(rgb(mix(BG, MARK, 0.28))), "the picked sentence is colored across whole rows");
     }
 
     #[test]
@@ -1154,7 +1155,7 @@ mod tests {
         for part in ["エージェントが指した", "escで元の所へ", "ここで受け取る", "?会話の問", "会話から", "会話の答え。"] {
             assert!(s.contains(part), "{part}\n{s}");
         }
-        // コードを開くと上に状態の行はないが、右の欄と下のキーで分かる
+        // With the code open there's no state row on top, but the right panel and the keys below tell
         v.point(crate::view::Target::Code(1, 0), "").unwrap();
         let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
         assert!(s.contains("a/b.rs:3") && s.contains("エージェントが指した") && s.contains("esc元の所へ") && !s.contains("図へ戻る"), "{s}");
