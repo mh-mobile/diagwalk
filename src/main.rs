@@ -410,21 +410,32 @@ fn catch_up(views: &mut [View]) {
 
 /// Set when the pane is closed (SIGHUP) or diagwalk is told to stop (SIGTERM): it then quits like q.
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set by the first SIGTERM: a second one ends diagwalk at once (say it is waiting for the editor)
+static TERM: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn stop(_: i32) {
+extern "C" fn stop(sig: i32) {
     STOP.store(true, Ordering::Relaxed);
+    // Never on a second SIGHUP: a closed pane may send two, and the questions must still be saved
+    if sig == 15 && TERM.swap(true, Ordering::Relaxed) {
+        // SAFETY: signal and raise may be called in a signal handler. None is SIG_DFL: SIGTERM's own action ends the process
+        unsafe {
+            signal(15, None);
+            raise(15);
+        }
+    }
 }
 
 unsafe extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn signal(sig: i32, handler: Option<extern "C" fn(i32)>) -> usize;
+    fn raise(sig: i32) -> i32;
 }
 
 /// Quit like q on SIGHUP and SIGTERM (1 and 15 on macOS and Linux): save the questions, put the terminal back.
 fn catch_stop() {
-    // SAFETY: the handler only stores to an atomic, which is allowed in a signal handler
+    // SAFETY: the handler only touches atomics and calls what is allowed in a signal handler
     unsafe {
-        signal(1, stop);
-        signal(15, stop);
+        signal(1, Some(stop));
+        signal(15, Some(stop));
     }
 }
 
@@ -485,8 +496,7 @@ fn restore() {
 
 /// Edits the draft in an editor. Meanwhile, the screen belongs to the editor.
 fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Option<String>> {
-    let path = std::env::temp_dir().join(format!("diagwalk-draft-{}.md", std::process::id()));
-    std::fs::write(&path, draft)?;
+    let path = draft_file(draft)?;
     let editor = ["VISUAL", "EDITOR"].into_iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())).unwrap_or("vi".into());
     restore();
     // Passed to the shell so settings like "code --wait" work too. The path goes as an argument, not interpreted
@@ -496,6 +506,15 @@ fn edit(term: &mut ratatui::DefaultTerminal, draft: &str) -> std::io::Result<Opt
     let text = read_draft(&path);
     let _ = std::fs::remove_file(&path);
     Ok(text.filter(|_| done.is_ok_and(|s| s.success())))
+}
+
+/// The draft in a new file for the editor: a name no one can guess, made new (not through a link put there first), that only we can read.
+fn draft_file(draft: &str) -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("diagwalk-draft-{:016x}.md", RandomState::new().hash_one(std::time::SystemTime::now())));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(draft.as_bytes())?;
+    Ok(path)
 }
 
 /// What the editor left. Bytes that aren't UTF-8 are replaced, not refused; None (keep the draft) when it can't be read.
@@ -886,6 +905,42 @@ mod tests {
             assert!(STOP.load(Ordering::Relaxed), "{sig}");
         }
         STOP.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_second_sigterm_ends_it_but_a_second_sighup_does_not() {
+        use std::os::unix::process::ExitStatusExt;
+        // Run in a child (this test again): signals to the test runner itself would end it
+        if let Ok(sig) = std::env::var("DIAGWALK_SIGNAL_TWICE") {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            catch_stop();
+            for _ in 0..2 {
+                // SAFETY: signals this child process
+                unsafe { kill(std::process::id() as i32, sig.parse().unwrap()) };
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::process::exit(0);
+        }
+        let twice = |sig: i32| {
+            let name = "tests::a_second_sigterm_ends_it_but_a_second_sighup_does_not";
+            std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("DIAGWALK_SIGNAL_TWICE", sig.to_string()).output().unwrap().status
+        };
+        assert_eq!(twice(15).signal(), Some(15));
+        assert!(twice(1).success());
+    }
+
+    #[test]
+    fn the_draft_goes_to_a_new_file_no_one_can_guess() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (draft_file("x").unwrap(), draft_file("y").unwrap());
+        assert_ne!(a, b);
+        assert!(!a.to_string_lossy().contains(&std::process::id().to_string()));
+        assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::metadata(&a).unwrap().permissions().mode() & 0o777), ("x", 0o600));
+        for f in [a, b] {
+            std::fs::remove_file(f).unwrap();
+        }
     }
 
     #[test]
