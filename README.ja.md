@@ -103,6 +103,9 @@ claude mcp add --scope user diagwalk -- ~/diagwalk/target/release/diagwalk mcp  
 codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                  # Codex
 ```
 
+そろっているかは `~/diagwalk/run doctor` で見られます。archify、Node.js、スキルのリンク、
+MCP の登録を並べ、足りないものには直す 1 行を出します。何も変えません。
+
 - **`look`：** 今見ているもの。選んでいる箱や線、モード、光っている箱、画面のコード、
   打ちかけの質問、そこでの問答。「これは何をしてる？」と聞けば、エージェントは
   「これ」が何かを知っています。

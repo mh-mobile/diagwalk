@@ -25,7 +25,7 @@ If it is somewhere else, set ARCHIFY to the path of bin/archify.mjs."
 static ARCHIFY: OnceLock<Result<(PathBuf, Option<String>), String>> = OnceLock::new();
 
 /// Where archify.mjs is. Looked for only once.
-fn archify() -> Result<PathBuf, String> {
+pub fn archify() -> Result<PathBuf, String> {
     ARCHIFY.get_or_init(find).clone().map(|(script, _)| script)
 }
 

@@ -4,6 +4,7 @@ mod ask;
 mod canvas;
 mod chat;
 mod code;
+mod doctor;
 mod finish;
 mod graph;
 mod link;
@@ -41,6 +42,7 @@ fn help() -> &'static str {
   diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
   diagwalk mcp                                             エージェントの MCP サーバー（stdio）。開いている窓で見ている所を
                                                            エージェントが見て、指し、答えを図に残せる
+  diagwalk doctor                                          要るものがそろっているかを見る（何も変えない）。足りなければ直す 1 行を出す
 
 --session id  図を作った Claude Code か Codex の会話。質問はその会話のエージェントに聞く。
               ? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
@@ -61,6 +63,7 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
   diagwalk a.json --print [COLUMNS]            print as text (no moving)
   diagwalk mcp                                 MCP server for the agent (stdio): it sees what you look at in the
                                                open window, points at places, and leaves answers on the diagram
+  diagwalk doctor                              check what diagwalk needs (changes nothing); prints the line that fixes what is missing
 
 --session ID  The Claude Code or Codex conversation that made the diagram. Questions go to that agent.
               Press tab after ? to ask deep: it forks that conversation and reads the code in --repo to answer.
@@ -280,6 +283,14 @@ fn start() -> Result<(), String> {
     // MCP server: only JSON-RPC on stdout
     if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::serve().map_err(|e| e.to_string());
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "doctor") {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let (claude, codex) = ask::homes(&|k| std::env::var(k).ok());
+        let (report, ok) = doctor::report(&home, (&claude, &codex), &exe, page::archify().map(|p| (p, page::version())), &doctor::version);
+        print!("{report}");
+        return if ok { Ok(()) } else { Err(tr!("足りないものがある（直す 1 行は上に）", "Something is missing (the line that fixes it is above)").into()) };
     }
     let mut a = args(std::env::args_os().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {

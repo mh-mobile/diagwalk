@@ -102,6 +102,9 @@ claude mcp add --scope user diagwalk -- ~/diagwalk/target/release/diagwalk mcp  
 codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                  # Codex
 ```
 
+To check the setup, run `~/diagwalk/run doctor`. It lists archify, Node.js, the skill links
+and the MCP registrations, with the line that fixes what is missing. It changes nothing.
+
 - **`look`:** what you are looking at now: the selected box or line, the mode,
   highlighted boxes, the code on screen, the question you are typing, and the Q&A
   there. Ask "what does this do?" and the agent knows what "this" is.
