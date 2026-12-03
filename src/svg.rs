@@ -71,6 +71,8 @@ pub struct Diagram {
     pub texts: Vec<Text>,
     pub frames: Vec<[f64; 4]>,
     pub lines: Vec<[f64; 4]>,
+    /// シーケンス図の、ライフラインの上の細い帯（呼ばれて動いている間）
+    pub bars: Vec<[f64; 4]>,
     pub rev: Option<String>,
     pub sources: HashMap<usize, Vec<Source>>,
     pub views: Vec<View>,
@@ -234,6 +236,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                                     && boxes[n].is_none_or(|b| r[2] * r[3] > b[2] * b[3]) => {
                                         boxes[n] = Some(r);
                                     }
+                                Owner::Back if !class.contains("mask") && r[2] > 0.0 && r[2] <= 16.0 && r[3] >= 2.0 * r[2] => d.bars.push(r),
                                 Owner::Back if !class.contains("mask") && r[2] > 60.0 && r[3] > 24.0 && r[2] * r[3] < 0.95 * d.area[2] * d.area[3] => d.frames.push(r),
                                 _ => {}
                             }

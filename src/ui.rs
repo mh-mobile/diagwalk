@@ -442,6 +442,8 @@ fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb,
         Owner::Back => {
             let fg = match cell.part {
                 Part::Frame => mix(LINE, BG, 0.72),
+                // 動いている間の帯は、点線のライフラインより濃く
+                Part::Life if cell.ink == Ink::Ch('┃') => LINE,
                 Part::Life => mix(LINE, BG, 0.6),
                 _ => MUTE,
             };

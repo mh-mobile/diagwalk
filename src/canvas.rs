@@ -174,6 +174,11 @@ impl Canvas {
                 }
             }
         }
+        for &[x, y, w, h] in &d.bars {
+            for r in self.row(y)..=self.row(y + h) {
+                self.set(r, self.col(x + w / 2.0), '┃', Owner::Back, Part::Life);
+            }
+        }
         let mut notes: Vec<&Text> = d.texts.iter().filter(|t| t.owner == Owner::Back).collect();
         notes.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut ends: HashMap<i32, i32> = HashMap::new(); // 行ごとの、書き終わりの次
@@ -546,6 +551,16 @@ mod tests {
         let d = read(&page(900, 400, &(boxed("a", 20, 20, "A") + &boxed("b", 215, 20, "B") + note))).unwrap();
         let all = Canvas::new(&d, square(9.0)).text().join("\n");
         assert!(!all.contains("Planning loop") && !all.contains("│Pl"), "箱の間に分けない：{all}");
+    }
+
+    #[test]
+    fn a_participant_that_is_working_has_a_bar_on_its_lifeline() {
+        let body = boxed("a", 20, 20, "A") + r#"<line x1="100" y1="80" x2="100" y2="400"/><rect x="95" y="150" width="10" height="100" rx="3" class="c-mask"/><rect x="95" y="150" width="10" height="100" rx="3" class="c-backend"/><rect x="300" y="300" width="200" height="12" class="c-lane"/>"#;
+        let d = read(&page(900, 500, &body)).unwrap();
+        assert_eq!(d.bars.len(), 1, "覆いと、横長の四角は帯ではない");
+        let c = Canvas::new(&d, square(9.0));
+        let col: String = (c.row(0.0)..=c.row(500.0)).map(|r| match c.get(r, c.col(100.0)) { Some(Cell { ink: Ink::Ch(ch), .. }) => *ch, _ => ' ' }).collect();
+        assert!(col.contains("┊┃") && col.contains("┃┊"), "{col}");
     }
 
     #[test]
