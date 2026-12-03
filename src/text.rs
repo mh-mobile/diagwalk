@@ -20,6 +20,7 @@ pub fn japanese(lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&s
 }
 
 /// macOS's language setting, e.g. "ja_JP".
+#[cfg(not(test))]
 fn system_locale() -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;

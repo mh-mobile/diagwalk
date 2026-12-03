@@ -276,7 +276,8 @@ fn keep(views: &mut [View], at: usize, args: &Value) -> Value {
     };
     let v = &mut views[i];
     let t = &mut v.talk[n];
-    (t.a, t.done) = (a, true);
+    // A real answer clears a failed send (it may have arrived after all)
+    (t.a, t.done, t.failed) = (a, true, false);
     let place = t.place;
     v.latest = Some(n);
     let name = talk::name(&v.d, place);
@@ -665,8 +666,12 @@ pub mod tests {
         // 送れなかったら、待つ印を消して、わけを言う
         ask_chat(&mut views[0], "届かない\n");
         told(&relay).reply.send(json!({"ok": false, "text": "受信箱がない"})).unwrap();
-        settle(&mut views[0], |v| v.talk[3].gone);
+        settle(&mut views[0], |v| v.talk[3].failed);
         assert!(views[0].say.contains("「届かない」を会話に送れなかった：受信箱がない"), "{}", views[0].say);
+        // If the answer comes after all, it fills the question and clears the failed mark
+        let id = views[0].talk[3].sent.clone().unwrap();
+        assert!(call(&mut views, "answer", json!({"question": "届かない", "answer": "届いていた。", "id": id})).0);
+        assert_eq!((views[0].talk[3].a.as_str(), views[0].talk[3].failed), ("届いていた。", false));
         // 中継の口がなくなったら、会はもう出ない
         drop(relay);
         press(&mut views[0], "?\t\t");
@@ -742,7 +747,7 @@ pub mod tests {
         ask_chat(&mut views[0], "閉じたあと");
         drop(relay);
         press(&mut views[0], "\n");
-        settle(&mut views[0], |v| v.talk.last().is_some_and(|t| t.gone));
+        settle(&mut views[0], |v| v.talk.last().is_some_and(|t| t.failed));
         assert!(views[0].say.contains("「閉じたあと」を会話に送れなかった：会話が閉じている"), "{}", views[0].say);
         assert!(!std::fs::read_to_string(&args).unwrap().contains("閉じたあと"), "閉じた会話には入れない");
         assert_eq!(tab(&mut views[0]), '?');
