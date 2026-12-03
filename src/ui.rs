@@ -82,7 +82,8 @@ fn help_keys() -> Keys {
 fn code_keys() -> Keys {
     vec![
         ("↑/↓ u/d space/b", tr!("動かす", "scroll")),
-        ("g", tr!("根拠の行に戻る", "back to the cited line")),
+        ("gg/G", tr!("先頭・末尾", "top/bottom")),
+        ("r", tr!("根拠の行に戻る", "back to the cited line")),
         ("o", tr!("次の根拠", "next source")),
         ("?", tr!("ここを質問", "ask about this")),
         ("esc", tr!("図へ戻る", "back")),
@@ -870,7 +871,7 @@ mod tests {
         press(&mut long, "→t");
         let mut code = view();
         code.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0 });
+        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0, g: false });
         for mut v in [view(), serial(3), serial(60), long, code] {
             for k in ["", "t", "↓", "\n", "x", "\x1b", "\x1b", "]", "h", "\x1b", "n", "n", "u", "r", "→", "v", "f", "f", "+", "+", "+", "-", "/", "長", "\x1b", "?", "質", "\x1b", " "] {
                 press(&mut v, k);
@@ -1048,7 +1049,7 @@ mod tests {
     fn code_shows_its_line_and_why_there_is_none() {
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0 });
+        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0, g: false });
         let s = text(&screen(&mut v, 120, 30));
         assert!(s.contains("a/b.rs:3") && s.contains("     3 line3") && s.contains("line8"), "{s}");
         v.code.as_mut().unwrap().lines = Err("ないものはない".into());

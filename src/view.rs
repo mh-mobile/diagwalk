@@ -45,6 +45,8 @@ pub struct CodeView {
     pub lines: Result<Vec<String>, String>,
     pub line: usize,
     pub top: usize,
+    /// g を 1 回押したところ（vim の gg を待つ）
+    pub g: bool,
 }
 
 /// 描いたときの、画面の中の場所。マウスの相手を知るために覚えておく。
@@ -533,13 +535,15 @@ impl View {
             _ => Err(tr!("--repo でリポジトリを渡すと、ここにコードが出る", "Pass the repository with --repo to see the code here").into()),
         };
         let top = s.line.saturating_sub(1 + self.seen.code_rows.max(12) / 3);
-        self.code = Some(CodeView { source, lines, line: s.line, top });
+        self.code = Some(CodeView { source, lines, line: s.line, top, g: false });
     }
 
     fn code_key(&mut self, k: KeyCode) -> bool {
         let page = self.seen.code_rows.max(2) - 1;
         let half = (self.seen.code_rows / 2).max(1);
+        let rows = self.seen.code_rows;
         let Some(c) = &mut self.code else { return false };
+        let g = std::mem::take(&mut c.g);
         match k {
             KeyCode::Down | KeyCode::Char('j') => c.top += 1,
             KeyCode::Up | KeyCode::Char('k') => c.top = c.top.saturating_sub(1),
@@ -548,7 +552,15 @@ impl View {
             // less や vim と同じく、半ページずつ
             KeyCode::Char('d') => c.top += half,
             KeyCode::Char('u') => c.top = c.top.saturating_sub(half),
-            KeyCode::Char('g') => c.top = c.line.saturating_sub(1 + page / 3),
+            // vim と同じく、gg で先頭、G で末尾
+            KeyCode::Home => c.top = 0,
+            KeyCode::Char('g') if g => c.top = 0,
+            KeyCode::Char('g') => {
+                c.g = true;
+                self.say = tr!("もう一度 g で先頭へ", "g again goes to the top").into();
+            }
+            KeyCode::End | KeyCode::Char('G') => c.top = c.lines.as_ref().map_or(0, |l| l.len().saturating_sub(rows)),
+            KeyCode::Char('r') => c.top = c.line.saturating_sub(1 + page / 3),
             KeyCode::Char('o') | KeyCode::Tab => {
                 let next = (c.source + 1) % self.d.sources.get(&self.at).map_or(1, Vec::len);
                 self.open_code(next);
@@ -984,17 +996,28 @@ pub mod tests {
         press(&mut v, "o");
         assert!(v.code.as_ref().unwrap().lines.as_ref().is_err_and(|e| e.contains("--repo")));
         assert!(press(&mut v, "q") && v.code.is_none(), "コードの q は、コードを閉じるだけ");
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 5]), line: 3, top: 0 });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 5]), line: 3, top: 0, g: false });
         press(&mut v, "jjjjjjjjj");
         assert_eq!(v.code.as_ref().unwrap().top, 4);
-        press(&mut v, "kkkkkkkkkg");
+        press(&mut v, "kkkkkkkkkr");
         assert_eq!(v.code.as_ref().unwrap().top, 2);
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0 });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false });
         v.seen.code_rows = 10;
         press(&mut v, "dd");
         assert_eq!(v.code.as_ref().unwrap().top, 10);
         press(&mut v, "u");
         assert_eq!(v.code.as_ref().unwrap().top, 5);
+        // vim と同じく、G で末尾（最後のページ）、gg で先頭。g のあとに別のキーなら、先頭へは行かない
+        press(&mut v, "G");
+        assert_eq!(v.code.as_ref().unwrap().top, 40);
+        press(&mut v, "g");
+        assert!(v.say.contains("もう一度 g"));
+        press(&mut v, "kg");
+        assert_eq!(v.code.as_ref().unwrap().top, 39);
+        press(&mut v, "g");
+        assert_eq!(v.code.as_ref().unwrap().top, 0);
+        press(&mut v, "jjjjjjjr");
+        assert_eq!(v.code.as_ref().unwrap().top, 0, "r は根拠の行（3 行目）へ");
         // コードで使わないキーは、コードを閉じて図のキーになる
         press(&mut v, "a");
         assert!(v.code.is_none() && v.say.contains("箱の名前"), "{}", v.say);
