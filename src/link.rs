@@ -16,7 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -25,20 +25,28 @@ pub struct Ask {
     pub req: Value,
     pub reply: Sender<Value>,
     at: Instant,
+    /// QUEUED, then TAKEN by the one doing it or GIVEN_UP by the thread, whichever comes first
+    state: Arc<AtomicU8>,
 }
+
+const QUEUED: u8 = 0;
+const TAKEN: u8 = 1;
+const GIVEN_UP: u8 = 2;
 
 /// 本体の返事を待つ長さ。
 pub const WAIT: Duration = Duration::from_secs(3);
 
 impl Ask {
-    /// 糸が「手を離せない」と返す（その 0.5 秒前）までに、残っている時間。
-    pub fn left(&self) -> Duration {
-        (WAIT - Duration::from_millis(500)).saturating_sub(self.at.elapsed())
+    /// When whoever does the ask must be done with it, so the reply still arrives before the window sending it gives up.
+    pub fn end(&self) -> Instant {
+        self.at + WAIT - Duration::from_millis(500)
     }
 
-    /// 糸がもう「手を離せない」と返した（返しかけている）頼み。遅れて効かせると、エージェントのやり直しと二重になる
+    /// Call once, right before doing the ask: it claims it. True when the thread already told the agent diagwalk was busy;
+    /// then it must not be done (done late, it would double the agent's retry). Once claimed, the thread waits for the reply
+    /// instead of saying busy.
     pub fn late(&self) -> bool {
-        self.left().is_zero()
+        self.state.compare_exchange(QUEUED, TAKEN, Ordering::SeqCst, Ordering::SeqCst) == Err(GIVEN_UP)
     }
 }
 
@@ -99,9 +107,19 @@ fn serve(s: UnixStream, hello: &Value, tx: &Sender<Ask>) -> std::io::Result<()> 
             hello.clone()
         } else {
             let (back, answer) = channel();
-            match tx.send(Ask { req, reply: back, at: Instant::now() }) {
-                // 本体がエディタを開いている間（Q のあとの e）は、返せない
-                Ok(()) => answer.recv_timeout(WAIT).unwrap_or_else(|_| no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))),
+            let state = Arc::new(AtomicU8::new(QUEUED));
+            match tx.send(Ask { req, reply: back, at: Instant::now(), state: state.clone() }) {
+                Ok(()) => match answer.recv_timeout(WAIT) {
+                    Ok(r) => r,
+                    // 本体がエディタを開いている間（Q のあとの e）は、返せない. Given up for good: it won't be done later
+                    Err(_) if state.compare_exchange(QUEUED, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_ok() => {
+                        no(tr!("diagwalk が手を離せない（エディタを開いているなど）。少しして、もう一度", "diagwalk is busy (an editor may be open). Try again shortly"))
+                    }
+                    // Taken in time and being done: wait for what came of it (a window sending to a relay waits WAIT + 2 s)
+                    Err(_) => answer.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| {
+                        json!({"ok": false, "maybe": true, "text": tr!("diagwalk が時間内に答えなかった。行われたかもしれない", "diagwalk didn't answer in time; it may have been done")})
+                    }),
+                },
                 Err(_) => no(tr!("diagwalk は終わるところ", "diagwalk is closing")),
             }
         };
@@ -455,13 +473,22 @@ pub mod tests {
     fn what_the_window_was_too_busy_for_is_not_done_later() {
         let dir = tmp("late");
         let link = listen(dir.join("1.sock"), json!({})).unwrap();
-        let s = UnixStream::connect(dir.join("1.sock")).unwrap();
-        writeln!(&s, "{}", json!({"tool": "answer", "args": {"question": "q", "answer": "a"}})).unwrap();
-        let mut line = String::new();
-        BufReader::new(&s).read_line(&mut line).unwrap();
-        assert!(line.contains("手を離せない"), "{line}");
+        let ask = |q: &str| {
+            let (sock, req) = (dir.join("1.sock"), json!({"tool": "answer", "args": {"question": q, "answer": "a"}}));
+            std::thread::spawn(move || crate::mcp::send(&sock, &req, Duration::from_secs(10)).unwrap()["text"].as_str().unwrap().to_string())
+        };
+        let (idle, slow) = (ask("idle"), ask("slow"));
+        let mut asks: Vec<Ask> = (0..2).map(|_| link.rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+        asks.sort_by_key(|a| a.req["args"]["question"] == "slow");
+        // "slow" is taken just before the thread would give up, and takes a while: its real answer comes back, not "busy"
+        std::thread::sleep(WAIT - Duration::from_millis(300));
+        assert!(!asks[1].late());
+        std::thread::sleep(Duration::from_millis(600));
+        asks[1].reply.send(ok("done".into())).unwrap();
+        assert_eq!(slow.join().unwrap(), "done");
+        assert!(idle.join().unwrap().contains("手を離せない"));
         // 本体が戻ってきても、もう効かせない（エージェントがやり直すと二重になる）
-        assert!(link.rx.try_recv().unwrap().late());
+        assert!(asks[0].late());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

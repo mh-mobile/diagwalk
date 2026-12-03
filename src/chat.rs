@@ -110,7 +110,11 @@ pub fn relay(run: &Path, session: String, to: To) -> std::io::Result<Link> {
     // 頼みは 1 つずつ。どれも、窓が「手を離せない」と受け取る前に返し終える
     std::thread::spawn(move || {
         for ask in asks {
-            let _ = ask.reply.send(tell(&to, &session, &ask.req, ask.left()).json());
+            // The window was already told it couldn't be sent: don't send it now
+            if ask.late() {
+                continue;
+            }
+            let _ = ask.reply.send(tell(&to, &session, &ask.req, ask.end()).json());
         }
     });
     Ok(link)
@@ -125,9 +129,11 @@ pub fn queue(codex: &str, thread: &str, text: &str) -> Command {
 }
 
 /// 中継の頼みは tell だけ。文は [diagwalk] で始まるものだけ、端末を動かす字を落とし、長さを切って、この会話へ。
-/// left は、窓が「手を離せない」と受け取るまでの残り。それまでに終える。足りなければ送らない（あとで届くと、やり直しと二重になる）。
-pub fn tell(to: &To, session: &str, req: &Value, left: Duration) -> Sent {
+/// end is when it must be done, so the reply reaches the window in time. Not sent when too little is left, checked right
+/// before sending (sent after the window gave up, it would double the user's retry).
+pub fn tell(to: &To, session: &str, req: &Value, end: Instant) -> Sent {
     let no = |why: &str| Sent::No(why.into());
+    let left = || end.saturating_duration_since(Instant::now());
     if req["tool"] != "tell" {
         return no("only hello and tell");
     }
@@ -139,26 +145,28 @@ pub fn tell(to: &To, session: &str, req: &Value, left: Duration) -> Sent {
     if req["session"] != session {
         return no(tr!("送り先の口は、もう別の会話のもの", "that relay now belongs to another conversation"));
     }
-    if left < SOON {
-        return no(tr!("間に合わないので、送らなかった", "not sent: too late"));
+    let late = || no(tr!("間に合わないので、送らなかった", "not sent: too late"));
+    if left() < SOON {
+        return late();
     }
     let text: String = text.chars().take(MOST).collect();
     match to {
         To::Inbox(inbox, token) => match UnixStream::connect(inbox) {
             Err(e) => Sent::No(format!("{}{e}", tr!("会話の受信箱に入れられない：", "can't reach the conversation's inbox: "))),
-            Ok(mut s) => match s.set_write_timeout(Some(left)).and_then(|()| s.write_all(envelope(session, token.as_deref(), &text).as_bytes())).and_then(|()| s.flush()) {
+            Ok(_) if left() < SOON => late(),
+            Ok(mut s) => match s.set_write_timeout(Some(left())).and_then(|()| s.write_all(envelope(session, token.as_deref(), &text).as_bytes())).and_then(|()| s.flush()) {
                 Ok(()) => Sent::Yes,
                 // 書きかけで止まった。読まれたかもしれない
                 Err(e) => Sent::Maybe(format!("{}{e}", tr!("会話の受信箱に書き切れない：", "couldn't finish writing to the conversation's inbox: "))),
             },
         },
-        To::Codex(codex) => until(queue(codex, session, &text), left),
+        To::Codex(codex) => until(queue(codex, session, &text), end),
     }
 }
 
-/// 走らせて、left まで待つ。終わらなければ止めて、届いたか分からないと返す。
+/// 走らせて、end まで待つ。終わらなければ止めて、届いたか分からないと返す。
 /// 標準エラーは別の糸で読む（孫が持ったままでも、待ち続けない）。
-fn until(mut cmd: Command, left: Duration) -> Sent {
+fn until(mut cmd: Command, end: Instant) -> Sent {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Sent::No(format!("{}: {e}", cmd.get_program().to_string_lossy())),
@@ -170,7 +178,6 @@ fn until(mut cmd: Command, left: Duration) -> Sent {
         let _ = pipe.read_to_end(&mut b);
         let _ = tx.send(b);
     });
-    let end = Instant::now() + left;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Sent::Yes,
@@ -203,8 +210,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    /// 急がない頼みの残り。
-    const PLENTY: Duration = Duration::from_secs(2);
+    /// An end that leaves plenty of time.
+    fn plenty() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
 
     /// 受信箱の代わり。届いた行を返す。
     fn inbox(sock: &Path) -> std::thread::JoinHandle<Vec<String>> {
@@ -237,7 +246,7 @@ mod tests {
         let sock = dir.join("in.sock");
         let got = inbox(&sock);
         let long = format!("{MARK} ab\u{1b}[31m\u{202e}c\n{}", "あ".repeat(MOST * 2));
-        let r = tell(&To::Inbox(sock, Some("tok".into())), "own", &json!({"tool": "tell", "text": long, "session": "own", "inbox": "/elsewhere"}), PLENTY);
+        let r = tell(&To::Inbox(sock, Some("tok".into())), "own", &json!({"tool": "tell", "text": long, "session": "own", "inbox": "/elsewhere"}), plenty());
         assert_eq!(r, Sent::Yes);
         let lines = got.join().unwrap();
         assert_eq!(lines.len(), 2, "{lines:?}");
@@ -260,13 +269,13 @@ mod tests {
             (json!({"tool": "tell", "text": MARK, "session": "someone-else"}), "別の会話"),
             (json!({"tool": "tell", "text": MARK}), "別の会話"),
         ] {
-            let r = tell(&nowhere, "own", &req, PLENTY);
+            let r = tell(&nowhere, "own", &req, plenty());
             assert!(says(&r, why), "{req} {r:?}");
         }
         let ok = json!({"tool": "tell", "text": MARK, "session": "own"});
-        assert!(says(&tell(&nowhere, "own", &ok, PLENTY), "受信箱"));
+        assert!(says(&tell(&nowhere, "own", &ok, plenty()), "受信箱"));
         // 窓が「手を離せない」と受け取ったあとの頼みは、送らない
-        assert!(says(&tell(&nowhere, "own", &ok, Duration::ZERO), "間に合わない"));
+        assert!(says(&tell(&nowhere, "own", &ok, Instant::now()), "間に合わない"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -342,15 +351,15 @@ mod tests {
         // codex が失敗したら、わけ（最後の行。前は警告など）を返す。わけを言わなければ、終わり方を
         let ask = json!({"tool": "tell", "text": MARK, "session": "t1"});
         let broken = fake(&dir, "broken", "echo 'warning: x' >&2; echo 'no thread' >&2; echo >&2; exit 1");
-        assert_eq!(tell(&To::Codex(broken), "t1", &ask, PLENTY), Sent::No("no thread".into()));
+        assert_eq!(tell(&To::Codex(broken), "t1", &ask, plenty()), Sent::No("no thread".into()));
         let silent = fake(&dir, "silent", "exit 3");
-        assert!(says(&tell(&To::Codex(silent), "t1", &ask, PLENTY), "exit status: 3"));
+        assert!(says(&tell(&To::Codex(silent), "t1", &ask, plenty()), "exit status: 3"));
         // 孫が標準エラーを持ったままでも、待ち続けない
         let holder = fake(&dir, "holder", "sleep 3 & exit 4");
         let start = Instant::now();
-        assert!(says(&tell(&To::Codex(holder), "t1", &ask, PLENTY), "exit status: 4"));
+        assert!(says(&tell(&To::Codex(holder), "t1", &ask, plenty()), "exit status: 4"));
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
-        assert!(says(&tell(&To::Codex(dir.join("none").display().to_string()), "t1", &ask, PLENTY), "none"));
+        assert!(says(&tell(&To::Codex(dir.join("none").display().to_string()), "t1", &ask, plenty()), "none"));
         drop(link);
         assert!(!mine.exists(), "MCP サーバーが終わったら（Codex の会話が閉じたら）、口は残さない");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -391,7 +400,7 @@ mod tests {
         // 手が空いても、もう送らない（窓は送れなかったと言った。あとで届くと、やり直しと二重になる）
         let ask = link.rx.try_recv().unwrap();
         assert!(ask.late());
-        assert!(says(&tell(&To::Codex(codex.clone()), "t1", &ask.req, ask.left()), "間に合わない"));
+        assert!(says(&tell(&To::Codex(codex.clone()), "t1", &ask.req, ask.end()), "間に合わない"));
         assert!(!Path::new(&format!("{codex}.args")).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
