@@ -187,6 +187,12 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
             k.1 = tr!("元の所へ", "go back");
         }
     }
+    // Before that (and before letting go of the pick), esc puts out the boxes a lit up
+    if v.named().is_some() && finish.is_none() && v.typing.is_none() && v.code.is_none() {
+        for k in list.iter_mut().filter(|k| k.0 == "esc") {
+            k.1 = tr!("戻す", "undo");
+        }
+    }
     // tab is the next diagram only when there are others (while typing, it is how to ask)
     let foot = keys(&list, titles.len() > 1 || v.typing.is_some(), all.width);
     let body = Rect { x: 0, y: 1, width: all.width, height: all.height - 1 - foot.len() as u16 };
@@ -443,7 +449,7 @@ fn marks(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32), pin: i32)
     for place in talk::places(&v.talk) {
         let c = v.drawn();
         let (n, waiting) = talk::count(&v.talk, place);
-        let s = if waiting { ["?.  ", "?.. ", "?..."][(v.clock * 3.0) as usize % 3].trim_end().to_string() } else { format!("?{n}") };
+        let s = if waiting { ["?.  ", "?.. ", "?..."][(v.beat * 3.0) as usize % 3].trim_end().to_string() } else { format!("?{n}") };
         let (r, col, owner) = match place {
             Place::Whole => continue,
             Place::Node(n) => (c.spans[n].top, c.spans[n].right - width(&s) as i32, Owner::Node(n)),
@@ -572,7 +578,8 @@ fn glow(v: &View) -> std::collections::HashMap<(i32, i32), f64> {
             .enumerate()
             .map(|(i, n)| {
                 let size = c.tracks[n].len().max(8) as f64;
-                (n, ((v.beat * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
+                // They flow as it plays (a paused diagram holds still)
+                (n, ((v.clock * 24.0 + i as f64 * 7.0) % (size + 8.0)) / size)
             })
             .collect()
     };
@@ -718,17 +725,17 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut rows, tr!("会話から", "from the conversation"), Look::Dim, None);
         }
         if !t.done && t.sent.is_some() {
-            add(&mut rows, &format!("{}{}", tr!("会話で答えを待っている", "Waiting for the conversation"), ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+            add(&mut rows, &format!("{}{}", tr!("会話で答えを待っている", "Waiting for the conversation"), ".".repeat((v.beat * 2.0) as usize % 4)), Look::Dim, None);
         } else if t.a.is_empty() && !t.done {
             let what = if t.reading.is_empty() { tr!("考えています", "Thinking").into() } else { format!("{}{}", tr!("読んでいます：", "Reading: "), v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
-            add(&mut rows, &format!("{what}{}", ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
+            add(&mut rows, &format!("{what}{}", ".".repeat((v.beat * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
             add(&mut rows, s, Look::Plain, Some((n, i + 1)).filter(|_| i < v.picks(n)));
         }
     }
     let m = v.mentioned();
-    if !m.is_empty() && !matches!(v.mode, Mode::Found(..)) {
+    if !m.is_empty() && v.named().is_none() {
         plain(&mut rows, String::new(), Look::Plain);
         plain(&mut rows, if ja() { format!("t 文を選ぶ   a 出てきた箱 {} 個", m.len()) } else { format!("t sentences   a boxes named: {}", m.len()) }, Look::Dim);
     }
@@ -763,7 +770,7 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
         // The agent is pointing. With the code open there's no state row on top, so show it here too
         if let Some((_, note)) = &v.pointed {
             let (what, how) = v.state();
-            for (s, look) in [(what, Look::Mark), (note, Look::Bold), (how, Look::Dim)] {
+            for (s, look) in [(what.as_str(), Look::Mark), (note.as_str(), Look::Bold), (how, Look::Dim)] {
                 under.extend(wrap(s, r.width as usize).into_iter().filter(|l| !l.is_empty()).map(|l| (l, look)));
             }
         }
@@ -840,7 +847,10 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let lines = match &c.lines {
         Ok(l) => l,
         Err(why) => {
-            pen.write(r.x + 1, r.y + 2, r.width - 2, why, style(MARK, BG));
+            // Why is git's own words, often longer than a row
+            for (i, l) in wrap(why, r.width as usize - 2).iter().take(r.height.saturating_sub(2) as usize).enumerate() {
+                pen.write(r.x + 1, r.y + 2 + i as u16, r.width - 2, l, style(MARK, BG));
+            }
             return;
         }
     };
@@ -997,7 +1007,7 @@ mod tests {
                 for (w, h) in [(50, 14), (80, 24), (170, 50)] {
                     let s = text(&screen(&mut v, w, h)).replace(' ', "");
                     let (what, how) = v.state();
-                    assert!(s.contains(what) && s.contains(&how.replace(' ', "")), "{k} {w} {what}\n{s}");
+                    assert!(s.contains(&what) && s.contains(&how.replace(' ', "")), "{k} {w} {what}\n{s}");
                 }
             }
         }
@@ -1134,6 +1144,38 @@ mod tests {
     }
 
     #[test]
+    fn why_code_cant_be_read_is_shown_whole() {
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "src/components/settings/Panel.tsx".into(), line: 1, label: String::new() }]);
+        let why = "0123abcd で読めない：fatal: path 'src/components/settings/Panel.tsx' exists on disk, but not in '0123abcd'";
+        v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false });
+        let s = text(&screen(&mut v, 80, 24)).replace([' ', '\n'], "");
+        assert!(s.contains(&why.replace(' ', "")), "{s}");
+    }
+
+    #[test]
+    fn what_waits_keeps_moving_while_the_diagram_holds_still() {
+        // A paused step, a box looked at while a sequence plays, a paused diagram
+        for (mut v, keys) in [(serial(3), "↓"), (serial(3), "→"), (view(), " ")] {
+            press(&mut v, keys);
+            let mut t = Talk::new(v.place(), None, None, "q".into());
+            t.asking = Some(crate::ask::never());
+            v.talk.push(t);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..30 {
+                v.tick(0.1);
+                let s = text(&screen(&mut v, 130, 24));
+                let dots = |s: &str| s.trim_start().chars().take_while(|&c| c == '.').count();
+                let thinking = s.split("考 え て い ま す").nth(1).map(dots);
+                let mark = (v.place() != Place::Whole).then(|| s.split('?').filter(|p| p.starts_with('.')).map(dots).next());
+                seen.insert((thinking, mark));
+            }
+            let (dots, marks): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) = seen.iter().cloned().unzip();
+            assert!(dots.len() > 1 && (marks == [None].into() || marks.len() > 1), "{keys}: {seen:?}");
+        }
+    }
+
+    #[test]
     fn with_code_open_the_panel_is_about_its_box() {
         let mut v = view();
         v.d.sources.insert(1, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
@@ -1209,6 +1251,13 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
         let keys = footer(&buf);
         assert!(!keys.contains("これで終わる") && !keys.contains("エディタ") && keys.contains("まとめずに終わる"), "{keys}");
+        // A sentence picked and the boxes its answer names lit: esc puts them out first
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        press(&mut v, "]t");
+        assert!(footer(&one(&mut v)).contains("esc図へ戻る"));
+        press(&mut v, "a");
+        assert!(footer(&one(&mut v)).contains("esc戻す"));
     }
 
     #[test]

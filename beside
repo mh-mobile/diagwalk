@@ -6,14 +6,28 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 # The new pane starts with the terminal's environment, not ours: pass on PATH (to find cargo; Ghostty and Rex
 # don't read shell profiles) and what diagwalk and the agents read. --pane keeps the pane open if it fails.
+# The locale too, but not C or POSIX: an agent may run with LC_ALL=C.UTF-8 (Codex), which says nothing about the
+# person's language and would hide the terminal's own locale and the macOS fallback.
 set -- "$here/run" --pane "$@"
-for name in $(env | sed -nE 's/^(DIAGWALK_[A-Za-z0-9_]*|ARCHIFY[A-Za-z0-9_]*|CODEX_HOME|CLAUDE_CONFIG_DIR|LANG|LC_ALL|LC_MESSAGES)=.*/\1/p' | sort -u); do
+for name in $(env | sed -nE 's/^(DIAGWALK_[A-Za-z0-9_]*|ARCHIFY[A-Za-z0-9_]*|CODEX_HOME|CLAUDE_CONFIG_DIR)=.*/\1/p' | sort -u); do
     value=$(printenv "$name") || continue  # a line of a multi-line value, not a variable
+    set -- "$name=$value" "$@"
+done
+for name in LANG LC_ALL LC_MESSAGES; do
+    value=$(printenv "$name") || continue
+    case "$value" in "" | C | C.* | POSIX | POSIX.*) continue ;; esac
     set -- "$name=$value" "$@"
 done
 set -- env "PATH=$PATH" "$@"
 
 if [ -n "${TMUX:-}" ]; then
+    # tmux before 3.0 joins several arguments with spaces and runs that with the pane's shell: give it one quoted line
+    major=$(tmux -V 2>/dev/null | sed -nE 's/^tmux ([0-9]+)\..*/\1/p')
+    if [ -n "$major" ] && [ "$major" -lt 3 ]; then
+        line=""
+        for a; do line="$line $(q "$a")"; done
+        exec tmux split-window -h -- "$line"
+    fi
     # Several arguments run directly, without the pane's shell (which may be fish). An argument ending in ";"
     # would end the tmux command, so that ";" gets a backslash, which tmux removes.
     for a; do

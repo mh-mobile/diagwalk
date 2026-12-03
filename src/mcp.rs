@@ -85,15 +85,25 @@ fn error(id: &Value, code: i32, message: String) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// The reply to one request. Notifications (no id) and replies to us (no method) get none.
+/// Whether a message gets no reply: a notification (a method and no id) or a reply to us (no method).
+fn silent(msg: &Value) -> bool {
+    msg.is_object() && (msg["method"].is_null() || (msg["method"].is_string() && msg.get("id").is_none()))
+}
+
+/// The reply to one request. Notifications and replies to us get none.
 pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
     match msg {
+        _ if silent(msg) => return None,
         Value::Object(_) => {}
-        // 2025-03-26 allowed batches; no client sends them, and later versions dropped them
+        // 2025-03-26 allowed batches; no client sends them, and later versions dropped them.
+        // A batch of only notifications gets no reply at all (JSON-RPC), not even this error
+        Value::Array(list) if !list.is_empty() && list.iter().all(silent) => return None,
         Value::Array(_) => return Some(error(&Value::Null, -32600, "batches are not supported".into())),
         _ => return Some(error(&Value::Null, -32600, "invalid request: not an object".into())),
     }
-    let (Some(method), Some(id)) = (msg["method"].as_str(), msg.get("id")) else { return None };
+    // A method that isn't a string is an invalid request, with or without an id
+    let id = msg.get("id").unwrap_or(&Value::Null);
+    let Some(method) = msg["method"].as_str() else { return Some(error(id, -32600, "invalid request: method is not a string".into())) };
     let p = &msg["params"];
     let result = match method {
         "initialize" => json!({
@@ -189,9 +199,10 @@ fn thread(msg: &Value) -> Option<&str> {
 
 fn call(dir: &Path, name: &str, args: &Value, known: &[&str]) -> Value {
     let given = bare(args["session"].as_str().unwrap_or(""));
-    // The window's pid, as a string (what the [diagwalk] message gives) or a number
+    // The window's pid, as a string (what the [diagwalk] message gives) or a number. Left blank, like session, it isn't given
     let window = match &args["window"] {
         Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
         w => w.as_u64().or_else(|| w.as_str().and_then(|s| s.trim().parse().ok())).map(Some).ok_or(format!("window is the diagwalk window's process id (a number), not {w}.")),
     };
     let done = window
@@ -397,12 +408,13 @@ mod tests {
 not json
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm","arguments":{}}}
 {"jsonrpc":"2.0","id":8,"result":{}}
-{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"look","arguments":{},"_meta":{"x-codex-turn-metadata":{"thread_id":"--help"}}}}"#,
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"look","arguments":{},"_meta":{"x-codex-turn-metadata":{"thread_id":"--help"}}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"look","arguments":{"window":" ","session":""}}}"#,
             &dir,
             &[],
         );
         let ids: Vec<&Value> = out.iter().map(|r| &r["id"]).collect();
-        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7), &json!(9)], "no reply to notifications and replies");
+        assert_eq!(ids, [&json!(1), &json!("two"), &json!(3), &json!(4), &json!(5), &json!(6), &Value::Null, &json!(7), &json!(9), &json!(10)], "no reply to notifications and replies");
         assert!(!dir.join("relay").exists(), "no relay until a Codex conversation id (something shaped like one) is known");
         assert!(out.iter().all(|r| r["jsonrpc"] == "2.0"));
         let init = &out[0]["result"];
@@ -426,6 +438,8 @@ not json
         assert_eq!(out[5]["result"], json!({}));
         assert_eq!(out[6]["error"]["code"], -32700);
         assert_eq!(out[7]["error"]["code"], -32602);
+        // A blank window is left out like a blank session: the answer is that no window is open, not a bad pid
+        assert!(out[9]["result"]["content"][0]["text"].as_str().unwrap().contains("diagwalk が開いていない"), "{}", out[9]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -500,12 +514,21 @@ not json
     fn a_line_that_isnt_utf8_or_an_object_gets_an_error_and_the_server_goes_on() {
         let dir = tmp("bytes");
         let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"\xff\"}\n[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]\n5\n\"ping\"\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n";
+        // A method that isn't a string (with an id, or without), a batch of only a notification and a reply (no reply
+        // at all), an empty batch
+        let more = br#"{"jsonrpc":"2.0","id":4,"method":5}
+{"jsonrpc":"2.0","method":{}}
+[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":9,"result":{}}]
+[]
+"#;
         let mut out = vec![];
-        run(&input[..], &mut out, &dir, &[], None, "codex").unwrap();
+        run(&[&input[..], more].concat()[..], &mut out, &dir, &[], None, "codex").unwrap();
         let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let got: Vec<(&Value, &Value)> = out.iter().map(|r| (&r["id"], &r["error"]["code"])).collect();
-        assert_eq!(got, [(&Value::Null, &json!(-32700)), (&Value::Null, &json!(-32600)), (&Value::Null, &json!(-32600)), (&Value::Null, &json!(-32600)), (&json!(3), &Value::Null)]);
+        let invalid = (&Value::Null, &json!(-32600));
+        assert_eq!(got, [(&Value::Null, &json!(-32700)), invalid, invalid, invalid, (&json!(3), &Value::Null), (&json!(4), &json!(-32600)), invalid, invalid]);
         assert!(out[1]["error"]["message"].as_str().unwrap().contains("batch"));
+        assert!(out[5]["error"]["message"].as_str().unwrap().contains("method"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
