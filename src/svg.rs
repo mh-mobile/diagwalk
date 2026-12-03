@@ -173,6 +173,9 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     || matches!(name.as_str(), "defs" | "style" | "script" | "title" | "desc" | "marker" | "pattern" | "symbol")
                     || at.contains_key("data-legend")
                     || at.contains_key("data-semantic-sigil")
+                    // Buttons of the tree's page: "Expand all", and the − / + on a branch (its count of children stays)
+                    || at.contains_key("data-tree-expand-all")
+                    || get("class").contains("tree-toggle-glyph")
                 {
                     now.skip = true;
                 }
@@ -492,6 +495,16 @@ pub mod tests {
         assert_eq!(d.nodes[0].label, "a");
         let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + r#"<text x="20" y="300">1,200 ms<tspan dx="10">0 → 1,200 ms</tspan></text>"#))).unwrap();
         assert!(d.texts.iter().any(|t| t.s == "1,200 ms 0 → 1,200 ms"), "{:?}", d.texts.iter().map(|t| &t.s).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_buttons_of_a_tree_are_not_part_of_it() {
+        let ui = r#"<g data-tree-expand-all="" role="button"><rect x="32" y="18" width="87" height="24"/><text x="44" y="34">Expand all</text></g>
+            <g data-tree-toggle="a"><path class="tree-toggle-glyph" d="M 519.85 123 H 526.15"/><path class="tree-toggle-glyph tree-toggle-plus" d="M 523 119.85 V 126.15"/>
+            <g class="tree-toggle-count"><rect x="533.5" y="115.5" width="17.2" height="15"/><text x="542.1" y="126.6">9</text></g></g>"#;
+        let d = read(&page(900, 400, &(boxed("a", 1, 1, "A") + ui))).unwrap();
+        assert!(d.lines.is_empty() && d.frames.is_empty(), "{:?}", d.lines);
+        assert_eq!(d.texts.iter().filter(|t| t.owner == Owner::Back).map(|t| t.s.as_str()).collect::<Vec<_>>(), ["9"]);
     }
 
     #[test]
