@@ -37,18 +37,25 @@ pub fn serve() -> std::io::Result<()> {
 
 /// relay は Claude Code の会話の中継の口（あれば）。なければ、頼みで Codex の会話の id を知ったときに、
 /// その会話へ codex queue で入れる口を開く。どちらも、標準入力が閉じて（会話が閉じて）ここを出るときに消える。
-pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String], mut relay: Option<Link>, codex: &str) -> std::io::Result<()> {
+pub fn run(mut input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String], mut relay: Option<Link>, codex: &str) -> std::io::Result<()> {
     // Claude Code の口があれば、Codex の口は開かない（同じ名前なので、Claude Code の口を取ってしまう）
     let claude = relay.is_some();
     // 最初に知った Codex の会話の id
     let mut first: Option<String> = None;
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if input.read_until(b'\n', &mut raw)? == 0 {
+            break;
         }
-        let back = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => {
+        // A line that isn't UTF-8 is a parse error like any other, not the end of the server
+        let msg = match std::str::from_utf8(&raw) {
+            Ok(line) if line.trim().is_empty() => continue,
+            Ok(line) => serde_json::from_str::<Value>(line).ok(),
+            Err(_) => None,
+        };
+        let back = match msg {
+            Some(msg) => {
                 if let Some(t) = thread(&msg).filter(|_| !claude) {
                     match &first {
                         None => {
@@ -63,7 +70,7 @@ pub fn run(input: impl BufRead, out: &mut impl Write, dir: &Path, env: &[String]
                 }
                 reply(&msg, dir, env)
             }
-            Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
+            None => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
         };
         if let Some(b) = back {
             writeln!(out, "{b}")?;
@@ -79,6 +86,12 @@ fn error(id: &Value, code: i32, message: String) -> Value {
 
 /// 1 つの頼みへの返事。知らせ（id がない）と、こちらへの返事（method がない）には返さない。
 pub fn reply(msg: &Value, dir: &Path, env: &[String]) -> Option<Value> {
+    match msg {
+        Value::Object(_) => {}
+        // 2025-03-26 allowed batches; no client sends them, and later versions dropped them
+        Value::Array(_) => return Some(error(&Value::Null, -32600, "batches are not supported".into())),
+        _ => return Some(error(&Value::Null, -32600, "invalid request: not an object".into())),
+    }
     let (Some(method), Some(id)) = (msg["method"].as_str(), msg.get("id")) else { return None };
     let p = &msg["params"];
     let result = match method {
@@ -403,6 +416,19 @@ not json
         drop(two);
         assert!(choose(&dir, None, &[]).unwrap_err().contains("開いていない"));
         assert!(choose(&dir.join("nowhere"), None, &[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_that_isnt_utf8_or_an_object_gets_an_error_and_the_server_goes_on() {
+        let dir = tmp("bytes");
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"\xff\"}\n[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]\n5\n\"ping\"\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n";
+        let mut out = vec![];
+        run(&input[..], &mut out, &dir, &[], None, "codex").unwrap();
+        let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let got: Vec<(&Value, &Value)> = out.iter().map(|r| (&r["id"], &r["error"]["code"])).collect();
+        assert_eq!(got, [(&Value::Null, &json!(-32700)), (&Value::Null, &json!(-32600)), (&Value::Null, &json!(-32600)), (&Value::Null, &json!(-32600)), (&json!(3), &Value::Null)]);
+        assert!(out[1]["error"]["message"].as_str().unwrap().contains("batch"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
