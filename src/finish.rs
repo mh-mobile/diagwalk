@@ -1,4 +1,4 @@
-//! 理解を終える：問答から、残すことを下書きする。
+//! Finishing up: drafts what to keep from the questions and answers.
 
 use crate::ask::{Asking, Piece, ask};
 use crate::talk;
@@ -49,7 +49,7 @@ pub fn prompt(views: &[View], earlier: Option<&str>) -> String {
 }
 
 /// The request around the material. In English, the summary follows the language of the questions (the screen's may differ).
-/// 見出しは、下書きを作れなかったときの空のまとめと同じに
+/// Headings are the same as in the empty summary written when no draft could be made
 fn drafting(ja: bool, keep: &str, earlier: &str, all: &str) -> String {
     if ja {
         format!(
@@ -123,7 +123,7 @@ impl Finish {
     }
 }
 
-/// 書いて、次にまた読む印：確かめたまとめ、そのあとに足した問答、問答の始まり。
+/// Marks written, and read back next time: the checked summary, questions added after it, the start of the questions.
 fn marks(ja: bool) -> [&'static str; 3] {
     if ja {
         ["<!-- diagwalk：本人が確かめたまとめ -->", "（このまとめのあとに、まとめていない問答がある）", "\n---\n\n# 問答\n\n"]
@@ -146,12 +146,12 @@ fn earlier(old: &str) -> Option<(String, bool)> {
     })
 }
 
-/// 前に残した、確かめたまとめ。言葉を切り替えても消さないよう、どちらの印でも読む。
+/// The checked summary left before. Read with either language's marks, so switching languages doesn't lose it.
 fn before(file: &Path) -> Option<(String, bool)> {
     earlier(&String::from_utf8_lossy(&std::fs::read(file.with_extension("notes.md")).ok()?))
 }
 
-/// 最初のタブの図の隣に残す（どの図で聞いても、まとめは 1 つ）。draft は、確かめて終えたときだけある。
+/// Kept beside the first tab's diagram (one summary, whichever diagram the questions were on). draft exists only when finishing with a checked summary.
 /// added: questions were added this time (not only deleted). Returns the notes file, and where a notes
 /// file that wasn't diagwalk's was moved (it is never overwritten). Text above diagwalk's first mark is kept.
 pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Result<Option<(PathBuf, Option<PathBuf>)>> {
@@ -177,7 +177,7 @@ pub fn notes(views: &[View], draft: Option<&str>, added: bool) -> std::io::Resul
     let mut out = head
         + &match (draft, before) {
             (Some(d), _) => format!("{confirmed}\n\n{}\n{split}", d.trim()),
-            // 前に確かめたまとめがあれば、消さない。そのあと問答を足したときだけ、そう書く
+            // A summary checked before is kept. That questions came after it is written only when some were added
             (None, Some((old, had_later))) if added || had_later => format!("{confirmed}\n\n{old}\n\n{later}\n{split}"),
             (None, Some((old, _))) => format!("{confirmed}\n\n{old}\n{split}"),
             (None, None) => tr!("<!-- diagwalk：まとめていない問答 -->\n\n# 問答\n\n", "<!-- diagwalk: questions not summed up -->\n\n# Questions\n\n").into(),
@@ -231,7 +231,7 @@ pub fn saved(path: &Path) -> Result<Vec<serde_json::Value>, String> {
     })
 }
 
-/// 図ごとの問答を、次に開いたときのために残す。
+/// Keeps each diagram's questions for the next time it is opened.
 /// A talk file that can't be read is moved aside first and nothing is written this time (Err says so);
 /// the next call writes a new file.
 pub fn keep(v: &View) -> std::io::Result<()> {
@@ -277,7 +277,7 @@ mod tests {
         for _ in 0..2 {
             notes(std::slice::from_ref(&v), None, true).unwrap();
             let s = std::fs::read_to_string(&path).unwrap();
-            assert!(s.contains("- x") && s.matches(marks(true)[1]).count() == 1 && s.matches("# 問答\n").count() == 1, "前のまとめは残る\n{s}");
+            assert!(s.contains("- x") && s.matches(marks(true)[1]).count() == 1 && s.matches("# 問答\n").count() == 1, "the earlier summary stays\n{s}");
         }
         // ...and once said, it stays said
         notes(std::slice::from_ref(&v), None, false).unwrap();
@@ -292,7 +292,7 @@ mod tests {
         // The next summary is drafted from the one checked before
         let p = prompt(std::slice::from_ref(&v), before(&v.page).map(|b| b.0).as_deref());
         assert!(p.contains("<summary_before>\n## 分かったこと\n- x\n</summary_before>") && p.contains("今も正しいことは残し"), "{p}");
-        // 英語で確かめたまとめも、日本語で開いて消さない
+        // A summary checked in English isn't lost when opened in Japanese either
         let [c, l, s] = marks(false);
         std::fs::write(&path, format!("{c}\n\n- y\n\n{l}\n{s}## t\n")).unwrap();
         assert_eq!(before(&v.page), Some(("- y".into(), true)));
@@ -304,7 +304,7 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("**問** 問"));
         v.talk[0].gone = true;
         keep(&v).unwrap();
-        assert!(!dir.join("a.talk.json").exists(), "消した問答は残さない");
+        assert!(!dir.join("a.talk.json").exists(), "deleted questions aren't kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -405,13 +405,13 @@ mod tests {
         b.talk.push(Talk { a: "答".into(), done: true, ..Talk::new(Place::Node(0), None, None, "問".into()) });
         let views = [a, b];
         let (path, _) = notes(&views, Some("- z"), true).unwrap().unwrap();
-        assert_eq!(path, dir.join("a.notes.md"), "聞いたのが 2 枚目だけでも、最初のタブの隣");
+        assert_eq!(path, dir.join("a.notes.md"), "beside the first tab, even when only the second was asked about");
         assert!(!dir.join("b.notes.md").exists());
         assert_eq!(agent(&views), crate::ask::Agent::Codex, "the second tab's agent drafts what was asked there");
         assert_eq!(before(&views[0].page).map(|b| b.0).as_deref(), Some("- z"));
         notes(&views, None, true).unwrap();
         let s = std::fs::read_to_string(&path).unwrap();
-        assert!(s.contains("- z") && s.contains("**問** 問") && !dir.join("b.notes.md").exists(), "前のまとめを同じ所から読む\n{s}");
+        assert!(s.contains("- z") && s.contains("**問** 問") && !dir.join("b.notes.md").exists(), "the earlier summary is read from the same place\n{s}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

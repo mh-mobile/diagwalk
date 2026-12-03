@@ -1,4 +1,4 @@
-//! archify の HTML を作る、開く。
+//! Makes archify's HTML, and opens it.
 
 use crate::text::ja;
 use crate::tr;
@@ -24,12 +24,12 @@ If it is somewhere else, set ARCHIFY to the path of bin/archify.mjs."
 
 static ARCHIFY: OnceLock<Result<(PathBuf, Option<String>), String>> = OnceLock::new();
 
-/// archify.mjs の場所。探すのは一度だけ。
+/// Where archify.mjs is. Looked for only once.
 fn archify() -> Result<PathBuf, String> {
     ARCHIFY.get_or_init(find).clone().map(|(script, _)| script)
 }
 
-/// 入っている archify の版。図が崩れたときの手がかりに添える。
+/// The installed archify version. Added as a clue when a diagram comes out broken.
 pub fn version() -> Option<String> {
     ARCHIFY.get_or_init(find).as_ref().ok()?.1.clone()
 }
@@ -47,7 +47,7 @@ fn locate(archify: Option<OsString>, home: Option<OsString>) -> Result<(PathBuf,
                 "HOME が絶対パスではないので、archify を探せない。ARCHIFY に bin/archify.mjs の場所を入れる。",
                 "HOME isn't an absolute path, so archify can't be looked for. Set ARCHIFY to the path of bin/archify.mjs."
             ))?;
-            // Claude Code が読むほうを先に（図の書き方と HTML 作りを、同じ版でそろえる）
+            // The one Claude Code reads first (so drawing the diagram and making the HTML use the same version)
             [".claude/skills/archify", ".agents/skills/archify"].map(|d| home.join(d).join("bin/archify.mjs")).into_iter().find(|p| p.is_file())
         }
     }
@@ -57,7 +57,7 @@ fn locate(archify: Option<OsString>, home: Option<OsString>) -> Result<(PathBuf,
     Ok((script, version))
 }
 
-/// JSON を archify で HTML にする。検査も、根拠の行があるかの確認も、archify がする。
+/// Turns the JSON into HTML with archify. archify does the checks too, including whether the cited lines exist.
 pub fn deliver(json: &Path, data: &Value, repo: Option<&Path>) -> Result<PathBuf, String> {
     let page = json.with_extension("html");
     if page.exists() && !std::fs::read(&page).is_ok_and(|b| String::from_utf8_lossy(&b).contains("archify-source-evidence-data")) {
@@ -79,7 +79,7 @@ pub fn deliver(json: &Path, data: &Value, repo: Option<&Path>) -> Result<PathBuf
     Ok(page)
 }
 
-/// JSON より後に archify が作った HTML があれば、作り直さない。
+/// If there is HTML archify made after the JSON, it isn't made again.
 pub fn fresh(json: &Path, page: &Path) -> bool {
     let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let made = std::fs::read(page).is_ok_and(|b| String::from_utf8_lossy(&b).contains("archify-source-evidence-data"));
@@ -90,7 +90,7 @@ pub fn quote(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// 移るだけのページ。open は file:// の # から後ろを落とすことがあるため。
+/// A page that only redirects. Because open may drop what follows # in a file:// URL.
 pub fn jump(page: &Path, mark: &str) -> String {
     let url = format!("file://{}{mark}", quote(&page.to_string_lossy())).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
     format!(r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={url}"><a href="{url}">{}</a>"#, tr!("開く", "Open"))

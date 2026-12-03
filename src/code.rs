@@ -1,4 +1,4 @@
-//! 根拠のコードを、その版のファイルから読む。手元の変更は見ない。
+//! Reads the cited code from the file at that revision. Local changes aren't looked at.
 
 use crate::text::{MUTE, Rgb, TEXT, clean, ja};
 use crate::tr;
@@ -69,7 +69,7 @@ fn mask(text: &str) -> String {
     }
 }
 
-/// 名前らしい語（`_` を含むか、途中に大文字がある）。英語のふつうの語は拾わない。
+/// Words that look like names (contain `_` or have a capital letter after the first). Ordinary English words aren't picked.
 pub fn names(text: &str) -> Vec<&str> {
     let mut out: Vec<&str> = vec![];
     for w in text
@@ -84,7 +84,7 @@ pub fn names(text: &str) -> Vec<&str> {
     out
 }
 
-/// その名前が出てくる行（その版で）。1 ファイル 2 行、全部で `max` 行まで。定義らしい行を先に。
+/// Lines where the name appears (at that revision). 2 lines per file, `max` lines in all. Lines that look like definitions first.
 pub fn refs(repo: &Path, rev: &str, name: &str, max: usize) -> Vec<String> {
     if rev.starts_with('-') || rev.is_empty() {
         return vec![];
@@ -107,7 +107,7 @@ pub fn refs(repo: &Path, rev: &str, name: &str, max: usize) -> Vec<String> {
     hits.into_iter().take(max).map(|h| h.0).collect()
 }
 
-/// その行と、前後の行。
+/// The line and the lines around it.
 pub fn around(lines: &[String], line: usize, n: usize) -> String {
     let (from, to) = (line.saturating_sub(n + 1), (line + n).min(lines.len()));
     lines.get(from..to).unwrap_or(&[]).iter().enumerate().map(|(i, l)| format!("{}: {l}\n", from + i + 1)).collect()
@@ -120,7 +120,7 @@ const WORDS: &[&str] = &[
     "False", "where", "move", "ref", "new", "package", "end", "unsafe", "defer", "go", "func", "override", "final", "init", "some", "any",
 ];
 
-/// だいたいの色分け：コメント、文字列、数、よくある語。言語は見ない。
+/// Rough coloring: comments, strings, numbers, common words. The language isn't looked at.
 pub fn colors(line: &str) -> Vec<(String, Rgb)> {
     let (string, number, word) = ((134, 220, 170), (251, 191, 120), (150, 170, 255));
     let mut out: Vec<(String, Rgb)> = vec![];
@@ -139,7 +139,7 @@ pub fn colors(line: &str) -> Vec<(String, Rgb)> {
             add(chars[i..].iter().collect(), MUTE);
             break;
         }
-        // ' は、Rust の lifetime かもしれないので、閉じているときだけ文字列とする
+        // ' may be a Rust lifetime, so it starts a string only when it is closed
         let close = || (i + 1..chars.len()).find(|&j| chars[j] == c && chars[j - 1] != '\\');
         if matches!(c, '"' | '`') || c == '\'' && close().is_some_and(|j| j - i <= 24) {
             let end = close().unwrap_or(chars.len() - 1);

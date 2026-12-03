@@ -1,4 +1,4 @@
-//! 図のつながりをたどる。
+//! Follows the diagram's connections.
 
 use crate::svg::Diagram;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -11,7 +11,7 @@ pub enum Way {
     Down,
 }
 
-/// たどれる箱と線。
+/// The boxes and lines that can be reached.
 pub fn reach(d: &Diagram, start: usize, way: Way) -> Lit {
     let (mut nodes, mut edges, mut todo) = (BTreeSet::from([start]), BTreeSet::new(), vec![start]);
     while let Some(at) = todo.pop() {
@@ -28,21 +28,21 @@ pub fn reach(d: &Diagram, start: usize, way: Way) -> Lit {
     (nodes, edges)
 }
 
-/// 直接つながる箱と線。
+/// The boxes and lines directly connected.
 pub fn near(d: &Diagram, at: usize) -> Lit {
     let edges: BTreeSet<usize> = d.edges.iter().enumerate().filter(|(_, e)| e.from == at || e.to == at).map(|(n, _)| n).collect();
     let nodes = edges.iter().flat_map(|&n| [d.edges[n].from, d.edges[n].to]).chain([at]).collect();
     (nodes, edges)
 }
 
-/// 間の線だけ。
+/// Only the lines between them.
 pub fn among(d: &Diagram, nodes: &[usize]) -> Lit {
     let nodes: BTreeSet<usize> = nodes.iter().copied().collect();
     let edges = d.edges.iter().enumerate().filter(|(_, e)| nodes.contains(&e.from) && nodes.contains(&e.to)).map(|(n, _)| n).collect();
     (nodes, edges)
 }
 
-/// いちばん短い道の、箱と線（順に）。
+/// The boxes and lines of the shortest path (in order).
 pub fn route(d: &Diagram, a: usize, b: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut came: HashMap<usize, Option<(usize, usize)>> = HashMap::from([(a, None)]);
     let mut todo = VecDeque::from([a]);
@@ -65,7 +65,7 @@ pub fn route(d: &Diagram, a: usize, b: usize) -> Option<(Vec<usize>, Vec<usize>)
     Some((nodes, edges))
 }
 
-/// その向きにある、いちばん近い箱。
+/// The nearest box in that direction.
 pub fn toward(d: &Diagram, at: usize, dx: f64, dy: f64) -> usize {
     let mid = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
     let (x, y) = mid(d.nodes[at].rect);

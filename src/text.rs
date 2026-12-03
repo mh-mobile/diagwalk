@@ -1,8 +1,8 @@
-//! 文字の幅、色、AI が書いた文字列の手入れ。画面の言葉（日本語か英語か）。
+//! Character widths, colors, cleaning up strings an AI wrote. The screen's language (Japanese or English).
 
 use unicode_width::UnicodeWidthChar;
 
-/// 日本語なら前、ほかは後ろ。`tr!("日本語", "English")`
+/// The first in Japanese, the second otherwise. `tr!("日本語", "English")`
 #[macro_export]
 macro_rules! tr {
     ($ja:expr, $en:expr) => {
@@ -29,7 +29,7 @@ fn system_locale() -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// 画面を日本語で出すか。調べるのは一度だけ。
+/// Whether the screen is in Japanese. Checked only once.
 #[cfg(not(test))]
 pub fn ja() -> bool {
     static JA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -39,7 +39,7 @@ pub fn ja() -> bool {
     })
 }
 
-/// テストは、端末の設定によらず日本語で。
+/// Tests are in Japanese, whatever the terminal's settings.
 #[cfg(test)]
 pub fn ja() -> bool {
     true
@@ -53,7 +53,7 @@ pub const TEXT: Rgb = (236, 242, 250);
 pub const MUTE: Rgb = (135, 150, 175);
 pub const MARK: Rgb = (251, 191, 36);
 
-/// archify の箱の色。
+/// archify's box colors.
 pub fn hue(kind: &str) -> Rgb {
     match kind {
         "frontend" => (34, 211, 238),
@@ -66,13 +66,13 @@ pub fn hue(kind: &str) -> Rgb {
     }
 }
 
-/// a から b へ、t（0〜1）だけ寄せた色。
+/// The color moved from a toward b by t (0 to 1).
 pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
     let f = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round().clamp(0.0, 255.0) as u8;
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
 }
 
-/// 端末を動かす文字（ESC など）と、見えない文字を落とす。図も答えも、信用できない文字列として扱う。
+/// Drops characters that drive the terminal (ESC and the like) and invisible ones. Diagrams and answers alike are treated as untrusted strings.
 pub fn clean(s: &str) -> String {
     s.chars()
         .filter(|&c| {
@@ -83,7 +83,7 @@ pub fn clean(s: &str) -> String {
         .collect()
 }
 
-/// 1 行にまとめる。
+/// Puts it on one line.
 pub fn flat(s: &str) -> String {
     clean(&s.replace(['\n', '\t', '\r'], " ")).split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -96,7 +96,7 @@ pub fn width(s: &str) -> usize {
     s.chars().map(wide).sum()
 }
 
-/// room 桁に入るところまで。
+/// As much as fits in room columns.
 pub fn cut(s: &str, room: usize) -> String {
     let mut used = 0;
     s.chars()
@@ -107,19 +107,19 @@ pub fn cut(s: &str, room: usize) -> String {
         .collect()
 }
 
-/// 入りきらないときは、切れたことが分かるように「…」を付ける。
+/// When it doesn't fit, adds "…" so the cut shows.
 pub fn trim(s: &str, room: usize) -> String {
     if width(s) <= room {
         s.into()
     } else if room < 2 {
-        // 1 字だけ残すと別の言葉に読める（「denied」が「d」）。あることだけ示す
+        // A single letter left would read as another word ("denied" as "d"). Only show that something is there
         "…"[..room * "…".len()].into()
     } else {
         cut(s, room - 1) + "…"
     }
 }
 
-/// 折り返す。行頭に「、」などを置かず、英単語の途中では切らない。
+/// Wraps. A line doesn't start with punctuation such as a Japanese comma, and English words aren't split.
 pub fn wrap(s: &str, room: usize) -> Vec<String> {
     const NOT_FIRST: &str = "、。，．）」』】！？…ー)]},.";
     let room = room.max(4);
@@ -161,8 +161,8 @@ mod tests {
         let no = || None;
         assert!(japanese(None, None, Some("ja_JP.UTF-8"), no));
         assert!(japanese(Some("ja_JP.UTF-8"), None, Some("en_US.UTF-8"), no));
-        assert!(!japanese(Some("en_US.UTF-8"), None, Some("ja_JP.UTF-8"), no), "LC_ALL が先");
-        assert!(japanese(Some(""), Some(""), Some("ja_JP.UTF-8"), no), "空は飛ばす");
+        assert!(!japanese(Some("en_US.UTF-8"), None, Some("ja_JP.UTF-8"), no), "LC_ALL comes first");
+        assert!(japanese(Some(""), Some(""), Some("ja_JP.UTF-8"), no), "empty ones are skipped");
         assert!(!japanese(None, Some("C"), Some("ja_JP.UTF-8"), no));
         for other in ["C", "POSIX", "en_US.UTF-8"] {
             assert!(!japanese(None, None, Some(other), no), "{other}");
@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(wrap("aaa bbb ccc", 8), ["aaa bbb", "ccc"]);
         assert_eq!(wrap("Refund handling", 14), ["Refund", "handling"]);
         assert_eq!(wrap("a reconciliation", 14), ["a", "reconciliation"]);
-        // 全部が入らない長い単語でも止まらない
+        // A long word that can never fit doesn't stop it either
         assert!(wrap(&"x".repeat(100), 8).iter().all(|l| width(l) <= 8));
     }
 }
