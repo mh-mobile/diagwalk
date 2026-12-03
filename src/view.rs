@@ -1003,12 +1003,12 @@ impl View {
             Place::Node(n) => {
                 let b = &self.d.nodes[n];
                 let (id, label) = (one(&b.id), one(&b.label));
-                (if ja() { format!("箱 {id}「{label}」") } else { format!("box {id} \"{label}\"") }, Some(format!("box \"{}\"", b.id)).filter(|_| plain(&b.id)))
+                (if ja() { format!("箱 {id}「{label}」") } else { format!("box {id} \"{label}\"") }, plain(&b.id).then(|| format!("box \"{}\"", b.id)))
             }
             Place::Edge(n) => {
                 let key = &self.d.edges[n].key;
                 let (k, name) = (one(key), one(&talk::name(&self.d, place)));
-                (if ja() { format!("線 {k}（{name}）") } else { format!("line {k} ({name})") }, Some(format!("line \"{key}\"")).filter(|_| plain(key)))
+                (if ja() { format!("線 {k}（{name}）") } else { format!("line {k} ({name})") }, plain(key).then(|| format!("line \"{key}\"")))
             }
         };
         let window = format!("window \"{}\"", std::process::id());

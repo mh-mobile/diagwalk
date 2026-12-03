@@ -741,7 +741,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             add(&mut rows, &format!("{what}{}", ".".repeat((v.beat * 2.0) as usize % 4)), Look::Dim, None);
         }
         for (i, s) in t.sentences().iter().enumerate() {
-            add(&mut rows, s, Look::Plain, Some((n, i + 1)).filter(|_| i < v.picks(n)));
+            add(&mut rows, s, Look::Plain, (i < v.picks(n)).then_some((n, i + 1)));
         }
     }
     let m = v.mentioned();
