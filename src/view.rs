@@ -786,7 +786,7 @@ impl View {
         let (from, place, code) = self.asked_at();
         let id = chat::id();
         let text = self.message(&q, &id, place, from, code.as_deref());
-        let n = self.added(Talk { chat: true, pending: Some(id), ..Talk::new(place, from, code, q) });
+        let n = self.added(Talk { chat: true, sent: Some(id), ..Talk::new(place, from, code, q) });
         self.sends.push((n, chat::send(route, text)));
         self.say = tr!("隣の会話に送った。答えは、ここにも付く", "Sent to the conversation. The answer will show here too").into();
     }

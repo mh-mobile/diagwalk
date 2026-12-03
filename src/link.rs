@@ -185,15 +185,15 @@ fn target(v: &View, args: &Value) -> Result<Target, String> {
 }
 
 /// 会話の答えを、場所に付けて残す。? で聞いた問答と同じ形で、会話から来た印を付ける。
-/// 画面から会話へ送って待っている問いがあれば（id か、同じ場所の同じ問い）、それに入れる。
+/// 画面から会話へ送った問いがあれば（id か、待っている同じ場所の同じ問い）、それに入れる。同じ id で二度来たら、置き換える。
 fn keep(v: &mut View, args: &Value) -> Value {
     let (q, a) = (flat(args["question"].as_str().unwrap_or("")), clean(args["answer"].as_str().unwrap_or("")).replace('`', "").trim().to_string());
     if q.is_empty() || a.is_empty() {
         return no("Both question and answer are needed.");
     }
-    let waiting = |t: &Talk| !t.gone && !t.done && t.pending.is_some();
+    let waiting = |t: &Talk| !t.gone && !t.done && t.sent.is_some();
     let id = args["id"].as_str().filter(|s| !s.is_empty());
-    let n = match v.talk.iter().position(|t| waiting(t) && t.pending.as_deref() == id) {
+    let n = match v.talk.iter().position(|t| !t.gone && t.sent.is_some() && t.sent.as_deref() == id) {
         // id で分かれば、場所は送ったときの所（box や line が違っていても）
         Some(n) => n,
         None => {
@@ -211,7 +211,7 @@ fn keep(v: &mut View, args: &Value) -> Value {
         }
     };
     let t = &mut v.talk[n];
-    (t.a, t.done, t.pending) = (a, true, None);
+    (t.a, t.done) = (a, true);
     let place = t.place;
     v.latest = Some(n);
     let name = talk::name(&v.d, place);
@@ -313,7 +313,7 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
                 out += &format!("{pad}(about \"{quote}\")\n");
             }
             let tag = if t.chat { " (from the conversation)" } else if t.deep { " (deep: read the code)" } else { "" };
-            let a = match (&t.pending, t.done) {
+            let a = match (&t.sent, t.done) {
                 (_, true) => t.a.replace('\n', " "),
                 (Some(id), false) => format!("(sent to this conversation as {MARK} {id}; waiting for your answer)"),
                 (None, false) => "(waiting for the answer)".into(),
@@ -521,7 +521,7 @@ pub mod tests {
         assert!(views[0].typing.is_none() && views[0].say.contains("隣の会話に送った"), "{}", views[0].say);
         let ask = told(&relay);
         let text = ask.req["text"].as_str().unwrap().to_string();
-        let id = views[0].talk[0].pending.clone().unwrap();
+        let id = views[0].talk[0].sent.clone().unwrap();
         for part in [format!("[diagwalk] {id}\n"), "box \"b\"、id".into(), format!("id \"{id}\"、session \"s1\""), "SendMessage では返さない".into(), "日本語で答える".into(), "場所：箱 b「B」".into(), "質問：なぜ？".into()] {
             assert!(text.contains(&part), "{part}\n{text}");
         }
@@ -540,7 +540,11 @@ pub mod tests {
         assert!(ok && said.contains("Attached to box b"), "{said}");
         let t = &views[0].talk;
         assert_eq!(t.len(), 1);
-        assert_eq!((t[0].q.as_str(), t[0].a.as_str(), t[0].done, t[0].pending.is_none()), ("なぜ？", "B が待つから。", true, true));
+        assert_eq!((t[0].q.as_str(), t[0].a.as_str(), t[0].done), ("なぜ？", "B が待つから。", true));
+        // 同じ id でもう一度来たら（やり直しなど）、重ねずに置き換える
+        assert!(call(&mut views, "answer", json!({"question": "なぜ？", "answer": "B が待つから。直した。", "id": id})).0);
+        assert_eq!((views[0].talk.len(), views[0].talk[0].a.as_str()), (1, "B が待つから。直した。"));
+        views[0].talk[0].a = "B が待つから。".into();
         // id がなくても、同じ場所の同じ問いなら入れる。どちらでもなければ、新しく付ける
         press(&mut views[0], "?\t\tどこ？\n");
         told(&relay).reply.send(json!({"ok": true})).unwrap();

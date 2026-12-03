@@ -690,7 +690,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
         if t.chat {
             add(&mut rows, tr!("会話から", "from the conversation"), Look::Dim, None);
         }
-        if !t.done && t.pending.is_some() {
+        if !t.done && t.sent.is_some() {
             add(&mut rows, &format!("{}{}", tr!("会話で答えを待っている", "Waiting for the conversation"), ".".repeat((v.clock * 2.0) as usize % 4)), Look::Dim, None);
         } else if t.a.is_empty() && !t.done {
             let what = if t.reading.is_empty() { tr!("考えています", "Thinking").into() } else { format!("{}{}", tr!("読んでいます：", "Reading: "), v.repo.as_ref().map_or(t.reading.clone(), |r| t.reading.replace(&format!("{}/", r.display()), ""))) };
@@ -1112,7 +1112,7 @@ mod tests {
         let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
         assert!(s.contains("会なに") && s.contains("enter隣の会話に送る"), "{s}");
         v.typing = None;
-        v.talk.push(Talk { chat: true, pending: Some("1".into()), ..Talk::new(Place::Whole, None, None, "待つ問".into()) });
+        v.talk.push(Talk { chat: true, sent: Some("1".into()), ..Talk::new(Place::Whole, None, None, "待つ問".into()) });
         let s = text(&screen(&mut v, 120, 36)).replace(' ', "");
         for part in ["?待つ問", "会話から", "会話で答えを待っている"] {
             assert!(s.contains(part), "{part}\n{s}");
