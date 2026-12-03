@@ -524,11 +524,7 @@ fn watch(fd: i32, wait: Duration) {
 /// The terminal is left as it was put back (the screen is ended by `start`, after saving).
 fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     // Not ratatui::init: its panic hook reports a failed restore with eprintln!, which panics again (abort) once the pane is closed
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore();
-        hook(info);
-    }));
+    catch_panic();
     catch_stop();
     LOOP.store(true, Ordering::Relaxed);
     watch(0, Duration::from_secs(10));
@@ -548,6 +544,17 @@ fn enter() -> std::io::Result<()> {
 }
 
 /// Puts the terminal back as far as it can. Nothing is said when it can't: the terminal may be gone (closed pane).
+/// A panic in any thread (the one making a prompt, say) puts the terminal back and quits like q, saving: else the
+/// screen would go on drawing over a terminal put back. The message shows after it.
+fn catch_panic() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        STOP.store(true, Ordering::Relaxed);
+        restore();
+        hook(info);
+    }));
+}
+
 fn restore() {
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, terminal::LeaveAlternateScreen, cursor::Show);
     let _ = terminal::disable_raw_mode();
@@ -1076,6 +1083,17 @@ mod tests {
         // SAFETY: openpty fills in two new fds, owned below
         assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
         unsafe { (std::os::fd::OwnedFd::from_raw_fd(m), std::os::fd::OwnedFd::from_raw_fd(s)) }
+    }
+
+    #[test]
+    fn a_panic_in_another_thread_quits_like_q() {
+        if let Some(out) = alone("tests::a_panic_in_another_thread_quits_like_q") {
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        catch_panic();
+        assert!(std::thread::spawn(|| panic!("making a prompt")).join().is_err());
+        assert!(STOP.load(Ordering::Relaxed));
     }
 
     #[test]
