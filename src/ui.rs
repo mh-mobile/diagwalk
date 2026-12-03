@@ -187,6 +187,12 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
             k.1 = tr!("元の所へ", "go back");
         }
     }
+    // Before that (and before letting go of the pick), esc puts out the boxes a lit up
+    if v.named().is_some() && finish.is_none() && v.typing.is_none() && v.code.is_none() {
+        for k in list.iter_mut().filter(|k| k.0 == "esc") {
+            k.1 = tr!("戻す", "undo");
+        }
+    }
     // tab is the next diagram only when there are others (while typing, it is how to ask)
     let foot = keys(&list, titles.len() > 1 || v.typing.is_some(), all.width);
     let body = Rect { x: 0, y: 1, width: all.width, height: all.height - 1 - foot.len() as u16 };
@@ -1245,6 +1251,13 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
         let keys = footer(&buf);
         assert!(!keys.contains("これで終わる") && !keys.contains("エディタ") && keys.contains("まとめずに終わる"), "{keys}");
+        // A sentence picked and the boxes its answer names lit: esc puts them out first
+        let mut v = view();
+        v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
+        press(&mut v, "]t");
+        assert!(footer(&one(&mut v)).contains("esc図へ戻る"));
+        press(&mut v, "a");
+        assert!(footer(&one(&mut v)).contains("esc戻す"));
     }
 
     #[test]
