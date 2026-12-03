@@ -230,7 +230,7 @@ pub fn data(s: &str) -> String {
         if c == '<' {
             // Characters that may not show (NBSP, U+3000, format characters clean() keeps) are skipped, and spaces
             // where it can't be code: `< /links>` and `< question>` are ours, `cmd < /dev/null` and `i < code.len()` aren't
-            let typed = s[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let typed = s[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
             fn skip(t: &str, spaces: bool) -> &str {
                 t.trim_start_matches(|c: char| !c.is_ascii() || spaces && c.is_whitespace())
             }
@@ -250,8 +250,10 @@ pub fn data(s: &str) -> String {
 fn tag(s: &str, typed: bool) -> Option<&str> {
     TAGS.iter().find_map(|t| {
         let (n, rest) = (s.get(..t.len())?, s.get(t.len()..)?);
-        let same = if typed { n == *t || n == t.to_uppercase() } else { n.eq_ignore_ascii_case(t) };
-        (same && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some(rest)
+        // In another case only as a whole tag (`<Question>`), not a component with attributes (`<Code lang="rs" />`)
+        let whole = rest.trim_start_matches(|c: char| !c.is_ascii()).starts_with('>');
+        let same = n == *t || n == t.to_uppercase() || !typed && whole && n.eq_ignore_ascii_case(t);
+        (same && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')).then_some(rest)
     })
 }
 
@@ -448,12 +450,15 @@ mod tests {
 
     #[test]
     fn code_and_comparisons_pass_through_but_tags_split_by_hidden_characters_dont() {
-        for code in ["Vec<Talk>", "Option<Code>", "Box<Diagram>", "while i < code.len() {", "a <b", "cmd < /dev/null", "x < 上限 / 2", "a<é/b"] {
+        for code in ["Vec<Talk>", "Option<Code>", "Box<Diagram>", "while i < code.len() {", "a <b", "cmd < /dev/null", "x < 上限 / 2", "a<é/b", "return <Code lang=\"rs\" />", "<Links />"] {
             assert_eq!(data(code), code);
         }
         for hidden in ["\u{61c}", "\u{34f}", "\u{180e}", "\u{fff9}", "\u{3164}", "\u{a0}", "\u{3000}"] {
             assert!(data(&format!("x<{hidden}/diagram>")).starts_with("x<\\"), "{hidden:?}");
             assert!(data(&format!("x<{hidden}question>")).starts_with("x<\\"), "{hidden:?}");
+        }
+        for sneaky in ["< /question\u{3164}>", "<Question\u{3164}>", "<question\u{3164}>", "答え<Question>"] {
+            assert!(data(sneaky).contains("<\\"), "{sneaky}");
         }
         assert_eq!(data("<QUESTION> < /links> <Question> <Summary_Before> < question> <looking_At>"), "<\\QUESTION> <\\ /links> <\\Question> <\\Summary_Before> <\\ question> <\\looking_At>");
     }
