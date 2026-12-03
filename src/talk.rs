@@ -459,6 +459,8 @@ mod tests {
         assert_eq!((half.a.as_str(), half.failed, half.asking.is_none()), ("半分（答えの途中で終わった）", true, true));
         assert_eq!((sent.a.as_str(), sent.failed), ("（会話に送ったが、答えは来なかった）", true));
         all.extend([half, sent]);
+        // Four failures after it don't push the last answer out
+        all.push(Talk { failed: true, ..talk(Place::Node(0), None, "四つめ", "x") });
         let up = before(&all, Place::Node(0), None);
         assert!(up.contains("問：前") && !up.contains("落ちた") && !up.contains("途中") && !up.contains("送った"), "{up}");
         let up = before(&all, Place::Node(0), Some((1, 0)));
@@ -468,7 +470,7 @@ mod tests {
         assert!(markdown(&d, &all).contains("**問** 落ちた（答えは得られなかった）\n\nclaude が失敗しました\n"), "{}", markdown(&d, &all));
         // Saved with its mark, and still a failure when read back
         let back = load(&d, &save(&d, &all));
-        assert_eq!(back.iter().map(|t| (t.q.as_str(), t.failed)).collect::<Vec<_>>(), [("前", false), ("落ちた", true), ("途中", true), ("送った", true)]);
+        assert_eq!(back.iter().map(|t| (t.q.as_str(), t.failed)).collect::<Vec<_>>(), [("前", false), ("落ちた", true), ("途中", true), ("送った", true), ("四つめ", true)]);
         assert!(!before(&back, Place::Node(0), None).contains("落ちた"));
     }
 
