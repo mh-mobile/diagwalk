@@ -33,7 +33,7 @@ pub fn report(home: &Path, agents: (&Path, &Path), exe: &Path, archify: Result<(
         (v, _) => say("NO", if ja() { format!("archify には Node.js 18 以上が要る（{}）", v.as_deref().unwrap_or("入っていない")) } else { format!("archify needs Node.js 18 or later ({})", v.as_deref().unwrap_or("not installed")) }, None),
     }
     let skill = skill(exe);
-    let exe = exe.display();
+    let exe = shell(exe);
     for (name, program, skills, add) in [
         ("Claude Code", "claude", agents.0.join("skills"), format!("claude mcp add --scope user diagwalk -- {exe} mcp")),
         ("Codex", "codex", home.join(".agents/skills"), format!("codex mcp add diagwalk -- {exe} mcp")),
@@ -50,7 +50,9 @@ pub fn report(home: &Path, agents: (&Path, &Path), exe: &Path, archify: Result<(
             (Some(to), Some(s)) if s.canonicalize().is_ok_and(|s| s != to) => say("!!", if ja() { format!("{name} のスキル：{} は別の diagwalk（{}）を指している", link.display(), to.display()) } else { format!("{name} skill: {} is another diagwalk ({})", link.display(), to.display()) }, None),
             (Some(to), _) => say("ok", format!("{}{}{} → {}", name, tr!(" のスキル：", " skill: "), link.display(), to.display()), None),
             (None, _) => {
-                let fix = skill.as_ref().map(|s| format!("ln -s {} {}", s.display(), link.display()));
+                // The folder may not be there yet (an agent that never had a skill)
+                let folder = if skills.is_dir() { String::new() } else { format!("mkdir -p {} && ", shell(&skills)) };
+                let fix = skill.as_ref().map(|s| format!("{folder}ln -s {} {}", shell(s), shell(&link)));
                 say("NO", if ja() { format!("{name} のスキル：{} がない（/diagwalk が使えない）", link.display()) } else { format!("{name} skill: no {} (no /diagwalk)", link.display()) }, fix);
             }
         }
@@ -88,6 +90,12 @@ fn codex_mcp(codex: &Path) -> Option<String> {
     Some(value.trim_matches(|c| c == '"' || c == '\'').to_string())
 }
 
+/// A path as it can be pasted into a shell: quoted when it has anything but plain characters.
+fn shell(p: &Path) -> String {
+    let s = p.display().to_string();
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@:,=".contains(c)) { s } else { format!("'{}'", s.replace('\'', "'\\''")) }
+}
+
 /// `<program> --version`, first line. None when it can't be run.
 pub fn version(program: &str) -> Option<String> {
     let out = std::process::Command::new(program).arg("--version").output().ok().filter(|o| o.status.success())?;
@@ -97,6 +105,15 @@ pub fn version(program: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_in_a_fix_can_be_pasted_into_a_shell() {
+        for p in ["/opt/homebrew/bin/diagwalk", "/Users/a b/Application Support/x", "/tmp/it's $HOME `x` ~"] {
+            let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {}", shell(Path::new(p)))).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), p);
+        }
+        assert_eq!(shell(Path::new("/opt/homebrew/bin/diagwalk")), "/opt/homebrew/bin/diagwalk", "plain ones stay as they are");
+    }
 
     #[test]
     fn what_is_missing_comes_with_the_line_that_fixes_it() {
@@ -123,7 +140,7 @@ mod tests {
             "ok  Claude Code 2.1.400 (Claude Code)（試した版は 2.1.335）\n".into(),
             format!("ok  Claude Code のスキル：{} → {}\n", home.join(".claude/skills/diagwalk").display(), app.canonicalize().unwrap().display()),
             format!("ok  Claude Code の MCP：{}\n", exe.display()),
-            format!("NO  Codex のスキル：{} がない（/diagwalk が使えない）\n    直す：ln -s {} {}\n", agents.display(), app.display(), agents.display()),
+            format!("NO  Codex のスキル：{} がない（/diagwalk が使えない）\n    直す：mkdir -p {} && ln -s {} {}\n", agents.display(), home.join(".agents/skills").display(), app.display(), agents.display()),
             format!("NO  Codex の MCP：登録していない（エージェントが画面を見られない）\n    直す：codex mcp add diagwalk -- {} mcp\n", exe.display()),
         ] {
             assert!(s.contains(&part), "{part}\n{s}");

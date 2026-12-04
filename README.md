@@ -55,30 +55,27 @@ With Homebrew (macOS or Linux; builds from source):
 
 ```sh
 brew install mh-mobile/tap/diagwalk
-
-# archify, if you don't have it
-npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
-
-ln -s "$(brew --prefix)/opt/diagwalk/share/diagwalk" ~/.claude/skills/diagwalk   # Claude Code
-ln -s "$(brew --prefix)/opt/diagwalk/share/diagwalk" ~/.agents/skills/diagwalk   # Codex
+diagwalk doctor
 ```
-
-In the commands below, use `$(brew --prefix)/opt/diagwalk/share/diagwalk` for
-`~/diagwalk`, and `$(brew --prefix)/bin/diagwalk` for `~/diagwalk/target/release/diagwalk`.
 
 Or from a clone (needs [rustup](https://rustup.rs)):
 
 ```sh
 git clone https://github.com/mh-mobile/diagwalk.git ~/diagwalk
-
-# archify, if you don't have it
-npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
-
-# Claude Code
-ln -s ~/diagwalk ~/.claude/skills/diagwalk
-# Codex (and other agents that read ~/.agents/skills)
-ln -s ~/diagwalk ~/.agents/skills/diagwalk
+~/diagwalk/run doctor   # builds it first the first time (about a minute)
 ```
+
+`doctor` only checks what diagwalk needs; it changes nothing. When one of these is
+missing, it prints the line that fixes it, with the paths of this install:
+
+- archify (`npx -y skills@latest add …`)
+- the skill links for Claude Code and Codex (`ln -s …`)
+- the MCP registrations that let the agent see your screen (`claude mcp add …`,
+  `codex mcp add …`; see [below](#let-the-agent-see-your-screen-mcp))
+
+Run those lines, then `doctor` again. Agents that aren't installed are skipped.
+With Homebrew, read `~/diagwalk/run` below as `diagwalk`, and
+`~/diagwalk/target/release/diagwalk` as `$(brew --prefix)/bin/diagwalk`.
 
 Then, in a new agent session, type `/diagwalk` with a topic, for example
 `/diagwalk how a request reaches the database`. In Codex, mention the skill as
@@ -104,9 +101,6 @@ not `run` (Codex waits only 10 seconds for an MCP server to start):
 claude mcp add --scope user diagwalk -- ~/diagwalk/target/release/diagwalk mcp   # Claude Code
 codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                  # Codex
 ```
-
-To check the setup, run `~/diagwalk/run doctor`. It lists archify, Node.js, the skill links
-and the MCP registrations, with the line that fixes what is missing. It changes nothing.
 
 - **`look`:** what you are looking at now: the selected box or line, the mode,
   highlighted boxes, the code on screen, the question you are typing, and the Q&A
