@@ -35,7 +35,8 @@ archify diagram, and opens it beside your conversation.
 - **Fix it while open.** When the diagram's file changes, the open window reads it
   again. Questions stay on the places still in the diagram.
 - **Switch to the browser.** `H` opens the same state in archify's HTML viewer.
-- **Wrap up.** `Q` drafts notes from your questions and answers.
+- **Wrap up.** `Q` drafts notes from your questions and answers, and tells the
+  conversation beside where they are when its relay is open.
 
 Keys are always shown at the bottom of the screen; `h` lists the rest, and `esc`
 undoes any of them.
@@ -162,7 +163,8 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
 - **MCP (`look`, `diagram`), if you register it:** the agent gets what is on your
   screen: the diagram, the selected place, the code lines visible in the code view,
   what you are typing, and the Q&A there. It goes to the agent's model provider like
-  the rest of the conversation. So do questions you send to the conversation (`@`).
+  the rest of the conversation. So do questions you send to the conversation (`@`),
+  and where the notes are when you finish with `Q`.
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
 `git grep` hits. In the hits that are sent, the value is replaced with `***` where a

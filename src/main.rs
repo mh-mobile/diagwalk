@@ -403,8 +403,30 @@ fn start() -> Result<(), String> {
     if let Some(path) = wrote {
         let what = if draft.is_some() { tr!("まとめを書きました", "Wrote the summary") } else { tr!("聞いたことを書きました", "Wrote what you asked") };
         let _ = writeln!(stdout(), "{what}{}{}", tr!("：", ": "), path.display());
+        if draft.is_some()
+            && let Some(said) = tell_done(&views, &path)
+        {
+            let _ = writeln!(stdout(), "{said}");
+        }
     }
     if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+}
+
+/// After Q, tells the conversation beside where the summary is, when its relay is open (Claude Code: while it runs;
+/// Codex: once its agent has called a diagwalk tool). What to say about it, or None when there is no relay.
+fn tell_done(views: &[View], notes: &Path) -> Option<String> {
+    let (sock, session) = views.iter().find_map(|v| {
+        let session = v.conversation.clone()?;
+        Some((chat::find(&v.relays, &session)?, session))
+    })?;
+    let sent = chat::send(sock, session, view::finished(ja(), &chat::id(), notes)).recv();
+    Some(match sent {
+        Ok(chat::Sent::Yes) => tr!("会話に、まとめの場所を知らせた", "Told the conversation where the summary is").into(),
+        Ok(chat::Sent::No(why) | chat::Sent::Maybe(why)) => {
+            if ja() { format!("会話に知らせられなかったかもしれない（{why}）。会話で「終わった」と伝えてください") } else { format!("The conversation may not have been told ({why}). Say you're done there") }
+        }
+        Err(_) => return None,
+    })
 }
 
 /// --print: the diagrams as text. Err (so the exit status says so) when some couldn't be opened.
@@ -1106,6 +1128,28 @@ mod tests {
         print(&[v], 80.0, &mut out, false).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.ends_with("根拠の行：\n  B  a.rs:1  }\n  B  a.rs:7  （その行はない）\n"), "{s}");
+    }
+
+    #[test]
+    fn finishing_tells_the_open_conversation_where_the_summary_is_and_nothing_else() {
+        use std::io::{BufRead, BufReader};
+        let dir = link::tests::tmp("done");
+        let notes = dir.join("a.notes.md");
+        let mut v = view::tests::view();
+        (v.relays, v.conversation) = (dir.join("relay"), Some("s1".into()));
+        // No relay (Codex before its agent called diagwalk, or no conversation): nothing is sent or said
+        assert_eq!(tell_done(std::slice::from_ref(&v), &notes), None);
+        let inbox = std::os::unix::net::UnixListener::bind(dir.join("inbox.sock")).unwrap();
+        let got = std::thread::spawn(move || BufReader::new(inbox.accept().unwrap().0).lines().map_while(Result::ok).collect::<Vec<_>>());
+        let relay = chat::relay(&dir, "s1".into(), chat::To::Inbox(dir.join("inbox.sock"), None)).unwrap();
+        // Another conversation's window doesn't tell this one
+        let mut other = view::tests::view();
+        (other.relays, other.conversation) = (dir.join("relay"), Some("s2".into()));
+        assert_eq!(tell_done(&[other, v], &notes).as_deref(), Some("会話に、まとめの場所を知らせた"));
+        let sent = got.join().unwrap().join("\n");
+        assert!(sent.contains("[diagwalk]") && sent.contains("Q を押して読み終え") && sent.contains("a.notes.md") && sent.contains(r#""session_id":"s1""#), "{sent}");
+        drop(relay);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
