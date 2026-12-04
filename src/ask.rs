@@ -91,7 +91,7 @@ pub fn homes(var: &dyn Fn(&str) -> Option<String>) -> (PathBuf, PathBuf) {
     (claude, codex)
 }
 
-fn on_path(program: &str) -> bool {
+pub fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 

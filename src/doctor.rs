@@ -56,7 +56,8 @@ pub fn report(home: &Path, agents: (&Path, &Path), exe: &Path, archify: Result<(
         }
         let command = if program == "claude" { claude_mcp(home, agents.0) } else { codex_mcp(agents.1) };
         match command {
-            Some(c) if Path::new(&c).is_file() => say("ok", format!("{name}{}{c}", tr!(" の MCP：", " MCP: ")), None),
+            // A bare name is looked for on PATH, as the agent would
+            Some(c) if Path::new(&c).is_file() || crate::ask::on_path(&c) => say("ok", format!("{name}{}{c}", tr!(" の MCP：", " MCP: ")), None),
             Some(c) => say("NO", if ja() { format!("{name} の MCP：登録してある {c} がない") } else { format!("{name} MCP: {c}, registered, isn't there") }, Some(format!("{program} mcp remove{} diagwalk && {add}", if program == "claude" { " --scope user" } else { "" }))),
             None => say("NO", if ja() { format!("{name} の MCP：登録していない（エージェントが画面を見られない）") } else { format!("{name} MCP: not registered (the agent can't see the screen)") }, Some(add)),
         }
@@ -136,6 +137,11 @@ mod tests {
         let new = |p: &str| (p != "claude").then(|| if p == "node" { "v22.1.0".to_string() } else { "codex-cli 0.167.0".to_string() });
         let (s, ok) = report(&home, (&home.join(".claude"), &home.join(".codex")), &exe, Ok(("/a/archify.mjs".into(), Some("3.3.4".into()))), &new);
         assert!(ok && s.contains(&format!("ok  Codex の MCP：{}\n", exe.display())) && s.contains("ok  archify 3.3.4（試した版は 3.3.4）：/a/archify.mjs\n") && s.contains("--  Claude Code：入っていない（見ない）\n"), "{s}");
+        // A bare name is found on PATH; one that isn't there is missing
+        std::fs::write(home.join(".codex/config.toml"), "[mcp_servers.diagwalk]\ncommand = \"sh\"\n").unwrap();
+        assert!(report(&home, (&home.join(".claude"), &home.join(".codex")), &exe, Ok(("/a".into(), None)), &new).0.contains("ok  Codex の MCP：sh\n"));
+        std::fs::write(home.join(".codex/config.toml"), "[mcp_servers.diagwalk]\ncommand = \"no-such-diagwalk\"\n").unwrap();
+        assert!(report(&home, (&home.join(".claude"), &home.join(".codex")), &exe, Ok(("/a".into(), None)), &new).0.contains("NO  Codex の MCP：登録してある no-such-diagwalk がない"));
         // A command in the next table isn't diagwalk's
         std::fs::write(home.join(".codex/config.toml"), format!("[mcp_servers.diagwalk]\nargs = []\n[mcp_servers.other]\ncommand = \"{}\"\n", exe.display())).unwrap();
         assert!(report(&home, (&home.join(".claude"), &home.join(".codex")), &exe, Ok(("/a".into(), None)), &new).0.contains("NO  Codex の MCP：登録していない"));
