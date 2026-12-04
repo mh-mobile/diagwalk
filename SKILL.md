@@ -47,6 +47,7 @@ archify の `SKILL.md` を読み、その手順と形式で書く（種類の選
 - シーケンス図の区切り（`segments`）は、前の区切りの `to` と次の `from` の間を 30 以上空ける。archify は区切りの名前を枠のすぐ上に置くので、詰めると名前が前の枠の底にかかり、どちらの枠の名前か分からなくなる。
 - シーケンス図の `activations`（ライフラインの上の帯。処理中の間を表す）は、一般的な描き方（PlantUML の autoactivate と同じ）にする。呼ばれて返事を返す参加者には、外の相手も含めて必ず付ける。`from` は呼ばれた矢印の y、`to` はその呼び出しへの返事の y。途中で別の相手を呼んでも、返事が戻るまで帯は続ける。返事を返したら閉じ、次に呼ばれたら新しく始める（区切りをまたいで 1 本につなげない。つなげると、ずっと処理中だったように読める）。最初に呼ぶ側（人や、図の外から始めるもの）と、返事のない知らせを受けるだけの相手には付けない。
 - `meta.views` に見どころを 1〜4 個書く（`v` で切り替わる。`focus` に箱の id、`note` に読みどころ 1 文）。
+- 題材が PR や差分なら、前と後を分けずに 1 枚に描く（archify の `references/pr-review.md` の 2〜3 節に従う）。足した、変えた、消した箱や線に `change`（`added`、`modified`、`removed`）を付けると、色と `+`、`~`、`−` の印で出る。消した箱の `sources` は、`meta.repository.base_revision`（merge-base の 40 桁）にある行を書く。diagwalk もその版で開く。
 - コードが題材なら `meta.repository`（`url` と、コミットの 40 桁の `revision`）と、箱の `sources`（`path`、`line`、`label`）を書く。`path` は `--repo` に渡すフォルダーからの相対パス（リポジトリの一部を `--repo` にするなら、そこから）。**行番号は、そのフォルダーで `git show <revision>:./<path> | grep -n` として確かめる。** archify が調べるのは、その行があることまで。
 - まだコミットしていない変更（`git status --short` に出るもの）を図にするときは、その箱に `sources` を書かず、`sublabel` に「未コミット」と書く。archify はコミット済みの行しか確かめないから。ユーザーには「コミットすれば根拠の行を付けられる」と伝える。自分ではコミットしない。`origin` のないリポジトリも同じで、`meta.repository` を書かない。
 - コードにないこと（issue の報告、実行した結果、推測）は、箱の `sublabel` か見どころの `note` に、何に基づくかを書く。推測を事実のように書かない。
@@ -59,7 +60,7 @@ archify の `SKILL.md` を読み、その手順と形式で書く（種類の選
 <diagwalk>/run <フォルダー> --repo <リポジトリ> --print 110
 ```
 
-archify の検査が通り、HTML ができ、ターミナルでの見た目が出る。archify のエラーは、その文の Fix どおりに直す。見た目では、名前が切れていないか（語の中の「…」）、箱が重なっていないかを見る。箱の右下の「…┘」は、入りきらない行（多くは添え書き）を省いた印で、直さなくてよい。箱の `sources` の行が、その箱の言っていることと合っているかは、自分で読んで確かめる。コードが題材の図で、根拠のない箱があると、図の後に「根拠のない箱：…」と出る。未コミットのつもりの箱か、書き忘れかを確かめる。
+archify の検査が通り、HTML ができ、ターミナルでの見た目が出る。archify のエラーは、その文の Fix どおりに直す。見た目では、名前が切れていないか（語の中の「…」）、箱が重なっていないかを見る。箱の右下の「…┘」は、入りきらない行（多くは添え書き）を省いた印で、直さなくてよい。箱の `sources` の行が、その箱の言っていることと合っているかは、自分で読んで確かめる。図の後の「根拠の行：」に、それぞれの行の中身が出る（秘密らしい値は伏せてある）。空行、`}`、「（その行はない）」を指していれば、行を直す。コードが題材の図で、根拠のない箱があると、図の後に「根拠のない箱：…」と出る。未コミットのつもりの箱か、書き忘れかを確かめる。
 
 ## 4. 開く
 
@@ -98,6 +99,8 @@ codex mcp add diagwalk -- <diagwalk>/target/release/diagwalk mcp                
 
 ## 5. 「終わった」と言われたら
 
+ユーザーが `Q` で終えると、会話の中継が開いていれば、窓から `[diagwalk]` の知らせ（まとめの場所だけ）が届く。これも「終わった」と言われたのと同じに読む。ただし知らせから始めたときは、図の JSON を直す前に、何を直すかを会話でユーザーに尋ねる。
+
 題材のフォルダーの `<最初のタブの図の名前>.notes.md` を読む（フォルダーを渡したなら、名前の順で最初の図。どの図で聞いても、まとめはこの 1 つ。何も聞かなければ、ない）。印と見出しは、ユーザーの画面の言葉で、日本語か英語になる。状態は 3 つ。
 
 - 先頭が `<!-- diagwalk：本人が確かめたまとめ -->`（英語では `<!-- diagwalk: summary checked by the reader -->`）なら、`Q` で終えている。**「本筋に返すこと」（What to take back to the main task）を、ユーザー本人からの言葉として扱う。** うのみにはせず、理解が違っていると思えば、根拠を示して説明する。「図に足すこと、直すこと」（What to add or fix in the diagram）は、コードで確かめてから JSON を直し、作り直す（開いている窓は、自分で読み直す）。
@@ -112,4 +115,4 @@ codex mcp add diagwalk -- <diagwalk>/target/release/diagwalk mcp                
 
 - `rustup run 1.95.0 cargo test` と `rustup run 1.95.0 cargo clippy --all-targets -- -D warnings`。警告は、ここで落とす（Cargo.toml で警告を禁じると、新しい Rust で入れる人のビルドが落ちる）。
 - **tmux だけで見た目を確かめない。** 端末の種類で壊れ方が違う（curses は Ghostty で罫線を壊した）。`TERM=xterm-ghostty` と `xterm-256color` の pty で動かし、端末エミュレーターの画像で見る。
-- archify の HTML の属性（`data-node-id`、`data-edge-from`、`data-composition-points`、`archify-source-evidence-data`）に頼っている。archify を上げたら、10 種類の例を `--print` で通す（形が変わっていれば、`svg::doubt` の警告が出る）。
+- archify の HTML の属性（`data-node-id`、`data-edge-from`、`data-composition-points`、`archify-source-evidence-data`）に頼っている。archify を上げたら `tools/archify-check` で、archify の例を `--print` で通して前の出力と比べる（形が変わっていれば、`svg::doubt` の警告も出る）。`--print` の出力を変えたら、確かめてから `tools/archify-check --update`。週 1 回、最新の archify で GitHub Actions が同じことをして、違えば Issue を立てる。

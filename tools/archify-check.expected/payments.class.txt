@@ -1,0 +1,21 @@
+== Payment module types
+┌─────────────────────────┐
+│            C            │                                 ┌──────────────────────┐
+│      OrderService       │           pays through          │     «interface»      │
+│ - gateway PaymentGateway│╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌►│    PaymentGateway    │
+│+ createOrder(cart… Order│                                 └─────────────────────…┘
+│+ checkout(order… Receipt│                                             ▲
+└─────────────────────────┘                                             ╎
+             ╎                                                          ╎
+             ╎                                                          ╎
+             ╎ creates                               ┌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌└╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┐
+             ▼                                       ╎                                     ╎
+   ┌──────────────────┐                              ╎                                     ╎
+   │        C         │                              ╎                                     ╎
+   │      Order       │                  ┌──────────────────────┐              ┌──────────────────────┐
+   │ + id      OrderId│                  │          C           │              │          C           │
+   │ + amount    Money│                  │     CardGateway      │              │    WalletGateway     │
+   │+ status OrderSta…│                  └─────────────────────…┘              └─────────────────────…┘
+   │ + markPaid() void│
+   └──────────────────┘
+exit: 0

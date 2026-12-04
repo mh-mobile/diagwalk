@@ -1,0 +1,15 @@
+== Platform Overview
+┌────────────────┐             ┌─────────────────┐            ┌──────────────────────┐
+│Customer Portal │     HTTPS   │    Core API     │   webhooks │     Integrations     │
+│  Web / Mobile  │────────────►│orders / catalog │╌╌╌╌╌╌╌╌╌╌╌►│Click opens sibling H…│
+└────────────────┘             └─────────────────┘            └─────────────────────…┘
+                                        │
+                                        │
+                                        │ SQL
+                                        ▼
+                               ┌─────────────────┐
+                               │   Catalog DB    │
+                               │   PostgreSQL    │
+                               │                 │
+                               └─────────────────┘
+exit: 0

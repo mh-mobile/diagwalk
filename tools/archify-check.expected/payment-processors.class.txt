@@ -1,0 +1,30 @@
+== Payment processor hierarchy
+                                                                        ┌──────────────────┐
+┌──────────────────┐                                                    │   «interface»    │
+│        C         │         ┌──────────────────┐                       │        I         │
+│CheckoutOrchestra…│         │        C         │                       │ PaymentProcessor │
+│- regist…  Proces…│  selec… │ProcessorRegistry │          holds        │+ authorize(      │
+│- clock      Clock│────────►│- processors: Map…│──────────────────────►│ request: Authori…│
+│+ checkout(       │         └─────────────────…┘                       │ ): Authorization…│
+└─────────────────…┘                                                    │+ capture(        │
+          ╎                                                             └─────────────────…┘
+          ╎                                                                       ▲
+          ╎ updates                                                 ┌╌╌╌╌╌╌╌╌╌╌╌╌╌└╌╌╌╌╌╌╌╌╌╌╌╌╌┐
+          ▼                                                         ╎                           ╎
+┌──────────────────┐                                      ┌──────────────────┐                  ╎
+│        C         │             ┌──────────┐             │    «abstract»    │        ┌──────────────────┐
+│      Order       │             │«enumerat…│             │        A         │        │        C         │
+│+ id       OrderId│             │    E     │             │RetryingProcessor…│        │BankTransferProce…│
+│+ total      Money│────────────►│PaymentSt…│             │+ DEFAUL…  Durati…│        │ + authorize(     │
+│+ status PaymentS…│             └─────────…┘             │# retryP…  RetryP…│        └─────────────────…┘
+│+ addLine(        │                                      └─────────────────…┘
+└─────────────────…┘                                                ▲
+          │                                                         │
+          │ owns lines                 ┌────────────────────────────└───────────────────────────┐
+          ▼                            │                            │                 ┌──────────────────┐
+    ┌──────────┐             ┌──────────────────┐         ┌──────────────────┐        │        C         │
+    │ «record» │             │        C         │         │        C         │        │PayPalWalletProce…│
+    │ LineItem │             │StripeCardProcess…│         │AdyenCardProcessor│        │ # sendToProvider(│
+    └─────────…┘             └─────────────────…┘         └─────────────────…┘        │ request: Provide…│
+                                                                                      └─────────────────…┘
+exit: 0

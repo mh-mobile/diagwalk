@@ -4,13 +4,51 @@ use crate::text::{clean, flat};
 use crate::tr;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Owner {
     Back,
     Node(usize),
     Edge(usize),
+}
+
+/// What a pull request did to a box or a line (archify's data-change).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    Added,
+    Modified,
+    Removed,
+}
+
+impl Change {
+    /// None for "unchanged", and for a word archify doesn't write.
+    fn of(s: &str) -> Option<Change> {
+        match s {
+            "added" => Some(Change::Added),
+            "modified" => Some(Change::Modified),
+            "removed" => Some(Change::Removed),
+            _ => None,
+        }
+    }
+
+    /// The mark on archify's badge.
+    pub fn mark(self) -> char {
+        match self {
+            Change::Added => '+',
+            Change::Modified => '~',
+            Change::Removed => '−',
+        }
+    }
+
+    /// archify's word for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Change::Added => "added",
+            Change::Modified => "modified",
+            Change::Removed => "removed",
+        }
+    }
 }
 
 pub struct Node {
@@ -20,6 +58,7 @@ pub struct Node {
     pub sub: String,
     /// x, y, width, height
     pub rect: [f64; 4],
+    pub change: Option<Change>,
 }
 
 pub struct Edge {
@@ -29,6 +68,7 @@ pub struct Edge {
     pub label: String,
     pub class: String,
     pub points: Vec<(f64, f64)>,
+    pub change: Option<Change>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -75,11 +115,33 @@ pub struct Diagram {
     /// In a sequence diagram, the thin bars on the lifelines (while called and running)
     pub bars: Vec<[f64; 4]>,
     pub rev: Option<String>,
+    /// The merge-base, in a diagram of a pull request: archify checks a removed box's sources there
+    pub base: Option<String>,
+    /// The sources that cite a whole file or a folder, not a line (box, which of its sources): opened at the top
+    pub whole: HashSet<(usize, usize)>,
     pub sources: HashMap<usize, Vec<Source>>,
     pub views: Vec<View>,
 }
 
 impl Diagram {
+    /// Whether it marks what a pull request changed.
+    pub fn marked(&self) -> bool {
+        self.nodes.iter().any(|n| n.change.is_some()) || self.edges.iter().any(|e| e.change.is_some())
+    }
+
+    /// The revision a box's code is cited at: the merge-base for a removed box, else the diagram's.
+    pub fn rev_of(&self, n: usize) -> Option<&str> {
+        let base = self.base.as_deref().filter(|_| self.nodes[n].change == Some(Change::Removed));
+        base.or(self.rev.as_deref())
+    }
+
+    /// Every cited source with where it is read: (box, which of its sources), the revision, the source.
+    pub fn cited(&self) -> Vec<((usize, usize), String, Source)> {
+        let all = self.sources.iter().flat_map(|(&n, list)| list.iter().enumerate().map(move |(k, s)| (n, k, s)));
+        // Not a whole file or folder: its first line isn't what it cites
+        all.filter(|&(n, k, _)| !self.whole.contains(&(n, k))).filter_map(|(n, k, s)| Some(((n, k), self.rev_of(n)?.to_string(), s.clone()))).collect()
+    }
+
     /// The boxes that cite no code, in a diagram about code (one with a revision); none in other diagrams.
     pub fn unsourced(&self) -> Vec<usize> {
         if self.rev.is_none() {
@@ -98,6 +160,7 @@ struct Wire {
     label: String,
     class: String,
     points: Vec<(f64, f64)>,
+    change: Option<Change>,
 }
 
 #[derive(Clone)]
@@ -107,6 +170,8 @@ struct Level {
     dy: f64,
     owner: Owner,
     skip: bool,
+    /// Inside a marked part of a box (an ERD column, a class member), not the box itself
+    part: bool,
 }
 
 /// Only finite numbers: "NaN" or "1e999" would make the canvas loop without end.
@@ -166,12 +231,12 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                         if v.len() == 4 && v[2] > 200.0 && v[3] > 0.0 {
                             d.area = [v[0], v[1], v[2], v[3]];
                             depth = 1;
-                            stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false }];
+                            stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false, part: false }];
                         }
                     }
                     continue;
                 }
-                let mut now = stack.last().cloned().unwrap_or(Level { tag: String::new(), dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false });
+                let mut now = stack.last().cloned().unwrap_or(Level { tag: String::new(), dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false, part: false });
                 now.tag = name.clone();
                 let transform = get("transform");
                 if let Some(rest) = transform.strip_prefix("translate(") {
@@ -179,6 +244,8 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     now.dx += v.first().copied().unwrap_or(0.0);
                     now.dy += v.get(1).copied().unwrap_or(0.0);
                 }
+                let id = get("data-node-id");
+                now.part = id.is_empty() && (now.part || at.contains_key("data-change"));
                 if transform.contains("scale(")
                     || matches!(name.as_str(), "defs" | "style" | "script" | "title" | "desc" | "marker" | "pattern" | "symbol")
                     || at.contains_key("data-legend")
@@ -188,10 +255,12 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     || get("class").contains("tree-toggle-glyph")
                     // The background-colored band under each line, not a line
                     || get("data-graph-role") == "automatic-crossover-underlay"
+                    // The box's own change badge, a pill on its border: its mark is read from data-change, not as a row of the box.
+                    // The badge of a marked part stays, in the part's row
+                    || at.contains_key("data-change-badge") && matches!(now.owner, Owner::Node(_)) && !now.part
                 {
                     now.skip = true;
                 }
-                let id = get("data-node-id");
                 if !id.is_empty() && !now.skip {
                     let n = *ids.entry(id.into()).or_insert_with(|| {
                         let label = flat(get("data-node-label"));
@@ -200,6 +269,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                             label: if label.is_empty() { flat(id) } else { label },
                             kind: get("data-node-kind").into(),
                             sub: flat(get("data-node-sublabel")),
+                            change: Change::of(get("data-change")),
                             rect: [0.0; 4],
                         });
                         boxes.push(None);
@@ -218,6 +288,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     if wires[n].label.is_empty() {
                         wires[n].label = flat(get("data-edge-label"));
                     }
+                    wires[n].change = wires[n].change.or(Change::of(get("data-change")));
                     now.owner = Owner::Edge(n);
                 }
                 let num = |k: &str| number(get(k)).unwrap_or(0.0);
@@ -357,10 +428,10 @@ pub fn read(page: &str) -> Result<Diagram, String> {
         node.rect = rect.unwrap_or_default();
     }
     let mut kept: HashMap<usize, usize> = HashMap::new();
-    for (n, Wire { key, from, to, label, class, points }) in wires.into_iter().enumerate() {
+    for (n, Wire { key, from, to, label, class, points, change }) in wires.into_iter().enumerate() {
         if let (Some(&from), Some(&to)) = (ids.get(&from), ids.get(&to)) {
             kept.insert(n, d.edges.len());
-            d.edges.push(Edge { key, from, to, label, class, points });
+            d.edges.push(Edge { key, from, to, label, class, points, change });
         }
     }
     for t in &mut d.texts {
@@ -385,16 +456,21 @@ fn keep(texts: &mut Vec<Text>, mut t: Text) {
 fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return };
     let Some(nodes) = v["nodes"].as_object() else { return };
-    // The revision goes to git as an argument, so take only a commit hash.
-    d.rev = v["repository"]["revision"].as_str().filter(|r| (7..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
+    // The revisions go to git as arguments, so take only commit hashes.
+    let hash = |r: &Value| r.as_str().filter(|r| (7..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
+    d.rev = hash(&v["repository"]["revision"]);
+    d.base = hash(&v["repository"]["baseRevision"]);
     for (id, list) in nodes {
         let Some(&n) = ids.get(id) else { continue };
         let list = list.as_array().into_iter().flatten();
-        let sources: Vec<Source> = list
-            .filter_map(|s| {
-                Some(Source { path: s["path"].as_str()?.into(), line: s["line"].as_u64().unwrap_or(1) as usize, label: flat(s["label"].as_str().unwrap_or("")) })
-            })
-            .collect();
+        let mut sources: Vec<Source> = vec![];
+        for s in list {
+            let Some(path) = s["path"].as_str() else { continue };
+            if s["line"].as_u64().is_none() || s["kind"] == "directory" {
+                d.whole.insert((n, sources.len()));
+            }
+            sources.push(Source { path: path.into(), line: s["line"].as_u64().unwrap_or(1) as usize, label: flat(s["label"].as_str().unwrap_or("")) });
+        }
         if !sources.is_empty() {
             d.sources.insert(n, sources);
         }
@@ -404,26 +480,27 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
 /// Written in the JSON but not readable from the HTML: a sign that archify's HTML shape changed.
 /// How lines are drawn differs by diagram type (waterfall and timeline have no readable lines), so it's compared with the JSON.
 pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
-    // Lines are what have from and to (connections, messages, transitions and so on; the name differs by type)
-    fn lines(v: &Value) -> bool {
+    // Lines are what have from and to in the list of lines; its name differs by type. Not anywhere: a workflow's
+    // semanticChecks.requiredEdges has from and to too, and isn't drawn
+    fn lines(v: &Value) -> usize {
+        let line = |l: &&Value| l["from"].is_string() && l["to"].is_string();
+        ["connections", "edges", "messages", "flows", "transitions", "relationships"].iter().map(|k| v[k].as_array().map_or(0, |a| a.iter().filter(line).count())).sum()
+    }
+    fn cited(v: &Value) -> usize {
         match v {
-            Value::Object(m) => (m.get("from").is_some_and(Value::is_string) && m.get("to").is_some_and(Value::is_string)) || m.values().any(lines),
-            Value::Array(a) => a.iter().any(lines),
-            _ => false,
+            Value::Object(m) => m.iter().map(|(k, v)| usize::from(k == "sources" && v.as_array().is_some_and(|a| !a.is_empty())) + cited(v)).sum(),
+            Value::Array(a) => a.iter().map(cited).sum(),
+            _ => 0,
         }
     }
-    fn cited(v: &Value) -> bool {
-        match v {
-            Value::Object(m) => m.iter().any(|(k, v)| (k == "sources" && v.as_array().is_some_and(|a| !a.is_empty())) || cited(v)),
-            Value::Array(a) => a.iter().any(cited),
-            _ => false,
-        }
+    // Fewer read than written: some went missing. More is fine (a line can be drawn in pieces).
+    let drawn = d.edges.iter().filter(|e| !e.points.is_empty()).count();
+    if drawn < lines(data) {
+        return Some(if drawn == 0 { tr!("線が読めない", "can't read the lines") } else { tr!("読めない線がある", "can't read some lines") });
     }
-    if lines(data) && !d.edges.iter().any(|e| !e.points.is_empty()) {
-        return Some(tr!("線が読めない", "can't read the lines"));
-    }
-    if cited(data) && d.sources.is_empty() {
-        return Some(tr!("根拠のコードが読めない", "can't read the cited code"));
+    let read = d.sources.len();
+    if read < cited(data) {
+        return Some(if read == 0 { tr!("根拠のコードが読めない", "can't read the cited code") } else { tr!("読めない根拠がある", "can't read some of the cited code") });
     }
     None
 }
@@ -498,6 +575,34 @@ pub mod tests {
     }
 
     #[test]
+    fn what_a_pull_request_changed_is_read_from_boxes_and_lines() {
+        // As archify writes it: data-change on the box, on a line's name or on its path; the badge with its glyph inside the box
+        let changed = |b: String, change: &str, glyph: &str| {
+            let badge = format!(r#"<g data-change-badge="{change}"><rect x="9" y="9" width="18" height="13" class="c-mask"/><text x="18" y="18">{glyph}</text></g></g>"#);
+            b.replace("<g ", &format!(r#"<g data-change="{change}" "#)).replace("</g>", &badge)
+        };
+        // A marked column in a box left as it was
+        let column = r#"<g data-er-row="1" data-change="added"><text x="700" y="250">ledger_ref</text><g data-change-badge="added"><text x="640" y="250">+</text></g></g></g>"#;
+        let body = [
+            changed(boxed("a", 40, 40, "A"), "added", "+"),
+            changed(boxed("b", 400, 40, "B"), "removed", "−"),
+            boxed("c", 620, 200, "C").replace("<g ", r#"<g data-change="unchanged" "#).replace("</g>", column),
+            wire("ab", "a", "b", "200,70;400,70", "頼む").replace("<g ", r#"<g data-change="modified" "#),
+            r#"<path data-edge-from="b" data-edge-to="c" data-edge-id="bc" data-change="removed" data-composition-points="560,70;700,70;700,200" d="M 0 0"/>"#.into(),
+            wire("ba", "b", "a", "480,100;480,160", "返す"),
+        ]
+        .concat();
+        let d = read(&page(900, 400, &body)).unwrap();
+        assert_eq!(d.nodes.iter().map(|n| n.change).collect::<Vec<_>>(), [Some(Change::Added), Some(Change::Removed), None]);
+        assert_eq!(d.edges.iter().map(|e| e.change).collect::<Vec<_>>(), [Some(Change::Modified), Some(Change::Removed), None]);
+        // The box's own badge isn't one of its texts (it took a row from the names); a column's stays in its row
+        let texts = |n| d.texts.iter().filter(|t| t.owner == Owner::Node(n)).map(|t| t.s.as_str()).collect::<Vec<_>>();
+        assert_eq!([texts(0), texts(1), texts(2)], [vec!["A"], vec!["B"], vec!["C", "ledger_ref", "+"]]);
+        assert_eq!(d.nodes[0].rect, [40.0, 40.0, 160.0, 60.0]);
+        assert!(d.marked() && !three().marked());
+    }
+
+    #[test]
     fn a_line_to_a_box_that_isnt_there_is_left_out() {
         let d = read(&page(900, 400, &(wire("x", "a", "nobody", "0,0;9,9", "") + &wire("y", "a", "a", "0,0;9,9", "自") + &boxed("a", 1, 1, "A")))).unwrap();
         assert_eq!(d.edges.len(), 1);
@@ -558,12 +663,34 @@ pub mod tests {
             assert_eq!((d.sources[&0][0].path.as_str(), d.sources[&0][0].line, d.sources[&0][0].label.as_str()), ("f.rs", 3, "根拠 <b>"));
             assert!(d.views.is_empty());
         }
+        // A source with no line, or a folder, cites no line: its first line isn't read as what it says
+        let whole = proof.replace(r#"{"path":"f.rs","line":3,"label":"根拠 <b>"}"#, r#"{"path":"f.rs","line":3},{"path":"g.rs"},{"path":"src","kind":"directory","line":1}"#);
+        let d = read(&format!("{whole}{body}")).unwrap();
+        assert_eq!(d.sources[&0].len(), 3);
+        assert_eq!(d.cited().into_iter().map(|(at, _, s)| (at, s.path)).collect::<Vec<_>>(), [((0, 0), "f.rs".to_string())]);
         for bad in ["--open-files-in-pager=touch x", "日本語の版です日本語", "abc", "HEAD", "abc1234 x"] {
             let p = format!(r#"<script id="archify-source-evidence-data" type="application/json">{{"repository":{{"revision":"{bad}"}},"nodes":{{"a":[]}}}}</script>{body}"#);
             assert!(read(&p).unwrap().rev.is_none(), "{bad}");
         }
         let none = read(&body).unwrap();
         assert!(none.rev.is_none() && none.sources.is_empty() && none.views.is_empty());
+    }
+
+    #[test]
+    fn a_removed_box_is_cited_at_the_merge_base_when_the_page_has_one() {
+        let proof = |repo: &str| format!(r#"<script id="archify-source-evidence-data" type="application/json">{{"repository":{{{repo}}},"nodes":{{"a":[{{"path":"f.rs","line":3}}],"b":[{{"path":"g.rs","line":1}}]}}}}</script>"#);
+        let body = page(900, 400, &(boxed("a", 1, 1, "A").replace("<g ", r#"<g data-change="removed" "#) + &boxed("b", 300, 1, "B").replace("<g ", r#"<g data-change="modified" "#)));
+        let d = read(&(proof(r#""revision":"abc1234","baseRevision":"def5678""#) + &body)).unwrap();
+        assert_eq!((d.rev_of(0), d.rev_of(1)), (Some("def5678"), Some("abc1234")), "only the removed box");
+        let mut cited: Vec<_> = d.cited().into_iter().map(|(at, rev, s)| (at, rev, s.path)).collect();
+        cited.sort();
+        assert_eq!(cited, [((0, 0), "def5678".to_string(), "f.rs".to_string()), ((1, 0), "abc1234".to_string(), "g.rs".to_string())]);
+        // Without one, or with one that isn't a commit hash (it goes to git as an argument), the diagram's revision
+        for repo in [r#""revision":"abc1234""#, r#""revision":"abc1234","baseRevision":"--help""#, r#""revision":"abc1234","baseRevision":"HEAD""#] {
+            assert_eq!(read(&(proof(repo) + &body)).unwrap().rev_of(0), Some("abc1234"), "{repo}");
+        }
+        let none = read(&(proof(r#""url":"x""#) + &body)).unwrap();
+        assert!(none.rev_of(0).is_none() && none.cited().is_empty());
     }
 
     #[test]
@@ -587,6 +714,27 @@ pub mod tests {
         let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs", "line": 1}]}]});
         assert_eq!(doubt(&read(&alone).unwrap(), &cited), Some("根拠のコードが読めない"));
         assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"nodes": [{"sources": []}]})), None);
+    }
+
+    #[test]
+    fn some_lines_or_sources_missing_is_doubted_too() {
+        let two = page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B") + &wire("w", "a", "b", "0,0;9,9", "") + &wire("v", "b", "a", "", "")));
+        let joined = serde_json::json!({"connections": [{"from": "a", "to": "b"}, {"from": "b", "to": "a"}]});
+        assert_eq!(doubt(&read(&two).unwrap(), &joined), Some("読めない線がある"));
+        // A line drawn in more pieces than written isn't a cause for doubt
+        let all = read(&two.replace(r#"points="""#, r#"points="1,1;2,2""#)).unwrap();
+        assert_eq!(doubt(&all, &joined), None);
+        assert_eq!(doubt(&all, &serde_json::json!({"connections": [{"from": "a", "to": "b"}]})), None);
+        // What isn't a list of lines doesn't count, even with from and to
+        let checks = serde_json::json!({"edges": [{"from": "a", "to": "b"}], "semanticChecks": {"requiredEdges": [{"from": "a", "to": "b"}, {"from": "b", "to": "a"}, {"from": "a", "to": "a"}]}});
+        assert_eq!(doubt(&all, &checks), None);
+        let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"nodes":{"a":[{"path":"f.rs","line":3}]}}</script>"#;
+        let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs"}]}, {"id": "b", "sources": [{"path": "g.rs"}]}]});
+        let both = page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B"))) + proof;
+        assert_eq!(doubt(&read(&both).unwrap(), &cited), Some("読めない根拠がある"));
+        let all = read(&both.replace(r#""a":["#, r#""b":[{"path":"g.rs"}],"a":["#)).unwrap();
+        assert_eq!(doubt(&all, &cited), None);
+        assert_eq!(doubt(&all, &serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs"}]}]})), None);
     }
 
     #[test]

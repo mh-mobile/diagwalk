@@ -1,8 +1,9 @@
 //! Reads the cited code from the file at that revision, and tells which cited files have changed since.
 
+use crate::svg::Source;
 use crate::text::{MUTE, Rgb, TEXT, clean, ja};
 use crate::tr;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -30,7 +31,33 @@ pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
         let why = String::from_utf8_lossy(&out.stderr).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(clean).unwrap_or_default();
         return Err(if ja() { format!("{rev} で読めない：{why}") } else { format!("can't read it at {rev}: {why}") });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().map(|l| short(clean(&l.replace('\t', "    ")))).collect())
+    Ok(shown(&out.stdout))
+}
+
+/// The file as it is now in the working tree (it may have changed since the revision). The same paths as `file`.
+pub fn now(repo: &Path, path: &str) -> Result<Vec<String>, String> {
+    if path.starts_with('/') || path.split('/').any(|c| c == "..") || !inside(repo, path) {
+        return Err(if ja() { format!("{path} は --repo の外を指している") } else { format!("{path} points outside --repo") });
+    }
+    // What is shown can reach the agent (a question, MCP look): not an uncommitted secret, as with the cited lines
+    let target = repo.join(path).canonicalize().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    if [path, target.as_str()].iter().any(|p| hidden(p) || p.split('/').any(|c| c == ".git")) {
+        return Err(tr!("秘密のファイルらしい名前なので、今のファイルは開かない", "Looks like a file of secrets by its name: not opened as it is now").into());
+    }
+    std::fs::read(repo.join(path)).map(|b| shown(&b)).map_err(|e| if ja() { format!("今のファイルを読めない：{e}") } else { format!("can't read the file as it is now: {e}") })
+}
+
+/// Whether the path, its links followed, is still in the folder (a link may point anywhere). One that isn't there is.
+fn inside(repo: &Path, path: &str) -> bool {
+    match (repo.join(path).canonicalize(), repo.canonicalize()) {
+        (Ok(full), Ok(repo)) => full.starts_with(repo),
+        _ => true,
+    }
+}
+
+/// Lines as shown: tabs as spaces, control characters out, each cut at LONG.
+fn shown(b: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(b).lines().map(|l| short(clean(&l.replace('\t', "    ")))).collect()
 }
 
 /// The cited files that differ in the working tree from the revision (changed in a later commit, or
@@ -50,6 +77,36 @@ pub fn changed(repo: &Path, rev: &str, paths: &[String]) -> HashSet<String> {
         std::fs::read(repo.join(path)).map_or(true, |now| lf(now) != lf(then))
     };
     paths.iter().filter(|p| !p.starts_with('/') && !p.split('/').any(|c| c == "..")).filter(|p| differs(p)).cloned().collect()
+}
+
+/// What the cited lines say: (box, which of its sources) → the line's text, trimmed; None when the file has no such line.
+/// Absent when the file couldn't be read.
+pub type Cited = HashMap<(usize, usize), Option<String>>;
+
+/// What each cited line says at the revision it is cited at (see Diagram::cited), so a citation pointing at a blank line
+/// or a `}` shows. Each file is read once.
+/// It goes to the agent too (--print), so secrets are kept out as when asking: no files named as secret, no values.
+pub fn cited(repo: &Path, sources: &[((usize, usize), String, Source)]) -> Cited {
+    let mut files: HashMap<(&str, &str), Option<Vec<String>>> = HashMap::new();
+    let mut out = Cited::new();
+    for (at, rev, s) in sources {
+        if hidden(&s.path) {
+            continue;
+        }
+        if let Some(lines) = files.entry((rev, &s.path)).or_insert_with(|| file(repo, rev, &s.path).ok()) {
+            out.insert(*at, s.line.checked_sub(1).and_then(|i| lines.get(i)).map(|l| mask(l.trim())));
+        }
+    }
+    out
+}
+
+/// A cited line as shown: its text, or what is wrong with it.
+pub fn said(line: &Option<String>) -> &str {
+    match line.as_deref() {
+        None => tr!("（その行はない）", "(no such line)"),
+        Some("") => tr!("（空行）", "(blank line)"),
+        Some(s) => s,
+    }
 }
 
 /// A line cut at LONG characters, ending in … when it was longer.
@@ -440,6 +497,65 @@ mod tests {
         for (repo, rev) in [(d.clone(), "--help"), (d.clone(), ""), (d.clone(), "nothere"), (d.join(".git"), rev.as_str())] {
             assert!(changed(&repo, rev, &paths(&["edited.rs"])).is_empty(), "unknown is unchanged: {rev}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_file_as_it_is_now_is_read_only_inside_the_repository() {
+        let d = std::env::temp_dir().join(format!("diagwalk-now-file-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("r/sub")).unwrap();
+        std::fs::write(d.join("r/sub/a.rs"), "a\tb\r\nc\n").unwrap();
+        std::fs::write(d.join("outside.rs"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(d.join("outside.rs"), d.join("r/out.rs")).unwrap();
+        std::os::unix::fs::symlink("sub/a.rs", d.join("r/in.rs")).unwrap();
+        let r = d.join("r");
+        assert_eq!(now(&r, "sub/a.rs"), Ok(vec!["a    b".to_string(), "c".to_string()]));
+        assert_eq!(now(&r, "in.rs").map(|l| l.len()), Ok(2), "a link inside is followed");
+        for path in ["out.rs", "../outside.rs", "/etc/hosts"] {
+            assert!(now(&r, path).is_err_and(|e| e.contains("--repo の外")), "{path}");
+        }
+        assert!(now(&r, "gone.rs").is_err_and(|e| e.starts_with("今のファイルを読めない")));
+        // Not a file of secrets, nor git's own, even behind a link with another name
+        std::fs::create_dir_all(d.join("r/.git")).unwrap();
+        for f in [".env", ".git/config"] {
+            std::fs::write(d.join("r").join(f), "API_TOKEN=supersecret\n").unwrap();
+        }
+        std::os::unix::fs::symlink(".env", d.join("r/settings.rs")).unwrap();
+        for path in [".env", ".git/config", "settings.rs"] {
+            assert!(now(&r, path).is_err_and(|e| e.starts_with("秘密のファイルらしい")), "{path}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_cited_line_is_read_at_the_revision_once_per_file() {
+        let d = std::env::temp_dir().join(format!("diagwalk-cited-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "fn handle() {\n\n    }\n").unwrap();
+        std::fs::write(d.join(".env"), "A=1\n").unwrap();
+        std::fs::write(d.join("c.rs"), "let api_token = \"abcd\";\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        let rev = String::from_utf8(Command::new("git").arg("-C").arg(&d).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+        std::fs::write(d.join("a.rs"), "now\n").unwrap();
+        let src = |path: &str, line| Source { path: path.into(), line, label: String::new() };
+        // Source k of box 0, at the revision
+        let at = |list: &[Source]| cited(&d, &list.iter().enumerate().map(|(k, s)| ((0, k), rev.clone(), s.clone())).collect::<Vec<_>>());
+        let found = at(&[src("a.rs", 1), src("a.rs", 2), src("a.rs", 3), src("a.rs", 9), src("a.rs", 0), src("gone.rs", 1)]);
+        let line = |k| found.get(&(0, k)).cloned();
+        assert_eq!([line(0), line(1), line(2), line(3), line(4)], [Some(Some("fn handle() {".into())), Some(Some(String::new())), Some(Some("}".into())), Some(None), Some(None)]);
+        assert!(!found.contains_key(&(0, 5)), "a file that can't be read says nothing");
+        let found = at(&[src(".env", 1), src("c.rs", 1)]);
+        assert!(!found.contains_key(&(0, 0)), "a file named as secret isn't read");
+        assert!(!found[&(0, 1)].as_ref().unwrap().contains("abcd"), "{found:?}");
+        // Each at its own revision: a removed box's line is read at the merge-base, where the same line of the file says something else
+        std::fs::write(d.join("a.rs"), "fn other() {\n").unwrap();
+        git(&["commit", "-qam", "y"]);
+        let found = cited(&d, &[((0, 0), "HEAD".into(), src("a.rs", 1)), ((1, 0), rev.clone(), src("a.rs", 1)), ((1, 1), rev.clone(), src("a.rs", 3))]);
+        assert_eq!([&found[&(0, 0)], &found[&(1, 0)], &found[&(1, 1)]], [&Some("fn other() {".to_string()), &Some("fn handle() {".to_string()), &Some("}".to_string())]);
+        assert_eq!([said(&None), said(&Some(String::new())), said(&Some("x".into()))], ["（その行はない）", "（空行）", "x"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

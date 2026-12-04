@@ -1,0 +1,2 @@
+can't open checkout-ledger.pr-pack.json: no diagram_type
+exit: 1

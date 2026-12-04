@@ -1,0 +1,82 @@
+name: archify
+
+# diagwalk reads the HTML archify makes, and people install the newest archify. Each week: does diagwalk
+# still print archify's own examples the way tools/archify-check.expected/ says? If not, an issue is opened.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  # Runs the newest archify (not pinned), so it gets no token that can write
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      differs: ${{ steps.compare.outputs.differs }}
+      report: ${{ steps.compare.outputs.report }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Installed with the line `diagwalk doctor` gives (into ~/.claude/skills/archify).
+      # No browser is needed: diagwalk only runs archify's `deliver`, which never starts one
+      - run: npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
+      # The toolchain comes from rust-toolchain.toml
+      - run: cargo build --release --locked
+      - name: Compare with the expected outputs
+        id: compare
+        run: |
+          status=0
+          tools/archify-check > "$RUNNER_TEMP/report.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/report.txt"
+          # 1: something differs (the next job opens an issue). Any other failure is the check itself, and fails the job
+          [ "$status" -eq 0 ] || [ "$status" -eq 1 ] || exit "$status"
+          echo "differs=$([ "$status" -eq 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # An issue's body holds 65536 characters: the start of the report, as one base64 line
+          echo "report=$(head -c 60000 "$RUNNER_TEMP/report.txt" | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  issue:
+    needs: check
+    if: needs.check.outputs.differs == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPORT: ${{ needs.check.outputs.report }}
+        run: |
+          report=$RUNNER_TEMP/report.txt
+          base64 -d <<< "$REPORT" > "$report"
+          # The report's first line is "archify <version>": one issue for each archify version
+          title="$(head -n 1 "$report"): diagwalk prints the examples differently"
+          titles=$(gh issue list --state open --limit 1000 --json title --jq '.[].title')
+          if grep -Fxq -- "$title" <<< "$titles"; then
+            echo "An open issue already says so: $title"
+            exit 0
+          fi
+          {
+            echo "The weekly check found that diagwalk no longer prints archify's examples as \`tools/archify-check.expected/\` says: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "If the new output is right, run \`tools/archify-check --update\` with this archify installed and commit the result. If it isn't, diagwalk has to learn archify's new HTML."
+            echo
+            echo '````diff'
+            if [ "$(wc -c < "$report")" -ge 60000 ]; then
+              # Cut at a line's end
+              sed '$d' "$report"
+              echo '````'
+              echo
+              echo "Cut at 60,000 bytes. The rest is in the run's log."
+            else
+              cat "$report"
+              echo '````'
+            fi
+          } > "$RUNNER_TEMP/issue.md"
+          gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"

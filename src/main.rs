@@ -331,6 +331,11 @@ fn start() -> Result<(), String> {
         tell(&mut views[0].say, d.clone());
     }
     if let Some(cols) = a.print {
+        for v in &mut views {
+            if let Some(repo) = &v.repo {
+                v.cited = code::cited(repo, &v.d.cited());
+            }
+        }
         return print(&views, cols, &mut stdout().lock(), !bad.is_empty());
     }
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
@@ -375,6 +380,7 @@ fn start() -> Result<(), String> {
         }
         None
     });
+    let (draft, tells) = draft.map_or((None, false), |(d, t)| (Some(d), t));
     // If the diagrams were only opened and looked at, the earlier summary stays as it is
     let added = views.iter().zip(&asked_before).any(|(v, &n)| v.talk.len() > n);
     let new = added || views.iter().any(|v| v.talk.iter().any(|t| t.gone));
@@ -398,8 +404,38 @@ fn start() -> Result<(), String> {
     if let Some(path) = wrote {
         let what = if draft.is_some() { tr!("まとめを書きました", "Wrote the summary") } else { tr!("聞いたことを書きました", "Wrote what you asked") };
         let _ = writeln!(stdout(), "{what}{}{}", tr!("：", ": "), path.display());
+        // Only when the summary screen said so
+        if tells
+            && let Some(said) = tell_done(&views, &path)
+        {
+            let _ = writeln!(stdout(), "{said}");
+        }
     }
     if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+}
+
+/// The open relay of the conversation a window belongs to, and that conversation.
+fn relay(views: &[View]) -> Option<(PathBuf, String)> {
+    views.iter().find_map(|v| {
+        let session = v.conversation.clone()?;
+        Some((chat::find(&v.relays, &session)?, session))
+    })
+}
+
+/// After Q, tells the conversation beside where the summary is, when its relay is open (Claude Code: while it runs;
+/// Codex: once its agent has called a diagwalk tool). What to say about it, or None when there is no relay.
+fn tell_done(views: &[View], notes: &Path) -> Option<String> {
+    let (sock, session) = relay(views)?;
+    // The conversation doesn't know this window's folder
+    let notes = std::path::absolute(notes).unwrap_or_else(|_| notes.to_path_buf());
+    let sent = chat::send(sock, session, view::finished(ja(), &chat::id(), &notes)).recv();
+    Some(match sent {
+        Ok(chat::Sent::Yes) => tr!("会話に、まとめの場所を知らせた", "Told the conversation where the summary is").into(),
+        Ok(chat::Sent::No(why) | chat::Sent::Maybe(why)) => {
+            if ja() { format!("会話に知らせられなかったかもしれない（{why}）。会話で「終わった」と伝えてください") } else { format!("The conversation may not have been told ({why}). Say you're done there") }
+        }
+        Err(_) => return None,
+    })
 }
 
 /// --print: the diagrams as text. Err (so the exit status says so) when some couldn't be opened.
@@ -412,6 +448,18 @@ fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Resul
         // For the agent checking what it made: the boxes that cite no code
         let none: Vec<&str> = v.d.unsourced().into_iter().map(|n| v.d.nodes[n].label.as_str()).collect();
         if !none.is_empty() && writeln!(out, "{}{}", tr!("根拠のない箱：", "Boxes with no sources: "), none.join(tr!("、", ", "))).is_err() {
+            break;
+        }
+        // And what each cited line says: one pointing at a blank line or a `}` is fixed while making it
+        let mut cited = vec![];
+        for (n, node) in v.d.nodes.iter().enumerate() {
+            for (k, s) in v.d.sources.get(&n).into_iter().flatten().enumerate() {
+                if let Some(line) = v.cited.get(&(n, k)) {
+                    cited.push(format!("  {}  {}:{}  {}", node.label, s.path, s.line, text::trim(code::said(line), 80)));
+                }
+            }
+        }
+        if !cited.is_empty() && writeln!(out, "{}\n{}", tr!("根拠の行：", "Cited lines:"), cited.join("\n")).is_err() {
             break;
         }
     }
@@ -558,7 +606,7 @@ fn watch(fd: i32, wait: Duration) {
 }
 
 /// The terminal is left as it was put back (the screen is ended by `start`, after saving).
-fn run(views: &mut [View], watches: &mut [Watch], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
+fn run(views: &mut [View], watches: &mut [Watch], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<(String, bool)>> {
     // Not ratatui::init: its panic hook reports a failed restore with eprintln!, which panics again (abort) once the pane is closed
     catch_panic();
     catch_stop();
@@ -631,7 +679,7 @@ fn read_draft(path: &Path) -> Option<String> {
 }
 
 /// When done, the checked summary (if any).
-fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [Watch], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
+fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [Watch], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<(String, bool)>> {
     let (mut at, mut last, mut looked) = (0, Instant::now(), Instant::now());
     let mut finish: Option<Finish> = None;
     let mut parked: Option<Finish> = None;
@@ -666,7 +714,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [
                 (Event::Key(k), Some(f)) => match k.code {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
                     // A draft that couldn't be made doesn't replace the summary checked before
-                    KeyCode::Enter if f.can_finish() => return Ok(Some(f.draft.clone())),
+                    KeyCode::Enter if f.can_finish() => return Ok(Some((f.draft.clone(), f.tells))),
                     KeyCode::Char('e') if f.done => {
                         let draft = f.draft.clone();
                         // Edited only when changed (a failed draft taken as it is still isn't a summary)
@@ -788,7 +836,10 @@ fn summary(views: &mut [View], at: usize, parked: &mut Option<Finish>) -> Option
     if views.iter().any(|v| v.waiting() > 0) {
         views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
     } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
-        return Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
+        let mut f = finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref()));
+        // What enter will do is shown before it is pressed
+        f.tells = relay(views).is_some();
+        return Some(f);
     } else {
         views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
     }
@@ -1080,6 +1131,45 @@ mod tests {
         print(&[v], 80.0, &mut out, false).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.ends_with("根拠のない箱：待ち受け、とても長い名前の、箱に入らない箱\n"), "{s}");
+        // What the cited lines say, once read
+        let mut v = view::tests::view();
+        v.d.sources.insert(1, vec![svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }, svg::Source { path: "a.rs".into(), line: 7, label: "y".into() }]);
+        v.cited.insert((1, 0), Some("}".into()));
+        v.cited.insert((1, 1), None);
+        let mut out = vec![];
+        print(&[v], 80.0, &mut out, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.ends_with("根拠の行：\n  B  a.rs:1  }\n  B  a.rs:7  （その行はない）\n"), "{s}");
+        // What a pull request changed is marked in the text too
+        let mut v = view::tests::view();
+        (v.d.nodes[0].change, v.d.edges[0].change) = (Some(svg::Change::Removed), Some(svg::Change::Added));
+        let mut out = vec![];
+        print(&[v], 80.0, &mut out, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("┌[−]─") && s.contains("+ 頼む"), "{s}");
+    }
+
+    #[test]
+    fn finishing_tells_the_open_conversation_where_the_summary_is_and_nothing_else() {
+        use std::io::{BufRead, BufReader};
+        let dir = link::tests::tmp("done");
+        let notes = dir.join("a.notes.md");
+        let mut v = view::tests::view();
+        (v.relays, v.conversation) = (dir.join("relay"), Some("s1".into()));
+        // No relay (Codex before its agent called diagwalk, or no conversation): nothing is sent or said
+        assert_eq!(tell_done(std::slice::from_ref(&v), &notes), None);
+        let inbox = std::os::unix::net::UnixListener::bind(dir.join("inbox.sock")).unwrap();
+        let got = std::thread::spawn(move || BufReader::new(inbox.accept().unwrap().0).lines().map_while(Result::ok).collect::<Vec<_>>());
+        let relay = chat::relay(&dir, "s1".into(), chat::To::Inbox(dir.join("inbox.sock"), None)).unwrap();
+        // Another conversation's window doesn't tell this one
+        let mut other = view::tests::view();
+        (other.relays, other.conversation) = (dir.join("relay"), Some("s2".into()));
+        // A path given from here is made whole: the conversation doesn't know this window's folder
+        assert_eq!(tell_done(&[other, v], Path::new("t/a.notes.md")).as_deref(), Some("会話に、まとめの場所を知らせた"));
+        let sent = got.join().unwrap().join("\n");
+        assert!(sent.contains("[diagwalk]") && sent.contains("Q を押して読み終え") && sent.contains(&std::env::current_dir().unwrap().join("t/a.notes.md").display().to_string()) && sent.contains(r#""session_id":"s1""#), "{sent}");
+        drop(relay);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

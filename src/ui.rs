@@ -4,7 +4,7 @@ use crate::canvas::{Canvas, Cell, Ink, Part};
 use crate::code;
 use crate::graph::{self, Lit, Way};
 use crate::finish::Finish;
-use crate::svg::Owner;
+use crate::svg::{Change, Owner};
 use crate::talk::{self, Place};
 use crate::text::*;
 use crate::tr;
@@ -45,7 +45,7 @@ fn talk_keys() -> Keys {
 
 fn finish_keys(f: &Finish) -> Keys {
     let mut list = vec![
-        ("enter", tr!("これで終わる", "finish")),
+        ("enter", if f.tells { tr!("終わって、会話にまとめの場所を知らせる", "finish, and tell the conversation where the summary is") } else { tr!("これで終わる", "finish") }),
         ("e", tr!("エディタで直す", "edit")),
         ("↑↓", tr!("動かす", "scroll")),
         ("q", tr!("まとめずに終わる", "quit without summary")),
@@ -97,21 +97,32 @@ fn help_keys() -> Keys {
     ]
 }
 
-fn code_keys() -> Keys {
-    vec![
+/// w shows the file as it is now when it changed since the diagram (or when it is shown), and esc comes back from it first.
+fn code_keys(v: &View) -> Keys {
+    let now = v.code.as_ref().is_some_and(|c| c.now);
+    let changed = v.code.as_ref().and_then(|c| v.d.sources.get(&v.at)?.get(c.source)).is_some_and(|s| v.since(v.at, &s.path));
+    let mut keys = vec![
         ("↑/↓ u/d space/b", tr!("動かす", "scroll")),
         ("gg/G", tr!("先頭・末尾", "top/bottom")),
         ("r", tr!("根拠の行に戻る", "back to the cited line")),
         ("o", tr!("次の根拠", "next source")),
         ("?", tr!("ここを質問", "ask about this")),
-        ("esc", tr!("図へ戻る", "back")),
-    ]
+    ];
+    if now {
+        keys.push(("esc", tr!("図の版へ", "back to the diagram's version")));
+    } else {
+        if changed {
+            keys.push(("w", tr!("今のファイル", "the file now")));
+        }
+        keys.push(("esc", tr!("図へ戻る", "back")));
+    }
+    keys
 }
 
 /// On terminals that draw box-drawing characters full-width, use ASCII.
 const PLAIN: &[(char, char)] = &[
     ('─', '-'), ('╌', '-'), ('┄', '-'), ('━', '='), ('│', '|'), ('╎', '|'), ('┊', ':'), ('┌', '+'), ('┐', '+'), ('└', '+'), ('┘', '+'), ('╭', '+'), ('╮', '+'), ('╰', '+'), ('╯', '+'),
-    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'), ('┃', '|'), ('↑', '^'), ('↓', 'v'), ('»', '>'),
+    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'), ('┃', '|'), ('↑', '^'), ('↓', 'v'), ('»', '>'), ('−', '-'),
 ];
 
 fn rgb(c: Rgb) -> Color {
@@ -181,7 +192,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     let mut list = match &finish {
         Some(f) => finish_keys(f),
         _ if v.typing.is_some() => typing_keys(v.typing.as_ref().map_or('?', |t| t.0)),
-        _ if v.code.is_some() => code_keys(),
+        _ if v.code.is_some() => code_keys(v),
         _ if v.focus.is_some() => talk_keys(),
         _ => main_keys(),
     };
@@ -399,7 +410,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     let (x0, y0) = (cam.0.round() as i32, cam.1.round() as i32);
     // When the participants are kept at the top, nothing above the diagram's top edge is shown (else the real ones would show again below the kept ones)
     let y0 = if pin > 0 { y0.max(b.top) } else { y0 };
-    let (lit, glow, spot) = (v.lit(), glow(v), v.step());
+    let (lit, glow, spot, marked) = (v.lit(), glow(v), v.step(), v.d.marked());
     let mut hits = vec![];
     let c = v.drawn();
     for y in 0..mh {
@@ -412,7 +423,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
                 x += 1;
                 continue;
             };
-            let (mut fg, bg, bold) = paint(v, &cell, &lit, spot);
+            let (mut fg, bg, bold) = paint(v, &cell, &lit, spot, marked);
             let mut ch = match cell.ink {
                 Ink::Ch(ch) => ch,
                 Ink::Tail => ' ', // a full-width character cut at the left edge
@@ -497,7 +508,7 @@ fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
     let (w, h) = (((cw / k).ceil() as u16).clamp(6, 24), ((ch / k).ceil() as u16).clamp(3, 9));
     let r = Rect { x: map.right() - w - 1, y: map.bottom() - h, width: w, height: h };
     let (kx, ky) = (cw / w as f64, ch / h as f64);
-    let lit = v.lit();
+    let (lit, marked) = (v.lit(), v.d.marked());
     let cells: Vec<(u16, u16, Rgb)> = (0..h)
         .flat_map(|y| (0..w).map(move |x| (x, y)))
         .map(|(x, y)| {
@@ -507,8 +518,8 @@ fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
             let (hx, hy) = (kx / 2.0, ky / 2.0);
             let hit = c.spans.iter().position(|s| cx + hx > s.left as f64 && cx - hx <= s.right as f64 && cy + hy > s.top as f64 && cy - hy <= s.bottom as f64);
             let color = match hit {
-                Some(n) if n == v.at && v.mode != Mode::Play => mix(hue(&v.d.nodes[n].kind), TEXT, 0.4),
-                Some(n) if lit.as_ref().is_none_or(|l| l.0.contains(&n)) => mix(base, hue(&v.d.nodes[n].kind), 0.6),
+                Some(n) if n == v.at && v.mode != Mode::Play => mix(box_hue(v, n, marked), TEXT, 0.4),
+                Some(n) if lit.as_ref().is_none_or(|l| l.0.contains(&n)) => mix(base, box_hue(v, n, marked), 0.6),
                 Some(_) => mix(base, LINE, 0.2),
                 None => base,
             };
@@ -522,7 +533,23 @@ fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
     v.seen.mini = Some((r, kx, ky));
 }
 
-fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb, Rgb, bool) {
+/// archify's colors for what a pull request did.
+fn tint(c: Change) -> Rgb {
+    hue(match c {
+        Change::Added => "backend",
+        Change::Modified => "cloud",
+        Change::Removed => "security",
+    })
+}
+
+/// A box's color: its kind's. In a diagram that marks changes (marked), color means change, as in archify:
+/// what was done to the box, and none for a box left as it was.
+fn box_hue(v: &View, n: usize, marked: bool) -> Rgb {
+    let b = &v.d.nodes[n];
+    b.change.map_or(hue(if marked { "" } else { &b.kind }), tint)
+}
+
+fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>, marked: bool) -> (Rgb, Rgb, bool) {
     match cell.owner {
         Owner::Back => {
             let fg = match cell.part {
@@ -535,19 +562,21 @@ fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb,
             (fg, BG, false)
         }
         Owner::Node(n) => {
-            let color = hue(&v.d.nodes[n].kind);
+            let color = box_hue(v, n, marked);
             let on = lit.as_ref().is_none_or(|l| l.0.contains(&n));
             let picked = n == v.at && v.mode != Mode::Play;
             let bar = v.drawn().spans[n].top == v.drawn().spans[n].bottom;
             let bg = if bar { BG } else { mix(BG, color, if picked { 0.42 } else { 0.16 }) };
             let line = matches!(cell.part, Part::Border | Part::Bar);
-            let fg = if line { color } else { TEXT };
+            let fg = if line || cell.part == Part::Mark { color } else { TEXT };
             let fg = if picked { mix(fg, (255, 255, 255), 0.4) } else { fg };
             if on { (fg, bg, !line) } else { (mix(fg, BG, 0.52), mix(bg, BG, 0.6), false) }
         }
         Owner::Edge(n) => {
-            let class = &v.d.edges[n].class;
-            let color = if class.contains("emphasis") {
+            let (class, change) = (&v.d.edges[n].class, v.d.edges[n].change);
+            let color = if marked {
+                change.map_or(LINE, tint)
+            } else if class.contains("emphasis") {
                 hue("backend")
             } else if class.contains("security") {
                 hue("security")
@@ -631,6 +660,10 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
     let name = |n: usize| v.d.nodes[n].label.as_str();
     let colon = tr!("：", ": ");
     let mut out: Vec<(String, Look)> = vec![];
+    // What the marks on the boxes and lines mean
+    if v.d.marked() {
+        out.push((tr!("+ 追加  ~ 変更  − 削除", "+ added  ~ changed  − removed").into(), Look::Dim));
+    }
     let add = |out: &mut Vec<(String, Look)>, s: &str, look: Look| out.extend(wrap(s, w).into_iter().map(|l| (l, look)));
     let link = |n: usize| {
         let e = &v.d.edges[n];
@@ -705,8 +738,12 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             }
             let file = s.path.rsplit('/').next().unwrap_or(&s.path);
             let on = v.code.as_ref().is_some_and(|c| c.source == i);
-            let since = if v.changed.contains(&s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
+            let since = if v.since(v.at, &s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
             add(&mut out, &format!("{} {file}:{}{since}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
+            // What the line says, so one pointing at a blank line or a `}` shows without opening it
+            if let Some(line) = v.cited.get(&(v.at, i)) {
+                out.push((trim(&format!("    {}", code::said(line)), w), Look::Dim));
+            }
         }
         // In a diagram about code, a box that cites none says so: what it says wasn't checked against the code
         if v.d.unsourced().contains(&v.at) {
@@ -857,9 +894,13 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let Some(s) = v.d.sources.get(&v.at).and_then(|l| l.get(c.source)) else { return };
     let bar = mix(BG, LINE, 0.18);
     pen.fill(Rect { height: 1, ..r }, style(TEXT, bar));
-    let rev = v.d.rev.as_deref().unwrap_or("");
-    let since = if v.changed.contains(&s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
-    let title = format!(" {}:{}  {}{since}", s.path, s.line, &rev[..rev.len().min(8)]);
+    let rev = v.d.rev_of(v.at).unwrap_or("");
+    let title = if c.now {
+        format!(" {}:{}  {}", s.path, s.line, tr!("今のファイル（行はずれているかもしれない）", "the file now (the line may have moved)"))
+    } else {
+        let since = if v.since(v.at, &s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
+        format!(" {}:{}  {}{since}", s.path, s.line, &rev[..rev.len().min(8)])
+    };
     pen.write(r.x, r.y, r.width, &trim(&title, r.width as usize), style(TEXT, bar).add_modifier(Modifier::BOLD));
     let lines = match &c.lines {
         Ok(l) => l,
@@ -956,7 +997,7 @@ mod tests {
         press(&mut long, "→t");
         let mut code = view();
         code.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0, g: false });
+        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0, g: false, now: false });
         let mut pointed = serial(3);
         pointed.point(crate::view::Target::Edge(1), &"長いメモ".repeat(40)).unwrap();
         for mut v in [view(), serial(3), serial(60), long, code, pointed] {
@@ -1181,11 +1222,42 @@ mod tests {
     }
 
     #[test]
+    fn a_diagram_of_a_pull_request_colors_what_changed_and_says_what_the_marks_mean() {
+        let mut v = view();
+        let s = text(&screen(&mut v, 170, 40)).replace(' ', "");
+        assert!(!s.contains("追加") && !s.contains('['), "no marks: no legend\n{s}");
+        let lit: Option<Lit> = None;
+        let fg = |v: &View, owner, part| paint(v, &Cell { ink: Ink::Ch('x'), owner, part }, &lit, None, v.d.marked()).0;
+        assert_eq!((fg(&v, Owner::Node(2), Part::Border), fg(&v, Owner::Edge(0), Part::Wire)), (hue("backend"), LINE));
+        let mut v = view();
+        (v.d.nodes[0].change, v.d.nodes[1].change, v.d.edges[0].change, v.d.edges[1].change) = (Some(Change::Removed), Some(Change::Modified), Some(Change::Added), Some(Change::Removed));
+        let s = text(&screen(&mut v, 170, 40)).replace(' ', "");
+        assert!(s.contains("[−]") && s.contains("[~]") && s.contains("+頼む") && s.contains("+追加~変更−削除"), "{s}");
+        // Color means change: what was done, and none for what was left as it was (box c is a backend, line ba a plain one)
+        assert_eq!([fg(&v, Owner::Node(0), Part::Mark), fg(&v, Owner::Node(0), Part::Border), fg(&v, Owner::Node(1), Part::Mark)], [hue("security"), hue("security"), hue("cloud")]);
+        assert_eq!([fg(&v, Owner::Node(2), Part::Border), fg(&v, Owner::Edge(0), Part::Wire), fg(&v, Owner::Edge(1), Part::Head), fg(&v, Owner::Edge(2), Part::Wire)], [hue(""), hue("backend"), hue("security"), LINE]);
+        // A terminal that gets ASCII gets its minus too
+        let mut buf = Buffer::empty(Rect::new(0, 0, 170, 40));
+        draw(&mut Pen { buf: &mut buf, plain: true }, &["x".into()], 0, &mut v, None);
+        let s = text(&buf).replace(' ', "");
+        assert!(s.contains("[-]") && s.contains("-削除") && !s.contains('−'), "{s}");
+        // The removed box's code is at the merge-base, and its pane says so
+        (v.d.rev, v.d.base) = (Some("aaaaaaaa1".into()), Some("bbbbbbbb2".into()));
+        for n in [0, 1] {
+            v.d.sources.insert(n, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: String::new() }]);
+        }
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false, now: false });
+        assert!(text(&screen(&mut v, 140, 30)).contains(" a/b.rs:3  bbbbbbbb "));
+        v.at = 1;
+        assert!(text(&screen(&mut v, 140, 30)).contains(" a/b.rs:3  aaaaaaaa "));
+    }
+
+    #[test]
     fn a_source_whose_file_changed_since_the_diagram_says_so() {
         let mut v = view();
         v.mode = Mode::Near;
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false, now: false });
         assert!(!text(&screen(&mut v, 140, 30)).contains("変 わ"));
         v.changed.insert("a/b.rs".into());
         let s = text(&screen(&mut v, 140, 30));
@@ -1193,10 +1265,36 @@ mod tests {
     }
 
     #[test]
+    fn the_code_pane_says_which_version_it_shows_and_what_w_and_esc_do() {
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false, now: false });
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(!s.contains("w 今") && s.contains("esc 図 へ 戻 る"), "w only when the file changed: {s}");
+        v.changed.insert("a/b.rs".into());
+        assert!(text(&screen(&mut v, 140, 30)).contains("w 今 の フ ァ イ ル"));
+        v.code.as_mut().unwrap().now = true;
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(s.contains("a/b.rs:3  今 の フ ァ イ ル （ 行 は ず れ て い る か も し れ な い ）") && s.contains("esc 図 の 版 へ") && !s.contains("w 今"), "{s}");
+    }
+
+    #[test]
+    fn what_a_cited_line_says_is_shown_under_it() {
+        let mut v = view();
+        v.mode = Mode::Near;
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }, crate::svg::Source { path: "a/b.rs".into(), line: 4, label: String::new() }]);
+        assert!(!text(&screen(&mut v, 140, 30)).contains("空 行"), "nothing until it is read");
+        v.cited.insert((0, 0), Some("fn handle() {".into()));
+        v.cited.insert((0, 1), Some(String::new()));
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(s.contains("    fn handle() {") && s.contains("（ 空 行 ）"), "{s}");
+    }
+
+    #[test]
     fn code_shows_its_line_and_why_there_is_none() {
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0, g: false, now: false });
         let s = text(&screen(&mut v, 120, 30));
         assert!(s.contains("a/b.rs:3") && s.contains("     3 line3") && s.contains("line8"), "{s}");
         v.code.as_mut().unwrap().lines = Err("ないものはない".into());
@@ -1208,7 +1306,7 @@ mod tests {
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "src/components/settings/Panel.tsx".into(), line: 1, label: String::new() }]);
         let why = "0123abcd で読めない：fatal: path 'src/components/settings/Panel.tsx' exists on disk, but not in '0123abcd'";
-        v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false, now: false });
         let s = text(&screen(&mut v, 80, 24)).replace([' ', '\n'], "");
         assert!(s.contains(&why.replace(' ', "")), "{s}");
     }
@@ -1316,6 +1414,14 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
         let (keys, all) = (footer(&buf), text(&buf).replace(' ', ""));
         assert!(!keys.contains("これで終わる") && keys.contains("エディタ") && all.contains("下書きを作れなかった") && !all.contains("enterで終わる"), "{keys}");
+        // When finishing also tells the conversation, enter says so before it is pressed
+        let mut f = Finish::ready("x");
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
+        assert!(footer(&buf).contains("enterこれで終わる"), "{}", footer(&buf));
+        f.tells = true;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 140, 30));
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
+        assert!(footer(&buf).contains("enter終わって、会話にまとめの場所を知らせる"), "{}", footer(&buf));
         // A sentence picked and the boxes its answer names lit: esc puts them out first
         let mut v = view();
         v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));
@@ -1352,7 +1458,7 @@ mod tests {
         // A line of code
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: String::new() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok(vec![format!("{}終わり", "x".repeat(300))]), line: 1, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec![format!("{}終わり", "x".repeat(300))]), line: 1, top: 0, g: false, now: false });
         let s = text(&screen(&mut v, 120, 30));
         assert!(s.lines().any(|l| l.contains("     1 xxx") && l.contains('…')), "{s}");
         // A question taller than the panel

@@ -22,11 +22,13 @@ archify diagram, and opens it beside your conversation.
 - **Walk the diagram.** Select boxes and lines with the arrow keys, play the steps
   one by one (`space`, `n`/`b`), trace upstream, downstream and paths between boxes.
   Architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree,
-  timeline and waterfall diagrams are supported.
+  timeline and waterfall diagrams are supported. Boxes and lines that archify marks
+  as added, changed or removed carry `+`, `~` or `−`, in color.
 - **See the evidence.** `o` opens the source lines a box is based on (`path:line`,
-  at the revision the diagram was made from). In a diagram about code, a box that
-  cites none says "No sources", and a cited file that has changed since then (committed
-  or being edited) says "changed since".
+  at the revision the diagram was made from). The side pane shows what each cited
+  line says. In a diagram about code, a box that cites none says "No sources", and a
+  cited file that has changed since then (committed or being edited) says "changed
+  since"; in its code, `w` shows the file as it is now.
 - **Ask where you are.** `?` asks about the selected box, line or sentence of an
   earlier answer. Questions and answers stay attached to that place and are saved
   next to the diagram. `Tab` after `?` asks a *deep* question: it forks the agent
@@ -34,7 +36,8 @@ archify diagram, and opens it beside your conversation.
 - **Fix it while open.** When the diagram's file changes, the open window reads it
   again. Questions stay on the places still in the diagram.
 - **Switch to the browser.** `H` opens the same state in archify's HTML viewer.
-- **Wrap up.** `Q` drafts notes from your questions and answers.
+- **Wrap up.** `Q` drafts notes from your questions and answers, and tells the
+  conversation beside where they are when its relay is open.
 
 Keys are always shown at the bottom of the screen; `h` lists the rest, and `esc`
 undoes any of them.
@@ -146,7 +149,9 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
 `codex exec`), so it reaches that agent's model provider:
 
 - **`?`:** the diagram (titles, boxes, lines, notes), the code around the cited
-  lines, `git grep` hits for names in the question, and earlier Q&A at that place.
+  lines, the lines visible in the code view (of the file as it is now after `w`,
+  uncommitted changes included), `git grep` hits for names in the question, and
+  earlier Q&A at that place.
   No tools are given to Claude. Codex can't run without tools, so it runs read-only,
   but its sandbox does not limit which files it can read.
 - **Deep question (`Tab`):** the above, plus the conversation that built the diagram
@@ -155,13 +160,17 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
   read.
 - **`Q`:** the titles and lines of the diagrams you asked about, and all of their Q&A,
   to draft the notes, with the same tools as for `?`.
+- **Building with `/diagwalk`:** the agent checks the diagram with `--print`, which
+  shows it as text with what each cited line says (secret-looking values hidden).
+  That goes to the agent's model provider like the rest of the conversation.
 - **MCP (`look`, `diagram`), if you register it:** the agent gets what is on your
   screen: the diagram, the selected place, the code lines visible in the code view,
   what you are typing, and the Q&A there. It goes to the agent's model provider like
-  the rest of the conversation. So do questions you send to the conversation (`@`).
+  the rest of the conversation. So do questions you send to the conversation (`@`),
+  and where the notes are when you finish with `Q`.
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
-`git grep` hits. In the hits that are sent, the value is replaced with `***` where a
+`git grep` hits, and `w` doesn't open them. In the hits that are sent, the value is replaced with `***` where a
 line sets a name that looks like a secret, and in a password in a URL or a Bearer token.
 Both are guesses from names and shapes, not a guarantee.
 

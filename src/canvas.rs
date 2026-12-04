@@ -1,6 +1,6 @@
 //! Lays the diagram out again on a grid of character cells.
 
-use crate::svg::{Anchor, Diagram, Edge, Owner, Text};
+use crate::svg::{Anchor, Change, Diagram, Edge, Owner, Text};
 use crate::text::{trim, wide, width, wrap};
 use std::collections::HashMap;
 
@@ -20,6 +20,8 @@ pub enum Part {
     Fill,
     Bar,
     Name,
+    /// What a pull request did to the box: [+], [~] or [−]
+    Mark,
     Wire,
     Head,
 }
@@ -272,11 +274,16 @@ impl Canvas {
         }
         let mine = || d.texts.iter().filter(move |t| t.owner == owner);
         let away = |t: &&Text| bar || t.x < x - 2.0 || t.x > x + w + 2.0;
+        let mark = d.nodes[n].change.map(Change::mark);
         for t in mine().filter(away) {
             let c = self.start(t, width(&t.s));
             let room = if c < s.left { (s.left - c - 1).max(0) as usize } else { 40 };
             let r = if bar { s.top } else { self.row(t.y - t.size / 3.0) };
             self.write(r, c.max(0), &trim(&t.s, room), owner, Part::Name);
+            // A bar has no border to carry its mark: before its name
+            if bar && t.label && c >= 2 && let Some(m) = mark {
+                self.set(r, c - 2, m, owner, Part::Mark);
+            }
         }
         if bar {
             return;
@@ -285,6 +292,10 @@ impl Canvas {
             self.write(r, s.left, &" ".repeat((s.right - s.left + 1) as usize), owner, Part::Fill);
         }
         self.frame(s, owner, Part::Border, "─│┌┐└┘");
+        // On the top border, so it reads without color and takes no row from the names
+        if let Some(m) = mark {
+            self.write(s.top, s.left + 1, &format!("[{m}]"), owner, Part::Mark);
+        }
         // Text at close heights goes on one row
         let mut inside: Vec<&Text> = mine().filter(|t| !away(t)).collect();
         inside.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
@@ -476,21 +487,23 @@ impl Canvas {
             };
             self.set(y, x, head, owner, Part::Head);
         }
-        if e.label.is_empty() {
+        // A changed line carries its mark before its name, as archify writes it ("+ append entry")
+        let label = e.change.map_or(e.label.clone(), |c| format!("{} {}", c.mark(), e.label).trim_end().to_string());
+        if label.is_empty() {
             return;
         }
         // Look for a place where it fits uncut, longest segments first. If none, write it cut in the longest segment
         let mut runs: Vec<&[(i32, i32)]> = pts.windows(2).collect();
         runs.sort_by_key(|w| -(2 * (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()));
-        let whole = runs.iter().filter(|w| w[0].1 != w[1].1 || (w[0].0 - w[1].0).abs() - 3 >= width(&e.label) as i32);
+        let whole = runs.iter().filter(|w| w[0].1 != w[1].1 || (w[0].0 - w[1].0).abs() - 3 >= width(&label) as i32);
         for (w, must) in whole.map(|w| (*w, false)).chain(runs.first().map(|w| (*w, true))).collect::<Vec<_>>() {
             let ((x1, y1), (x2, y2)) = (w[0], w[1]);
             let (s, spots) = if y1 == y2 {
-                let s = trim(&e.label, ((x2 - x1).abs() - 3).max(0) as usize);
+                let s = trim(&label, ((x2 - x1).abs() - 3).max(0) as usize);
                 let c = x1.min(x2) + ((x2 - x1).abs() - width(&s) as i32) / 2 + 1;
                 (s, vec![(y1 - 1, c), (y1 + 1, c), (y1, c)])
             } else {
-                let s = trim(&e.label, 24);
+                let s = trim(&label, 24);
                 let (mid, w) = ((y1 + y2) / 2, width(&s) as i32);
                 (s, vec![(mid, x1 + 2), (mid, x1 - 1 - w), (mid - 1, x1 + 2), (mid + 1, x1 + 2), (mid, x1)])
             };
@@ -612,6 +625,23 @@ mod tests {
         let t = Canvas::new(&d, square(9.0)).text();
         assert_eq!(t.len(), 1);
         assert!(t[0].contains("名前") && t[0].contains('█'), "{t:?}");
+    }
+
+    #[test]
+    fn what_a_pull_request_changed_is_marked_without_color() {
+        let mut d = three();
+        (d.nodes[0].change, d.nodes[1].change) = (Some(Change::Added), Some(Change::Removed));
+        (d.edges[0].change, d.edges[1].label, d.edges[1].change) = (Some(Change::Modified), String::new(), Some(Change::Removed));
+        let all = Canvas::new(&d, square(9.0)).text().join("\n");
+        // On the box's top border, and before the line's name (alone when the line has none)
+        assert!(all.contains("┌[+]─") && all.contains("┌[−]─") && all.contains("~ 頼む"), "{all}");
+        assert_eq!((all.matches('[').count(), all.matches('−').count(), all.matches("返す").count()), (2, 2, 1), "{all}");
+        let plain = Canvas::new(&three(), square(9.0)).text().join("\n");
+        assert!(!plain.contains(['[', '~', '−']) && plain.contains(" 頼む "), "{plain}");
+        // A bar has no border: before its name
+        let bar = r#"<g data-node-id="a" data-node-label="L" data-change="removed"><rect x="300" y="90" width="200" height="14"/><text data-node-label="" x="60" y="101">名前</text></g>"#;
+        let t = Canvas::new(&read(&page(900, 400, bar)).unwrap(), square(9.0)).text();
+        assert!(t.len() == 1 && t[0].contains("− 名前") && t[0].contains('█'), "{t:?}");
     }
 
     #[test]

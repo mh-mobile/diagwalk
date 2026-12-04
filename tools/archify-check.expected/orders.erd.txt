@@ -1,0 +1,25 @@
+== Order management schema
+╭╌accounts╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮           ╭checkout╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮
+╎ ┌────────────────────────┐╎           ╎┌──────────────────────────┐         ┌─────────────────────────┐╎
+╎ │        customer        │╎           ╎│          order           │         │         payment         │╎
+╎ │ PK id            bigint│╎           ╎│ PK id              bigint│         │ PK id            bigint │╎
+╎ │ UK email   varchar(255)│◄─────┐     ╎│ FK customer_id     bigint│         │ FK order_id      bigint │╎
+╎ │ display_na… varchar(12…│╎     │ pla…╎│   status      varchar(32)│◄╌╌╌╌╌╌╌╌│    method   varchar(32) │╎
+╎ │  created_at timestamptz│╎     └──────│total_amount numeric(12,2)│         │    amount numeric(12,2) │╎
+╰╌└────────────────────────┘╯           ╎│   currency        char(3)│◄──────┐ │    paid_at  timestamptz │╎
+                                        ╎│   placed_at   timestamptz│       │ │ external_ref varchar(64)│╎
+                                        ╎│   updated_at  timestamptz│       │ └─────────────────────────┘╎
+                                        ╰└──────────────────────────┘╌╌╌╌╌╌╌│╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╯
+                                                                            │
+╭╌catalog╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮      │╌line items╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮
+╎ ┌────────────────────────┐              ┌────────────────────────┐ ╎      │┌──────────────────────────┐ ╎
+╎ │       inventory        │              │        product         │ ╎      ││        order_item        │ ╎
+╎ │ PK id           bigint │              │ PK id            bigint│ ╎      ││  PK id             bigint│ ╎
+╎ │ FK product_id   bigint │              │ UK sku      varchar(64)│ ╎      ││  FK order_id       bigint│ ╎
+╎ │warehouse_c… varchar(16)│─────────────►│    name    varchar(160)│ ╎      └│  FK product_id     bigint│ ╎
+╎ │   quantity         int │              │    price  numeric(12,2)│◄────────│    quantity           int│ ╎
+╎ │   reserved_quantity int│              │cost_amount numeric(12,…│ ╎      ╎│  unit_price numeric(12,2)│ ╎
+╎ │  updated_at timestamptz│              │    active       boolean│ ╎      ╎│ discount_am… numeric(12,…│ ╎
+╎ └────────────────────────┘              │  created_at timestamptz│ ╎      ╰└──────────────────────────┘╌╯
+╰╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌└────────────────────────┘╌╯
+exit: 0
