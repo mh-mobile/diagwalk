@@ -115,4 +115,4 @@ codex mcp add diagwalk -- <diagwalk>/target/release/diagwalk mcp                
 
 - `rustup run 1.95.0 cargo test` と `rustup run 1.95.0 cargo clippy --all-targets -- -D warnings`。警告は、ここで落とす（Cargo.toml で警告を禁じると、新しい Rust で入れる人のビルドが落ちる）。
 - **tmux だけで見た目を確かめない。** 端末の種類で壊れ方が違う（curses は Ghostty で罫線を壊した）。`TERM=xterm-ghostty` と `xterm-256color` の pty で動かし、端末エミュレーターの画像で見る。
-- archify の HTML の属性（`data-node-id`、`data-edge-from`、`data-composition-points`、`archify-source-evidence-data`）に頼っている。archify を上げたら、10 種類の例を `--print` で通す（形が変わっていれば、`svg::doubt` の警告が出る）。
+- archify の HTML の属性（`data-node-id`、`data-edge-from`、`data-composition-points`、`archify-source-evidence-data`）に頼っている。archify を上げたら `tools/archify-check` で、archify の例を `--print` で通して前の出力と比べる（形が変わっていれば、`svg::doubt` の警告も出る）。`--print` の出力を変えたら、確かめてから `tools/archify-check --update`。週 1 回、最新の archify で GitHub Actions が同じことをして、違えば Issue を立てる。
