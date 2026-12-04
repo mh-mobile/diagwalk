@@ -121,7 +121,9 @@ pub struct View {
     pub say: String,
     /// The cited files that differ now from the diagram's revision, found once on opening, off this thread
     pub changed: HashSet<String>,
-    changes: Option<Receiver<HashSet<String>>>,
+    /// The same against the merge-base, for the boxes a pull request removed (their code is read there)
+    pub changed_base: HashSet<String>,
+    changes: Option<Receiver<(HashSet<String>, HashSet<String>)>>,
     /// What each cited line says at the revision, read on another thread when opened
     pub cited: code::Cited,
     reads: Option<Receiver<code::Cited>>,
@@ -210,6 +212,7 @@ impl View {
             help: false,
             say: String::new(),
             changed: HashSet::new(),
+            changed_base: HashSet::new(),
             changes: None,
             cited: code::Cited::new(),
             reads: None,
@@ -319,14 +322,13 @@ impl View {
         }
         self.listen();
         // What the check started on opening found is said once
-        if let Some(Ok(set)) = self.changes.as_ref().map(Receiver::try_recv) {
-            self.changes = None;
-            let n = self.d.sources.values().filter(|l| l.iter().any(|s| set.contains(&s.path))).count();
+        if let Some(Ok((set, base))) = self.changes.as_ref().map(Receiver::try_recv) {
+            (self.changes, self.changed, self.changed_base) = (None, set, base);
+            let n = self.d.sources.iter().filter(|&(&n, l)| l.iter().any(|s| self.since(n, &s.path))).count();
             if n > 0 {
                 let m = if ja() { format!("図のあとで、根拠のファイルが変わった箱が {n} 個ある（右の欄に印）") } else { format!("{n} boxes cite files changed since the diagram (marked in the side pane)") };
                 self.say = if self.say.is_empty() { m } else { format!("{}  {m}", self.say) };
             }
-            self.changed = set;
         }
         if let Some(Ok(cited)) = self.reads.as_ref().map(Receiver::try_recv) {
             (self.reads, self.cited) = (None, cited);
@@ -356,13 +358,26 @@ impl View {
         self.check_sources();
     }
 
+    /// Whether a file box n cites has changed since the revision its code is read at.
+    pub fn since(&self, n: usize, path: &str) -> bool {
+        if self.d.rev_of(n) == self.d.rev.as_deref() { self.changed.contains(path) } else { self.changed_base.contains(path) }
+    }
+
     /// Starts finding which cited files changed since the diagram's revision, and reading what the cited lines say (git runs on other threads).
     pub fn check_sources(&mut self) {
         let (Some(repo), Some(rev)) = (self.repo.clone(), self.d.rev.clone()) else { return };
-        let paths: Vec<String> = self.d.sources.values().flatten().map(|s| s.path.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        // A removed box's code is compared where it is read: at the merge-base
+        let base = self.d.base.clone();
+        let paths = |at_base: bool| -> Vec<String> {
+            let mut l: Vec<String> = self.d.sources.iter().filter(|(n, _)| (self.d.rev_of(**n) != Some(rev.as_str())) == at_base).flat_map(|(_, l)| l.iter().map(|s| s.path.clone())).collect();
+            l.sort();
+            l.dedup();
+            l
+        };
+        let (now, removed) = (paths(false), paths(true));
         let (tx, rx) = channel();
         let r = repo.clone();
-        std::thread::spawn(move || tx.send(code::changed(&r, &rev, &paths)));
+        std::thread::spawn(move || tx.send((code::changed(&r, &rev, &now), base.map_or_else(HashSet::new, |b| code::changed(&r, &b, &removed)))));
         self.changes = Some(rx);
         let sources = self.d.cited();
         let (tx, rx) = channel();
@@ -857,20 +872,24 @@ impl View {
     fn code_now(&mut self, now: bool) {
         let Some(c) = &self.code else { return };
         let Some(path) = self.d.sources.get(&self.at).and_then(|l| l.get(c.source)).map(|s| s.path.clone()) else { return };
-        let lines = match (&self.repo, self.d.rev_of(self.at)) {
-            (Some(repo), _) if now => code::now(repo, &path),
-            (Some(repo), Some(rev)) => code::file(repo, rev, &path),
-            _ => return,
+        // Without the diagram's version there is nothing to come back to (or compare with)
+        let (Some(repo), Some(rev)) = (&self.repo, self.d.rev_of(self.at)) else {
+            if now {
+                self.say = tr!("図に版がないので、今のファイルと比べられない", "The diagram has no revision to compare the file with").into();
+            }
+            return;
+        };
+        let then = code::file(repo, rev, &path);
+        let lines = if now { code::now(repo, &path) } else { then.clone() };
+        // Said the same only when both were read and are
+        self.say = match (now, &then, &lines) {
+            (false, ..) => String::new(),
+            (true, Ok(a), Ok(b)) if a == b => tr!("今のファイル（図の版と同じ）", "The file as it is now (the same as in the diagram)").into(),
+            (true, Ok(_), Ok(_)) => tr!("今のファイル。行はずれているかもしれない", "The file as it is now. The line may have moved").into(),
+            (true, ..) => tr!("今のファイル", "The file as it is now").into(),
         };
         let c = self.code.as_mut().expect("checked above");
         (c.lines, c.now) = (lines, now);
-        self.say = if !now {
-            String::new()
-        } else if self.changed.contains(&path) {
-            tr!("今のファイル。行はずれているかもしれない", "The file as it is now. The line may have moved").into()
-        } else {
-            tr!("今のファイル（図の版と同じ）", "The file as it is now (the same as in the diagram)").into()
-        };
     }
 
     fn code_key(&mut self, k: KeyCode) -> bool {
@@ -1327,16 +1346,26 @@ pub mod tests {
         v.changes = Some(rx);
         v.tick(0.0);
         assert!(v.changed.is_empty() && v.say == "前から", "nothing until it is found");
-        tx.send(HashSet::from(["a.rs".to_string()])).unwrap();
+        tx.send((HashSet::from(["a.rs".to_string()]), HashSet::new())).unwrap();
         v.tick(0.0);
         assert!(v.changed.contains("a.rs") && v.changes.is_none(), "{:?}", v.changed);
         assert_eq!(v.say, "前から  図のあとで、根拠のファイルが変わった箱が 2 個ある（右の欄に印）");
         // Nothing changed: nothing said
         let (tx, rx) = channel();
         (v.changes, v.say) = (Some(rx), String::new());
-        tx.send(HashSet::new()).unwrap();
+        tx.send((HashSet::new(), HashSet::new())).unwrap();
         v.tick(0.0);
         assert!(v.say.is_empty() && v.changed.is_empty());
+        // A removed box is compared at the merge-base, where its code is read
+        v.d.nodes[2].change = Some(crate::svg::Change::Removed);
+        (v.d.rev, v.d.base) = (Some("r".into()), Some("b".into()));
+        let (tx, rx) = channel();
+        v.changes = Some(rx);
+        tx.send((HashSet::from(["a.rs".to_string()]), HashSet::from(["c.rs".to_string()]))).unwrap();
+        v.tick(0.0);
+        assert!(v.since(0, "a.rs") && v.since(2, "c.rs") && !v.since(2, "a.rs"));
+        assert_eq!(v.say, "図のあとで、根拠のファイルが変わった箱が 3 個ある（右の欄に印）");
+        v.say.clear();
         // What the cited lines say comes on its own, and isn't said
         let (tx, rx) = channel();
         v.reads = Some(rx);
@@ -1739,6 +1768,17 @@ pub mod tests {
         assert!(v.code.as_ref().is_some_and(|c| !c.now) && v.say.is_empty());
         press(&mut v, "wo");
         assert!(v.code.as_ref().is_some_and(|c| !c.now && c.lines == Ok(vec!["then".into(), "x".into()])));
+        // The same only when both were read and are
+        std::fs::write(d.join("a.rs"), "then\nx\n").unwrap();
+        press(&mut v, "w");
+        assert_eq!(v.say, "今のファイル（図の版と同じ）");
+        press(&mut v, "w");
+        // No revision to come back to: w isn't taken, and esc still closes
+        v.d.rev = None;
+        press(&mut v, "w");
+        assert!(v.code.as_ref().is_some_and(|c| !c.now) && v.say.starts_with("図に版がない"), "{}", v.say);
+        v.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(v.code.is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

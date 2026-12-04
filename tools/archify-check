@@ -33,7 +33,7 @@ fi
 [ -f "$archify" ] || die "archify not found (set ARCHIFY to the path of bin/archify.mjs)"
 archify=$(abs "$archify")
 root=$(dirname "$(dirname "$archify")")
-version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/skill-release.json" 2>/dev/null | head -n 1)
+version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/skill-release.json" 2>/dev/null | head -n 1 || true)
 echo "archify ${version:-unknown}"
 
 # The examples are copied: archify writes the HTML next to the JSON

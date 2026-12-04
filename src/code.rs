@@ -39,6 +39,11 @@ pub fn now(repo: &Path, path: &str) -> Result<Vec<String>, String> {
     if path.starts_with('/') || path.split('/').any(|c| c == "..") || !inside(repo, path) {
         return Err(if ja() { format!("{path} は --repo の外を指している") } else { format!("{path} points outside --repo") });
     }
+    // What is shown can reach the agent (a question, MCP look): not an uncommitted secret, as with the cited lines
+    let target = repo.join(path).canonicalize().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    if [path, target.as_str()].iter().any(|p| hidden(p) || p.split('/').any(|c| c == ".git")) {
+        return Err(tr!("秘密のファイルらしい名前なので、今のファイルは開かない", "Looks like a file of secrets by its name: not opened as it is now").into());
+    }
     std::fs::read(repo.join(path)).map(|b| shown(&b)).map_err(|e| if ja() { format!("今のファイルを読めない：{e}") } else { format!("can't read the file as it is now: {e}") })
 }
 
@@ -510,6 +515,15 @@ mod tests {
             assert!(now(&r, path).is_err_and(|e| e.contains("--repo の外")), "{path}");
         }
         assert!(now(&r, "gone.rs").is_err_and(|e| e.starts_with("今のファイルを読めない")));
+        // Not a file of secrets, nor git's own, even behind a link with another name
+        std::fs::create_dir_all(d.join("r/.git")).unwrap();
+        for f in [".env", ".git/config"] {
+            std::fs::write(d.join("r").join(f), "API_TOKEN=supersecret\n").unwrap();
+        }
+        std::os::unix::fs::symlink(".env", d.join("r/settings.rs")).unwrap();
+        for path in [".env", ".git/config", "settings.rs"] {
+            assert!(now(&r, path).is_err_and(|e| e.starts_with("秘密のファイルらしい")), "{path}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 

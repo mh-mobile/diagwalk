@@ -4,7 +4,7 @@ use crate::text::{clean, flat};
 use crate::tr;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Owner {
@@ -117,6 +117,8 @@ pub struct Diagram {
     pub rev: Option<String>,
     /// The merge-base, in a diagram of a pull request: archify checks a removed box's sources there
     pub base: Option<String>,
+    /// The sources that cite a whole file or a folder, not a line (box, which of its sources): opened at the top
+    pub whole: HashSet<(usize, usize)>,
     pub sources: HashMap<usize, Vec<Source>>,
     pub views: Vec<View>,
 }
@@ -136,7 +138,8 @@ impl Diagram {
     /// Every cited source with where it is read: (box, which of its sources), the revision, the source.
     pub fn cited(&self) -> Vec<((usize, usize), String, Source)> {
         let all = self.sources.iter().flat_map(|(&n, list)| list.iter().enumerate().map(move |(k, s)| (n, k, s)));
-        all.filter_map(|(n, k, s)| Some(((n, k), self.rev_of(n)?.to_string(), s.clone()))).collect()
+        // Not a whole file or folder: its first line isn't what it cites
+        all.filter(|&(n, k, _)| !self.whole.contains(&(n, k))).filter_map(|(n, k, s)| Some(((n, k), self.rev_of(n)?.to_string(), s.clone()))).collect()
     }
 
     /// The boxes that cite no code, in a diagram about code (one with a revision); none in other diagrams.
@@ -460,11 +463,14 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     for (id, list) in nodes {
         let Some(&n) = ids.get(id) else { continue };
         let list = list.as_array().into_iter().flatten();
-        let sources: Vec<Source> = list
-            .filter_map(|s| {
-                Some(Source { path: s["path"].as_str()?.into(), line: s["line"].as_u64().unwrap_or(1) as usize, label: flat(s["label"].as_str().unwrap_or("")) })
-            })
-            .collect();
+        let mut sources: Vec<Source> = vec![];
+        for s in list {
+            let Some(path) = s["path"].as_str() else { continue };
+            if s["line"].as_u64().is_none() || s["kind"] == "directory" {
+                d.whole.insert((n, sources.len()));
+            }
+            sources.push(Source { path: path.into(), line: s["line"].as_u64().unwrap_or(1) as usize, label: flat(s["label"].as_str().unwrap_or("")) });
+        }
         if !sources.is_empty() {
             d.sources.insert(n, sources);
         }
@@ -474,13 +480,11 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
 /// Written in the JSON but not readable from the HTML: a sign that archify's HTML shape changed.
 /// How lines are drawn differs by diagram type (waterfall and timeline have no readable lines), so it's compared with the JSON.
 pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
-    // Lines are what have from and to (connections, messages, transitions and so on; the name differs by type)
+    // Lines are what have from and to in the list of lines; its name differs by type. Not anywhere: a workflow's
+    // semanticChecks.requiredEdges has from and to too, and isn't drawn
     fn lines(v: &Value) -> usize {
-        match v {
-            Value::Object(m) => usize::from(m.get("from").is_some_and(Value::is_string) && m.get("to").is_some_and(Value::is_string)) + m.values().map(lines).sum::<usize>(),
-            Value::Array(a) => a.iter().map(lines).sum(),
-            _ => 0,
-        }
+        let line = |l: &&Value| l["from"].is_string() && l["to"].is_string();
+        ["connections", "edges", "messages", "flows", "transitions", "relationships"].iter().map(|k| v[k].as_array().map_or(0, |a| a.iter().filter(line).count())).sum()
     }
     fn cited(v: &Value) -> usize {
         match v {
@@ -659,6 +663,11 @@ pub mod tests {
             assert_eq!((d.sources[&0][0].path.as_str(), d.sources[&0][0].line, d.sources[&0][0].label.as_str()), ("f.rs", 3, "根拠 <b>"));
             assert!(d.views.is_empty());
         }
+        // A source with no line, or a folder, cites no line: its first line isn't read as what it says
+        let whole = proof.replace(r#"{"path":"f.rs","line":3,"label":"根拠 <b>"}"#, r#"{"path":"f.rs","line":3},{"path":"g.rs"},{"path":"src","kind":"directory","line":1}"#);
+        let d = read(&format!("{whole}{body}")).unwrap();
+        assert_eq!(d.sources[&0].len(), 3);
+        assert_eq!(d.cited().into_iter().map(|(at, _, s)| (at, s.path)).collect::<Vec<_>>(), [((0, 0), "f.rs".to_string())]);
         for bad in ["--open-files-in-pager=touch x", "日本語の版です日本語", "abc", "HEAD", "abc1234 x"] {
             let p = format!(r#"<script id="archify-source-evidence-data" type="application/json">{{"repository":{{"revision":"{bad}"}},"nodes":{{"a":[]}}}}</script>{body}"#);
             assert!(read(&p).unwrap().rev.is_none(), "{bad}");
@@ -716,6 +725,9 @@ pub mod tests {
         let all = read(&two.replace(r#"points="""#, r#"points="1,1;2,2""#)).unwrap();
         assert_eq!(doubt(&all, &joined), None);
         assert_eq!(doubt(&all, &serde_json::json!({"connections": [{"from": "a", "to": "b"}]})), None);
+        // What isn't a list of lines doesn't count, even with from and to
+        let checks = serde_json::json!({"edges": [{"from": "a", "to": "b"}], "semanticChecks": {"requiredEdges": [{"from": "a", "to": "b"}, {"from": "b", "to": "a"}, {"from": "a", "to": "a"}]}});
+        assert_eq!(doubt(&all, &checks), None);
         let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"nodes":{"a":[{"path":"f.rs","line":3}]}}</script>"#;
         let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs"}]}, {"id": "b", "sources": [{"path": "g.rs"}]}]});
         let both = page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B"))) + proof;

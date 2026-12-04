@@ -45,7 +45,7 @@ fn talk_keys() -> Keys {
 
 fn finish_keys(f: &Finish) -> Keys {
     let mut list = vec![
-        ("enter", tr!("これで終わる", "finish")),
+        ("enter", if f.tells { tr!("終わって、会話にまとめの場所を知らせる", "finish, and tell the conversation where the summary is") } else { tr!("これで終わる", "finish") }),
         ("e", tr!("エディタで直す", "edit")),
         ("↑↓", tr!("動かす", "scroll")),
         ("q", tr!("まとめずに終わる", "quit without summary")),
@@ -100,7 +100,7 @@ fn help_keys() -> Keys {
 /// w shows the file as it is now when it changed since the diagram (or when it is shown), and esc comes back from it first.
 fn code_keys(v: &View) -> Keys {
     let now = v.code.as_ref().is_some_and(|c| c.now);
-    let changed = v.code.as_ref().and_then(|c| v.d.sources.get(&v.at)?.get(c.source)).is_some_and(|s| v.changed.contains(&s.path));
+    let changed = v.code.as_ref().and_then(|c| v.d.sources.get(&v.at)?.get(c.source)).is_some_and(|s| v.since(v.at, &s.path));
     let mut keys = vec![
         ("↑/↓ u/d space/b", tr!("動かす", "scroll")),
         ("gg/G", tr!("先頭・末尾", "top/bottom")),
@@ -738,7 +738,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             }
             let file = s.path.rsplit('/').next().unwrap_or(&s.path);
             let on = v.code.as_ref().is_some_and(|c| c.source == i);
-            let since = if v.changed.contains(&s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
+            let since = if v.since(v.at, &s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
             add(&mut out, &format!("{} {file}:{}{since}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
             // What the line says, so one pointing at a blank line or a `}` shows without opening it
             if let Some(line) = v.cited.get(&(v.at, i)) {
@@ -898,7 +898,7 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let title = if c.now {
         format!(" {}:{}  {}", s.path, s.line, tr!("今のファイル（行はずれているかもしれない）", "the file now (the line may have moved)"))
     } else {
-        let since = if v.changed.contains(&s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
+        let since = if v.since(v.at, &s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
         format!(" {}:{}  {}{since}", s.path, s.line, &rev[..rev.len().min(8)])
     };
     pen.write(r.x, r.y, r.width, &trim(&title, r.width as usize), style(TEXT, bar).add_modifier(Modifier::BOLD));
@@ -1414,6 +1414,14 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
         let (keys, all) = (footer(&buf), text(&buf).replace(' ', ""));
         assert!(!keys.contains("これで終わる") && keys.contains("エディタ") && all.contains("下書きを作れなかった") && !all.contains("enterで終わる"), "{keys}");
+        // When finishing also tells the conversation, enter says so before it is pressed
+        let mut f = Finish::ready("x");
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
+        assert!(footer(&buf).contains("enterこれで終わる"), "{}", footer(&buf));
+        f.tells = true;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 140, 30));
+        draw(&mut Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut view(), Some(&mut f));
+        assert!(footer(&buf).contains("enter終わって、会話にまとめの場所を知らせる"), "{}", footer(&buf));
         // A sentence picked and the boxes its answer names lit: esc puts them out first
         let mut v = view();
         v.talk.push(said(Place::Node(0), None, "箱", "とても長い名前の、箱に入らない箱 に書く。"));

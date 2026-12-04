@@ -20,6 +20,8 @@ pub struct Finish {
     failed: bool,
     /// The questions it was drafted from (to know whether a parked draft still fits)
     stamp: Vec<(bool, bool, usize)>,
+    /// Finishing also tells the conversation beside where the summary is (its relay was open when Q was pressed)
+    pub tells: bool,
 }
 
 /// A question that is there and wasn't a failure: something to sum up.
@@ -101,12 +103,12 @@ pub fn resume(views: &[View], parked: Option<Finish>) -> Result<Finish, Option<S
 
 impl Finish {
     pub fn start(views: &[View], earlier: Option<&str>) -> Finish {
-        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, failed: false, stamp: stamp(views) }
+        Finish { draft: String::new(), done: false, scroll: 0, clock: 0.0, asking: Some(ask(prompt(views, earlier), agent(views), None)), edited: false, failed: false, stamp: stamp(views), tells: false }
     }
 
     #[cfg(test)]
     pub fn ready(draft: &str) -> Finish {
-        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, failed: false, stamp: vec![] }
+        Finish { draft: draft.into(), done: true, scroll: 0, clock: 0.0, asking: None, edited: false, failed: false, stamp: vec![], tells: false }
     }
 
     /// A draft that couldn't be made.

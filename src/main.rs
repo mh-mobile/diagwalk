@@ -380,6 +380,7 @@ fn start() -> Result<(), String> {
         }
         None
     });
+    let (draft, tells) = draft.map_or((None, false), |(d, t)| (Some(d), t));
     // If the diagrams were only opened and looked at, the earlier summary stays as it is
     let added = views.iter().zip(&asked_before).any(|(v, &n)| v.talk.len() > n);
     let new = added || views.iter().any(|v| v.talk.iter().any(|t| t.gone));
@@ -403,7 +404,8 @@ fn start() -> Result<(), String> {
     if let Some(path) = wrote {
         let what = if draft.is_some() { tr!("まとめを書きました", "Wrote the summary") } else { tr!("聞いたことを書きました", "Wrote what you asked") };
         let _ = writeln!(stdout(), "{what}{}{}", tr!("：", ": "), path.display());
-        if draft.is_some()
+        // Only when the summary screen said so
+        if tells
             && let Some(said) = tell_done(&views, &path)
         {
             let _ = writeln!(stdout(), "{said}");
@@ -412,14 +414,21 @@ fn start() -> Result<(), String> {
     if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
 }
 
+/// The open relay of the conversation a window belongs to, and that conversation.
+fn relay(views: &[View]) -> Option<(PathBuf, String)> {
+    views.iter().find_map(|v| {
+        let session = v.conversation.clone()?;
+        Some((chat::find(&v.relays, &session)?, session))
+    })
+}
+
 /// After Q, tells the conversation beside where the summary is, when its relay is open (Claude Code: while it runs;
 /// Codex: once its agent has called a diagwalk tool). What to say about it, or None when there is no relay.
 fn tell_done(views: &[View], notes: &Path) -> Option<String> {
-    let (sock, session) = views.iter().find_map(|v| {
-        let session = v.conversation.clone()?;
-        Some((chat::find(&v.relays, &session)?, session))
-    })?;
-    let sent = chat::send(sock, session, view::finished(ja(), &chat::id(), notes)).recv();
+    let (sock, session) = relay(views)?;
+    // The conversation doesn't know this window's folder
+    let notes = std::path::absolute(notes).unwrap_or_else(|_| notes.to_path_buf());
+    let sent = chat::send(sock, session, view::finished(ja(), &chat::id(), &notes)).recv();
     Some(match sent {
         Ok(chat::Sent::Yes) => tr!("会話に、まとめの場所を知らせた", "Told the conversation where the summary is").into(),
         Ok(chat::Sent::No(why) | chat::Sent::Maybe(why)) => {
@@ -597,7 +606,7 @@ fn watch(fd: i32, wait: Duration) {
 }
 
 /// The terminal is left as it was put back (the screen is ended by `start`, after saving).
-fn run(views: &mut [View], watches: &mut [Watch], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
+fn run(views: &mut [View], watches: &mut [Watch], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<(String, bool)>> {
     // Not ratatui::init: its panic hook reports a failed restore with eprintln!, which panics again (abort) once the pane is closed
     catch_panic();
     catch_stop();
@@ -670,7 +679,7 @@ fn read_draft(path: &Path) -> Option<String> {
 }
 
 /// When done, the checked summary (if any).
-fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [Watch], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
+fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [Watch], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<(String, bool)>> {
     let (mut at, mut last, mut looked) = (0, Instant::now(), Instant::now());
     let mut finish: Option<Finish> = None;
     let mut parked: Option<Finish> = None;
@@ -705,7 +714,7 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [
                 (Event::Key(k), Some(f)) => match k.code {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
                     // A draft that couldn't be made doesn't replace the summary checked before
-                    KeyCode::Enter if f.can_finish() => return Ok(Some(f.draft.clone())),
+                    KeyCode::Enter if f.can_finish() => return Ok(Some((f.draft.clone(), f.tells))),
                     KeyCode::Char('e') if f.done => {
                         let draft = f.draft.clone();
                         // Edited only when changed (a failed draft taken as it is still isn't a summary)
@@ -827,7 +836,10 @@ fn summary(views: &mut [View], at: usize, parked: &mut Option<Finish>) -> Option
     if views.iter().any(|v| v.waiting() > 0) {
         views[at].say = tr!("答えを待っている。来てから Q でまとめる", "Waiting for answers. Press Q again once they're in").into();
     } else if views.iter().any(|v| v.talk.iter().any(finish::answered)) {
-        return Some(finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref())));
+        let mut f = finish::resume(views, parked.take()).unwrap_or_else(|earlier| Finish::start(views, earlier.as_deref()));
+        // What enter will do is shown before it is pressed
+        f.tells = relay(views).is_some();
+        return Some(f);
     } else {
         views[at].say = tr!("まだ何も聞いていない。q で終わる", "Nothing asked yet. q quits").into();
     }
@@ -1152,9 +1164,10 @@ mod tests {
         // Another conversation's window doesn't tell this one
         let mut other = view::tests::view();
         (other.relays, other.conversation) = (dir.join("relay"), Some("s2".into()));
-        assert_eq!(tell_done(&[other, v], &notes).as_deref(), Some("会話に、まとめの場所を知らせた"));
+        // A path given from here is made whole: the conversation doesn't know this window's folder
+        assert_eq!(tell_done(&[other, v], Path::new("t/a.notes.md")).as_deref(), Some("会話に、まとめの場所を知らせた"));
         let sent = got.join().unwrap().join("\n");
-        assert!(sent.contains("[diagwalk]") && sent.contains("Q を押して読み終え") && sent.contains("a.notes.md") && sent.contains(r#""session_id":"s1""#), "{sent}");
+        assert!(sent.contains("[diagwalk]") && sent.contains("Q を押して読み終え") && sent.contains(&std::env::current_dir().unwrap().join("t/a.notes.md").display().to_string()) && sent.contains(r#""session_id":"s1""#), "{sent}");
         drop(relay);
         std::fs::remove_dir_all(&dir).unwrap();
     }

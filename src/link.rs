@@ -366,7 +366,7 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
         && let Some(s) = v.d.sources.get(&v.at).and_then(|l| l.get(c.source)) {
             let rev = v.d.rev_of(v.at).unwrap_or("");
             let count = v.d.sources.get(&v.at).map_or(0, Vec::len);
-            let since = if v.changed.contains(&s.path) { "; the file has changed since" } else { "" };
+            let since = if v.since(v.at, &s.path) { "; the file has changed since" } else { "" };
             let version = if c.now { "as it is now in the working tree, not at the diagram's revision (the cited line may have moved)".to_string() } else { format!("at revision {}{since}", &rev[..rev.len().min(12)]) };
             out += &format!("code open: {}:{} (source {}/{count} of {}: {}) {version}\n", s.path, s.line, c.source + 1, node(v, v.at), s.label);
             match &c.lines {
@@ -438,7 +438,7 @@ fn diagram(v: &View) -> String {
         let kind = if b.kind.is_empty() { String::new() } else { format!(" [{}]", b.kind) };
         out += &format!("  {} \"{}\"{sub}{kind}{}\n", b.id, b.label, change(b.change));
         for (k, s) in v.d.sources.get(&n).into_iter().flatten().enumerate() {
-            let since = if v.changed.contains(&s.path) { " (the file has changed since the revision)" } else { "" };
+            let since = if v.since(n, &s.path) { " (the file has changed since the revision)" } else { "" };
             out += &format!("    source {}: {}:{} {}{since}\n", k + 1, s.path, s.line, s.label);
         }
         if unsourced.contains(&n) {

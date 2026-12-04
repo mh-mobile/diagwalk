@@ -149,7 +149,9 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
 `codex exec`), so it reaches that agent's model provider:
 
 - **`?`:** the diagram (titles, boxes, lines, notes), the code around the cited
-  lines, `git grep` hits for names in the question, and earlier Q&A at that place.
+  lines, the lines visible in the code view (of the file as it is now after `w`,
+  uncommitted changes included), `git grep` hits for names in the question, and
+  earlier Q&A at that place.
   No tools are given to Claude. Codex can't run without tools, so it runs read-only,
   but its sandbox does not limit which files it can read.
 - **Deep question (`Tab`):** the above, plus the conversation that built the diagram
@@ -168,7 +170,7 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
   and where the notes are when you finish with `Q`.
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
-`git grep` hits. In the hits that are sent, the value is replaced with `***` where a
+`git grep` hits, and `w` doesn't open them. In the hits that are sent, the value is replaced with `***` where a
 line sets a name that looks like a secret, and in a password in a URL or a Bearer token.
 Both are guesses from names and shapes, not a guarantee.
 
