@@ -55,31 +55,27 @@ Homebrew で（macOS か Linux。ソースからビルドします）：
 
 ```sh
 brew install mh-mobile/tap/diagwalk
-
-# archify がなければ
-npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
-
-ln -s "$(brew --prefix)/opt/diagwalk/share/diagwalk" ~/.claude/skills/diagwalk   # Claude Code
-ln -s "$(brew --prefix)/opt/diagwalk/share/diagwalk" ~/.agents/skills/diagwalk   # Codex
+diagwalk doctor
 ```
-
-以下のコマンドでは、`~/diagwalk` を `$(brew --prefix)/opt/diagwalk/share/diagwalk` に、
-`~/diagwalk/target/release/diagwalk` を `$(brew --prefix)/bin/diagwalk` に読み替えて
-ください。
 
 または clone から（[rustup](https://rustup.rs) が要ります）：
 
 ```sh
 git clone https://github.com/mh-mobile/diagwalk.git ~/diagwalk
-
-# archify がなければ
-npx -y skills@latest add https://archify.si --skill archify --agent claude-code --global --copy --yes
-
-# Claude Code
-ln -s ~/diagwalk ~/.claude/skills/diagwalk
-# Codex（と、~/.agents/skills を読むほかのエージェント）
-ln -s ~/diagwalk ~/.agents/skills/diagwalk
+~/diagwalk/run doctor   # 初めてはビルドしてから（1 分ほど）
 ```
+
+`doctor` は、要るものがそろっているかを見るだけで、何も変えません。次のものが足りなければ、
+この入れ方に合ったパスで、直す 1 行を出します。
+
+- archify（`npx -y skills@latest add …`）
+- Claude Code と Codex のスキルのリンク（`ln -s …`）
+- エージェントに画面を見せる MCP の登録（`claude mcp add …`、`codex mcp add …`。
+  [下](#エージェントに画面を見せるmcp)）
+
+出た行を流し、もう一度 `doctor` で確かめます。入っていないエージェントの分は見ません。
+Homebrew で入れたら、以下の `~/diagwalk/run` は `diagwalk` に、
+`~/diagwalk/target/release/diagwalk` は `$(brew --prefix)/bin/diagwalk` に読み替えてください。
 
 入れたら、新しいエージェントの会話で `/diagwalk` に続けて話題を打ちます。たとえば
 `/diagwalk リクエストがデータベースに届くまで`。Codex では、スキルを `$diagwalk` と
@@ -105,9 +101,6 @@ ln -s ~/diagwalk ~/.agents/skills/diagwalk
 claude mcp add --scope user diagwalk -- ~/diagwalk/target/release/diagwalk mcp   # Claude Code
 codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                  # Codex
 ```
-
-そろっているかは `~/diagwalk/run doctor` で見られます。archify、Node.js、スキルのリンク、
-MCP の登録を並べ、足りないものには直す 1 行を出します。何も変えません。
 
 - **`look`：** 今見ているもの。選んでいる箱や線、モード、光っている箱、画面のコード、
   打ちかけの質問、そこでの問答。「これは何をしてる？」と聞けば、エージェントは
