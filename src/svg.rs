@@ -405,25 +405,28 @@ fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
 /// How lines are drawn differs by diagram type (waterfall and timeline have no readable lines), so it's compared with the JSON.
 pub fn doubt(d: &Diagram, data: &Value) -> Option<&'static str> {
     // Lines are what have from and to (connections, messages, transitions and so on; the name differs by type)
-    fn lines(v: &Value) -> bool {
+    fn lines(v: &Value) -> usize {
         match v {
-            Value::Object(m) => (m.get("from").is_some_and(Value::is_string) && m.get("to").is_some_and(Value::is_string)) || m.values().any(lines),
-            Value::Array(a) => a.iter().any(lines),
-            _ => false,
+            Value::Object(m) => usize::from(m.get("from").is_some_and(Value::is_string) && m.get("to").is_some_and(Value::is_string)) + m.values().map(lines).sum::<usize>(),
+            Value::Array(a) => a.iter().map(lines).sum(),
+            _ => 0,
         }
     }
-    fn cited(v: &Value) -> bool {
+    fn cited(v: &Value) -> usize {
         match v {
-            Value::Object(m) => m.iter().any(|(k, v)| (k == "sources" && v.as_array().is_some_and(|a| !a.is_empty())) || cited(v)),
-            Value::Array(a) => a.iter().any(cited),
-            _ => false,
+            Value::Object(m) => m.iter().map(|(k, v)| usize::from(k == "sources" && v.as_array().is_some_and(|a| !a.is_empty())) + cited(v)).sum(),
+            Value::Array(a) => a.iter().map(cited).sum(),
+            _ => 0,
         }
     }
-    if lines(data) && !d.edges.iter().any(|e| !e.points.is_empty()) {
-        return Some(tr!("線が読めない", "can't read the lines"));
+    // Fewer read than written: some went missing. More is fine (a line can be drawn in pieces).
+    let drawn = d.edges.iter().filter(|e| !e.points.is_empty()).count();
+    if drawn < lines(data) {
+        return Some(if drawn == 0 { tr!("線が読めない", "can't read the lines") } else { tr!("読めない線がある", "can't read some lines") });
     }
-    if cited(data) && d.sources.is_empty() {
-        return Some(tr!("根拠のコードが読めない", "can't read the cited code"));
+    let read = d.sources.len();
+    if read < cited(data) {
+        return Some(if read == 0 { tr!("根拠のコードが読めない", "can't read the cited code") } else { tr!("読めない根拠がある", "can't read some of the cited code") });
     }
     None
 }
@@ -587,6 +590,24 @@ pub mod tests {
         let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs", "line": 1}]}]});
         assert_eq!(doubt(&read(&alone).unwrap(), &cited), Some("根拠のコードが読めない"));
         assert_eq!(doubt(&read(&alone).unwrap(), &serde_json::json!({"nodes": [{"sources": []}]})), None);
+    }
+
+    #[test]
+    fn some_lines_or_sources_missing_is_doubted_too() {
+        let two = page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B") + &wire("w", "a", "b", "0,0;9,9", "") + &wire("v", "b", "a", "", "")));
+        let joined = serde_json::json!({"connections": [{"from": "a", "to": "b"}, {"from": "b", "to": "a"}]});
+        assert_eq!(doubt(&read(&two).unwrap(), &joined), Some("読めない線がある"));
+        // A line drawn in more pieces than written isn't a cause for doubt
+        let all = read(&two.replace(r#"points="""#, r#"points="1,1;2,2""#)).unwrap();
+        assert_eq!(doubt(&all, &joined), None);
+        assert_eq!(doubt(&all, &serde_json::json!({"connections": [{"from": "a", "to": "b"}]})), None);
+        let proof = r#"<script id="archify-source-evidence-data" type="application/json">{"nodes":{"a":[{"path":"f.rs","line":3}]}}</script>"#;
+        let cited = serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs"}]}, {"id": "b", "sources": [{"path": "g.rs"}]}]});
+        let both = page(900, 400, &(boxed("a", 1, 1, "A") + &boxed("b", 300, 1, "B"))) + proof;
+        assert_eq!(doubt(&read(&both).unwrap(), &cited), Some("読めない根拠がある"));
+        let all = read(&both.replace(r#""a":["#, r#""b":[{"path":"g.rs"}],"a":["#)).unwrap();
+        assert_eq!(doubt(&all, &cited), None);
+        assert_eq!(doubt(&all, &serde_json::json!({"nodes": [{"id": "a", "sources": [{"path": "f.rs"}]}]})), None);
     }
 
     #[test]
