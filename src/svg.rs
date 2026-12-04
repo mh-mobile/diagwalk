@@ -13,6 +13,44 @@ pub enum Owner {
     Edge(usize),
 }
 
+/// What a pull request did to a box or a line (archify's data-change).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    Added,
+    Modified,
+    Removed,
+}
+
+impl Change {
+    /// None for "unchanged", and for a word archify doesn't write.
+    fn of(s: &str) -> Option<Change> {
+        match s {
+            "added" => Some(Change::Added),
+            "modified" => Some(Change::Modified),
+            "removed" => Some(Change::Removed),
+            _ => None,
+        }
+    }
+
+    /// The mark on archify's badge.
+    pub fn mark(self) -> char {
+        match self {
+            Change::Added => '+',
+            Change::Modified => '~',
+            Change::Removed => '−',
+        }
+    }
+
+    /// archify's word for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Change::Added => "added",
+            Change::Modified => "modified",
+            Change::Removed => "removed",
+        }
+    }
+}
+
 pub struct Node {
     pub id: String,
     pub label: String,
@@ -20,6 +58,7 @@ pub struct Node {
     pub sub: String,
     /// x, y, width, height
     pub rect: [f64; 4],
+    pub change: Option<Change>,
 }
 
 pub struct Edge {
@@ -29,6 +68,7 @@ pub struct Edge {
     pub label: String,
     pub class: String,
     pub points: Vec<(f64, f64)>,
+    pub change: Option<Change>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,6 +120,11 @@ pub struct Diagram {
 }
 
 impl Diagram {
+    /// Whether it marks what a pull request changed.
+    pub fn marked(&self) -> bool {
+        self.nodes.iter().any(|n| n.change.is_some()) || self.edges.iter().any(|e| e.change.is_some())
+    }
+
     /// The boxes that cite no code, in a diagram about code (one with a revision); none in other diagrams.
     pub fn unsourced(&self) -> Vec<usize> {
         if self.rev.is_none() {
@@ -98,6 +143,7 @@ struct Wire {
     label: String,
     class: String,
     points: Vec<(f64, f64)>,
+    change: Option<Change>,
 }
 
 #[derive(Clone)]
@@ -107,6 +153,8 @@ struct Level {
     dy: f64,
     owner: Owner,
     skip: bool,
+    /// Inside a marked part of a box (an ERD column, a class member), not the box itself
+    part: bool,
 }
 
 /// Only finite numbers: "NaN" or "1e999" would make the canvas loop without end.
@@ -166,12 +214,12 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                         if v.len() == 4 && v[2] > 200.0 && v[3] > 0.0 {
                             d.area = [v[0], v[1], v[2], v[3]];
                             depth = 1;
-                            stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false }];
+                            stack = vec![Level { tag: name, dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false, part: false }];
                         }
                     }
                     continue;
                 }
-                let mut now = stack.last().cloned().unwrap_or(Level { tag: String::new(), dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false });
+                let mut now = stack.last().cloned().unwrap_or(Level { tag: String::new(), dx: 0.0, dy: 0.0, owner: Owner::Back, skip: false, part: false });
                 now.tag = name.clone();
                 let transform = get("transform");
                 if let Some(rest) = transform.strip_prefix("translate(") {
@@ -179,6 +227,8 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     now.dx += v.first().copied().unwrap_or(0.0);
                     now.dy += v.get(1).copied().unwrap_or(0.0);
                 }
+                let id = get("data-node-id");
+                now.part = id.is_empty() && (now.part || at.contains_key("data-change"));
                 if transform.contains("scale(")
                     || matches!(name.as_str(), "defs" | "style" | "script" | "title" | "desc" | "marker" | "pattern" | "symbol")
                     || at.contains_key("data-legend")
@@ -188,10 +238,12 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     || get("class").contains("tree-toggle-glyph")
                     // The background-colored band under each line, not a line
                     || get("data-graph-role") == "automatic-crossover-underlay"
+                    // The box's own change badge, a pill on its border: its mark is read from data-change, not as a row of the box.
+                    // The badge of a marked part stays, in the part's row
+                    || at.contains_key("data-change-badge") && matches!(now.owner, Owner::Node(_)) && !now.part
                 {
                     now.skip = true;
                 }
-                let id = get("data-node-id");
                 if !id.is_empty() && !now.skip {
                     let n = *ids.entry(id.into()).or_insert_with(|| {
                         let label = flat(get("data-node-label"));
@@ -200,6 +252,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                             label: if label.is_empty() { flat(id) } else { label },
                             kind: get("data-node-kind").into(),
                             sub: flat(get("data-node-sublabel")),
+                            change: Change::of(get("data-change")),
                             rect: [0.0; 4],
                         });
                         boxes.push(None);
@@ -218,6 +271,7 @@ pub fn read(page: &str) -> Result<Diagram, String> {
                     if wires[n].label.is_empty() {
                         wires[n].label = flat(get("data-edge-label"));
                     }
+                    wires[n].change = wires[n].change.or(Change::of(get("data-change")));
                     now.owner = Owner::Edge(n);
                 }
                 let num = |k: &str| number(get(k)).unwrap_or(0.0);
@@ -357,10 +411,10 @@ pub fn read(page: &str) -> Result<Diagram, String> {
         node.rect = rect.unwrap_or_default();
     }
     let mut kept: HashMap<usize, usize> = HashMap::new();
-    for (n, Wire { key, from, to, label, class, points }) in wires.into_iter().enumerate() {
+    for (n, Wire { key, from, to, label, class, points, change }) in wires.into_iter().enumerate() {
         if let (Some(&from), Some(&to)) = (ids.get(&from), ids.get(&to)) {
             kept.insert(n, d.edges.len());
-            d.edges.push(Edge { key, from, to, label, class, points });
+            d.edges.push(Edge { key, from, to, label, class, points, change });
         }
     }
     for t in &mut d.texts {
@@ -498,6 +552,34 @@ pub mod tests {
         assert_eq!(d.edges.iter().map(|e| (e.from, e.to, e.label.as_str())).collect::<Vec<_>>(), [(0, 1, "頼む"), (1, 2, "書く"), (1, 0, "返す")]);
         assert!(d.frames.is_empty(), "background rects and ones inside defs aren't taken as frames");
         assert_eq!(d.nodes[0].rect, [40.0, 40.0, 160.0, 60.0]);
+    }
+
+    #[test]
+    fn what_a_pull_request_changed_is_read_from_boxes_and_lines() {
+        // As archify writes it: data-change on the box, on a line's name or on its path; the badge with its glyph inside the box
+        let changed = |b: String, change: &str, glyph: &str| {
+            let badge = format!(r#"<g data-change-badge="{change}"><rect x="9" y="9" width="18" height="13" class="c-mask"/><text x="18" y="18">{glyph}</text></g></g>"#);
+            b.replace("<g ", &format!(r#"<g data-change="{change}" "#)).replace("</g>", &badge)
+        };
+        // A marked column in a box left as it was
+        let column = r#"<g data-er-row="1" data-change="added"><text x="700" y="250">ledger_ref</text><g data-change-badge="added"><text x="640" y="250">+</text></g></g></g>"#;
+        let body = [
+            changed(boxed("a", 40, 40, "A"), "added", "+"),
+            changed(boxed("b", 400, 40, "B"), "removed", "−"),
+            boxed("c", 620, 200, "C").replace("<g ", r#"<g data-change="unchanged" "#).replace("</g>", column),
+            wire("ab", "a", "b", "200,70;400,70", "頼む").replace("<g ", r#"<g data-change="modified" "#),
+            r#"<path data-edge-from="b" data-edge-to="c" data-edge-id="bc" data-change="removed" data-composition-points="560,70;700,70;700,200" d="M 0 0"/>"#.into(),
+            wire("ba", "b", "a", "480,100;480,160", "返す"),
+        ]
+        .concat();
+        let d = read(&page(900, 400, &body)).unwrap();
+        assert_eq!(d.nodes.iter().map(|n| n.change).collect::<Vec<_>>(), [Some(Change::Added), Some(Change::Removed), None]);
+        assert_eq!(d.edges.iter().map(|e| e.change).collect::<Vec<_>>(), [Some(Change::Modified), Some(Change::Removed), None]);
+        // The box's own badge isn't one of its texts (it took a row from the names); a column's stays in its row
+        let texts = |n| d.texts.iter().filter(|t| t.owner == Owner::Node(n)).map(|t| t.s.as_str()).collect::<Vec<_>>();
+        assert_eq!([texts(0), texts(1), texts(2)], [vec!["A"], vec!["B"], vec!["C", "ledger_ref", "+"]]);
+        assert_eq!(d.nodes[0].rect, [40.0, 40.0, 160.0, 60.0]);
+        assert!(d.marked() && !three().marked());
     }
 
     #[test]

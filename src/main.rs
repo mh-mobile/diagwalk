@@ -1128,6 +1128,13 @@ mod tests {
         print(&[v], 80.0, &mut out, false).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.ends_with("根拠の行：\n  B  a.rs:1  }\n  B  a.rs:7  （その行はない）\n"), "{s}");
+        // What a pull request changed is marked in the text too
+        let mut v = view::tests::view();
+        (v.d.nodes[0].change, v.d.edges[0].change) = (Some(svg::Change::Removed), Some(svg::Change::Added));
+        let mut out = vec![];
+        print(&[v], 80.0, &mut out, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("┌[−]─") && s.contains("+ 頼む"), "{s}");
     }
 
     #[test]

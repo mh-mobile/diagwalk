@@ -22,7 +22,8 @@ archify diagram, and opens it beside your conversation.
 - **Walk the diagram.** Select boxes and lines with the arrow keys, play the steps
   one by one (`space`, `n`/`b`), trace upstream, downstream and paths between boxes.
   Architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree,
-  timeline and waterfall diagrams are supported.
+  timeline and waterfall diagrams are supported. Boxes and lines that archify marks
+  as added, changed or removed carry `+`, `~` or `−`, in color.
 - **See the evidence.** `o` opens the source lines a box is based on (`path:line`,
   at the revision the diagram was made from). The side pane shows what each cited
   line says. In a diagram about code, a box that cites none says "No sources", and a

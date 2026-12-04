@@ -4,7 +4,7 @@ use crate::canvas::{Canvas, Cell, Ink, Part};
 use crate::code;
 use crate::graph::{self, Lit, Way};
 use crate::finish::Finish;
-use crate::svg::Owner;
+use crate::svg::{Change, Owner};
 use crate::talk::{self, Place};
 use crate::text::*;
 use crate::tr;
@@ -122,7 +122,7 @@ fn code_keys(v: &View) -> Keys {
 /// On terminals that draw box-drawing characters full-width, use ASCII.
 const PLAIN: &[(char, char)] = &[
     ('─', '-'), ('╌', '-'), ('┄', '-'), ('━', '='), ('│', '|'), ('╎', '|'), ('┊', ':'), ('┌', '+'), ('┐', '+'), ('└', '+'), ('┘', '+'), ('╭', '+'), ('╮', '+'), ('╰', '+'), ('╯', '+'),
-    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'), ('┃', '|'), ('↑', '^'), ('↓', 'v'), ('»', '>'),
+    ('┼', '+'), ('●', '*'), ('•', '*'), ('►', '>'), ('◄', '<'), ('▲', '^'), ('▼', 'v'), ('→', '>'), ('←', '<'), ('·', '.'), ('█', '#'), ('…', '~'), ('▏', '|'), ('┃', '|'), ('↑', '^'), ('↓', 'v'), ('»', '>'), ('−', '-'),
 ];
 
 fn rgb(c: Rgb) -> Color {
@@ -410,7 +410,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
     let (x0, y0) = (cam.0.round() as i32, cam.1.round() as i32);
     // When the participants are kept at the top, nothing above the diagram's top edge is shown (else the real ones would show again below the kept ones)
     let y0 = if pin > 0 { y0.max(b.top) } else { y0 };
-    let (lit, glow, spot) = (v.lit(), glow(v), v.step());
+    let (lit, glow, spot, marked) = (v.lit(), glow(v), v.step(), v.d.marked());
     let mut hits = vec![];
     let c = v.drawn();
     for y in 0..mh {
@@ -423,7 +423,7 @@ fn picture(pen: &mut Pen, map: Rect, v: &mut View) {
                 x += 1;
                 continue;
             };
-            let (mut fg, bg, bold) = paint(v, &cell, &lit, spot);
+            let (mut fg, bg, bold) = paint(v, &cell, &lit, spot, marked);
             let mut ch = match cell.ink {
                 Ink::Ch(ch) => ch,
                 Ink::Tail => ' ', // a full-width character cut at the left edge
@@ -508,7 +508,7 @@ fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
     let (w, h) = (((cw / k).ceil() as u16).clamp(6, 24), ((ch / k).ceil() as u16).clamp(3, 9));
     let r = Rect { x: map.right() - w - 1, y: map.bottom() - h, width: w, height: h };
     let (kx, ky) = (cw / w as f64, ch / h as f64);
-    let lit = v.lit();
+    let (lit, marked) = (v.lit(), v.d.marked());
     let cells: Vec<(u16, u16, Rgb)> = (0..h)
         .flat_map(|y| (0..w).map(move |x| (x, y)))
         .map(|(x, y)| {
@@ -518,8 +518,8 @@ fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
             let (hx, hy) = (kx / 2.0, ky / 2.0);
             let hit = c.spans.iter().position(|s| cx + hx > s.left as f64 && cx - hx <= s.right as f64 && cy + hy > s.top as f64 && cy - hy <= s.bottom as f64);
             let color = match hit {
-                Some(n) if n == v.at && v.mode != Mode::Play => mix(hue(&v.d.nodes[n].kind), TEXT, 0.4),
-                Some(n) if lit.as_ref().is_none_or(|l| l.0.contains(&n)) => mix(base, hue(&v.d.nodes[n].kind), 0.6),
+                Some(n) if n == v.at && v.mode != Mode::Play => mix(box_hue(v, n, marked), TEXT, 0.4),
+                Some(n) if lit.as_ref().is_none_or(|l| l.0.contains(&n)) => mix(base, box_hue(v, n, marked), 0.6),
                 Some(_) => mix(base, LINE, 0.2),
                 None => base,
             };
@@ -533,7 +533,23 @@ fn mini(pen: &mut Pen, map: Rect, v: &mut View, (x0, y0): (i32, i32)) {
     v.seen.mini = Some((r, kx, ky));
 }
 
-fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb, Rgb, bool) {
+/// archify's colors for what a pull request did.
+fn tint(c: Change) -> Rgb {
+    hue(match c {
+        Change::Added => "backend",
+        Change::Modified => "cloud",
+        Change::Removed => "security",
+    })
+}
+
+/// A box's color: its kind's. In a diagram that marks changes (marked), color means change, as in archify:
+/// what was done to the box, and none for a box left as it was.
+fn box_hue(v: &View, n: usize, marked: bool) -> Rgb {
+    let b = &v.d.nodes[n];
+    b.change.map_or(hue(if marked { "" } else { &b.kind }), tint)
+}
+
+fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>, marked: bool) -> (Rgb, Rgb, bool) {
     match cell.owner {
         Owner::Back => {
             let fg = match cell.part {
@@ -546,19 +562,21 @@ fn paint(v: &View, cell: &Cell, lit: &Option<Lit>, spot: Option<usize>) -> (Rgb,
             (fg, BG, false)
         }
         Owner::Node(n) => {
-            let color = hue(&v.d.nodes[n].kind);
+            let color = box_hue(v, n, marked);
             let on = lit.as_ref().is_none_or(|l| l.0.contains(&n));
             let picked = n == v.at && v.mode != Mode::Play;
             let bar = v.drawn().spans[n].top == v.drawn().spans[n].bottom;
             let bg = if bar { BG } else { mix(BG, color, if picked { 0.42 } else { 0.16 }) };
             let line = matches!(cell.part, Part::Border | Part::Bar);
-            let fg = if line { color } else { TEXT };
+            let fg = if line || cell.part == Part::Mark { color } else { TEXT };
             let fg = if picked { mix(fg, (255, 255, 255), 0.4) } else { fg };
             if on { (fg, bg, !line) } else { (mix(fg, BG, 0.52), mix(bg, BG, 0.6), false) }
         }
         Owner::Edge(n) => {
-            let class = &v.d.edges[n].class;
-            let color = if class.contains("emphasis") {
+            let (class, change) = (&v.d.edges[n].class, v.d.edges[n].change);
+            let color = if marked {
+                change.map_or(LINE, tint)
+            } else if class.contains("emphasis") {
                 hue("backend")
             } else if class.contains("security") {
                 hue("security")
@@ -642,6 +660,10 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
     let name = |n: usize| v.d.nodes[n].label.as_str();
     let colon = tr!("：", ": ");
     let mut out: Vec<(String, Look)> = vec![];
+    // What the marks on the boxes and lines mean
+    if v.d.marked() {
+        out.push((tr!("+ 追加  ~ 変更  − 削除", "+ added  ~ changed  − removed").into(), Look::Dim));
+    }
     let add = |out: &mut Vec<(String, Look)>, s: &str, look: Look| out.extend(wrap(s, w).into_iter().map(|l| (l, look)));
     let link = |n: usize| {
         let e = &v.d.edges[n];
@@ -1197,6 +1219,28 @@ mod tests {
         assert!(s.contains("根 拠 な し"), "{s}");
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
         assert!(!text(&screen(&mut v, 120, 30)).contains("根 拠 な し"), "box 0 cites code");
+    }
+
+    #[test]
+    fn a_diagram_of_a_pull_request_colors_what_changed_and_says_what_the_marks_mean() {
+        let mut v = view();
+        let s = text(&screen(&mut v, 170, 40)).replace(' ', "");
+        assert!(!s.contains("追加") && !s.contains('['), "no marks: no legend\n{s}");
+        let lit: Option<Lit> = None;
+        let fg = |v: &View, owner, part| paint(v, &Cell { ink: Ink::Ch('x'), owner, part }, &lit, None, v.d.marked()).0;
+        assert_eq!((fg(&v, Owner::Node(2), Part::Border), fg(&v, Owner::Edge(0), Part::Wire)), (hue("backend"), LINE));
+        let mut v = view();
+        (v.d.nodes[0].change, v.d.nodes[1].change, v.d.edges[0].change, v.d.edges[1].change) = (Some(Change::Removed), Some(Change::Modified), Some(Change::Added), Some(Change::Removed));
+        let s = text(&screen(&mut v, 170, 40)).replace(' ', "");
+        assert!(s.contains("[−]") && s.contains("[~]") && s.contains("+頼む") && s.contains("+追加~変更−削除"), "{s}");
+        // Color means change: what was done, and none for what was left as it was (box c is a backend, line ba a plain one)
+        assert_eq!([fg(&v, Owner::Node(0), Part::Mark), fg(&v, Owner::Node(0), Part::Border), fg(&v, Owner::Node(1), Part::Mark)], [hue("security"), hue("security"), hue("cloud")]);
+        assert_eq!([fg(&v, Owner::Node(2), Part::Border), fg(&v, Owner::Edge(0), Part::Wire), fg(&v, Owner::Edge(1), Part::Head), fg(&v, Owner::Edge(2), Part::Wire)], [hue(""), hue("backend"), hue("security"), LINE]);
+        // A terminal that gets ASCII gets its minus too
+        let mut buf = Buffer::empty(Rect::new(0, 0, 170, 40));
+        draw(&mut Pen { buf: &mut buf, plain: true }, &["x".into()], 0, &mut v, None);
+        let s = text(&buf).replace(' ', "");
+        assert!(s.contains("[-]") && s.contains("-削除") && !s.contains('−'), "{s}");
     }
 
     #[test]

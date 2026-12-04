@@ -346,6 +346,14 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
             out += &format!("  {what}: {s}\n");
         }
     }
+    let change = match v.place() {
+        Place::Node(n) => v.d.nodes[n].change,
+        Place::Edge(n) => v.d.edges[n].change,
+        Place::Whole => None,
+    };
+    if let Some(c) = change {
+        out += &format!("  change: {}\n", c.name());
+    }
     if let Some((nodes, edges)) = v.lit() {
         let ids: Vec<&str> = nodes.iter().map(|&n| v.d.nodes[n].id.as_str()).collect();
         let keys: Vec<&str> = edges.iter().map(|&n| v.d.edges[n].key.as_str()).collect();
@@ -419,12 +427,16 @@ fn diagram(v: &View) -> String {
     if let Some(rev) = &v.d.rev {
         out += &format!("code: revision {rev}{}\n", v.repo.as_ref().map_or(String::new(), |r| format!(" of {}", r.display())));
     }
+    if v.d.marked() {
+        out += "changes: a box or line ends with what the pull request did to it: (added), (modified), (removed)\n";
+    }
+    let change = |c: Option<crate::svg::Change>| c.map_or(String::new(), |c| format!(" ({})", c.name()));
     out += "boxes (id \"label\" sublabel [kind]), with the code each cites (source n):\n";
     let unsourced = v.d.unsourced();
     for (n, b) in v.d.nodes.iter().enumerate() {
         let sub = if b.sub.is_empty() { String::new() } else { format!(" {}", b.sub) };
         let kind = if b.kind.is_empty() { String::new() } else { format!(" [{}]", b.kind) };
-        out += &format!("  {} \"{}\"{sub}{kind}\n", b.id, b.label);
+        out += &format!("  {} \"{}\"{sub}{kind}{}\n", b.id, b.label, change(b.change));
         for (k, s) in v.d.sources.get(&n).into_iter().flatten().enumerate() {
             let since = if v.changed.contains(&s.path) { " (the file has changed since the revision)" } else { "" };
             out += &format!("    source {}: {}:{} {}{since}\n", k + 1, s.path, s.line, s.label);
@@ -435,7 +447,7 @@ fn diagram(v: &View) -> String {
     }
     out += "lines (id: from → to \"label\"), in the order they happen:\n";
     for n in 0..v.d.edges.len() {
-        out += &format!("  {}\n", edge(v, n).trim_start_matches("line "));
+        out += &format!("  {}{}\n", edge(v, n).trim_start_matches("line "), change(v.d.edges[n].change));
     }
     if !v.d.views.is_empty() {
         out += "views (number \"label\": note [boxes]):\n";
@@ -534,6 +546,21 @@ pub mod tests {
         v.at = 1;
         v.code = Some(crate::view::CodeView { source: 0, lines: Ok(vec![]), line: 1, top: 0, g: false, now: false });
         assert!(look(&[v], 0, false).contains("at revision r; the file has changed since\n"));
+    }
+
+    #[test]
+    fn the_agent_is_told_what_a_pull_request_did_to_a_box_or_line() {
+        let mut views = [view()];
+        assert!(!diagram(&views[0]).contains("change") && !look(&views, 0, false).contains("change"), "no marks: nothing said");
+        (views[0].d.nodes[1].change, views[0].d.edges[1].change) = (Some(crate::svg::Change::Removed), Some(crate::svg::Change::Added));
+        let s = diagram(&views[0]);
+        assert!(s.contains("changes: ") && s.contains("  a \"待ち受け\" [backend]\n") && s.contains("  b \"B\" [backend] (removed)\n") && s.contains("  bc: b → c \"書く\" (added)\n") && s.contains("  ba: b → a \"返す\"\n"), "{s}");
+        press(&mut views[0], "→");
+        let s = look(&views, 0, false);
+        assert!(s.contains("selected: box b \"B\"\n  kind: backend\n  change: removed\n"), "{s}");
+        views[0].point(Target::Edge(1), "").unwrap();
+        let s = look(&views, 0, false);
+        assert!(s.contains("selected: line bc: b → c \"書く\"\n  change: added\n"), "{s}");
     }
 
     #[test]
