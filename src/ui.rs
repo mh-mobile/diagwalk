@@ -707,6 +707,10 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             let on = v.code.as_ref().is_some_and(|c| c.source == i);
             let since = if v.changed.contains(&s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
             add(&mut out, &format!("{} {file}:{}{since}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
+            // What the line says, so one pointing at a blank line or a `}` shows without opening it
+            if let Some(line) = v.cited.get(&(s.path.clone(), s.line)) {
+                out.push((trim(&format!("    {}", code::said(line)), w), Look::Dim));
+            }
         }
         // In a diagram about code, a box that cites none says so: what it says wasn't checked against the code
         if v.d.unsourced().contains(&v.at) {
@@ -1190,6 +1194,18 @@ mod tests {
         v.changed.insert("a/b.rs".into());
         let s = text(&screen(&mut v, 140, 30));
         assert!(s.contains("b.rs:3 図 の あ と で 変 更") && s.contains("今 の フ ァ イ ル は 変 わ っ て い る"), "{s}");
+    }
+
+    #[test]
+    fn what_a_cited_line_says_is_shown_under_it() {
+        let mut v = view();
+        v.mode = Mode::Near;
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }, crate::svg::Source { path: "a/b.rs".into(), line: 4, label: String::new() }]);
+        assert!(!text(&screen(&mut v, 140, 30)).contains("空 行"), "nothing until it is read");
+        v.cited.insert(("a/b.rs".into(), 3), Some("fn handle() {".into()));
+        v.cited.insert(("a/b.rs".into(), 4), Some(String::new()));
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(s.contains("    fn handle() {") && s.contains("（ 空 行 ）"), "{s}");
     }
 
     #[test]

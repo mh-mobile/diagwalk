@@ -24,7 +24,8 @@ archify diagram, and opens it beside your conversation.
   Architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree,
   timeline and waterfall diagrams are supported.
 - **See the evidence.** `o` opens the source lines a box is based on (`path:line`,
-  at the revision the diagram was made from). In a diagram about code, a box that
+  at the revision the diagram was made from). The side pane shows what each
+  cited line says. In a diagram about code, a box that
   cites none says "No sources", and a cited file that has changed since then (committed
   or being edited) says "changed since".
 - **Ask where you are.** `?` asks about the selected box, line or sentence of an
@@ -155,6 +156,9 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
   read.
 - **`Q`:** the titles and lines of the diagrams you asked about, and all of their Q&A,
   to draft the notes, with the same tools as for `?`.
+- **Building with `/diagwalk`:** the agent checks the diagram with `--print`, which
+  shows it as text with what each cited line says (secret-looking values hidden).
+  That goes to the agent's model provider like the rest of the conversation.
 - **MCP (`look`, `diagram`), if you register it:** the agent gets what is on your
   screen: the diagram, the selected place, the code lines visible in the code view,
   what you are typing, and the Q&A there. It goes to the agent's model provider like

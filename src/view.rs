@@ -119,6 +119,9 @@ pub struct View {
     /// The cited files that differ now from the diagram's revision, found once on opening, off this thread
     pub changed: HashSet<String>,
     changes: Option<Receiver<HashSet<String>>>,
+    /// What each cited line says at the revision, read on another thread when opened
+    pub cited: code::Cited,
+    reads: Option<Receiver<code::Cited>>,
     pub serial: bool,
     pub seen: Seen,
     canvas: Option<Canvas>,
@@ -205,6 +208,8 @@ impl View {
             say: String::new(),
             changed: HashSet::new(),
             changes: None,
+            cited: code::Cited::new(),
+            reads: None,
             serial,
             seen: Seen::default(),
             canvas: None,
@@ -320,6 +325,9 @@ impl View {
             }
             self.changed = set;
         }
+        if let Some(Ok(cited)) = self.reads.as_ref().map(Receiver::try_recv) {
+            (self.reads, self.cited) = (None, cited);
+        }
     }
 
     /// The diagram read again after its file changed. Built afresh, as when opened, keeping the questions (moved onto the
@@ -345,13 +353,18 @@ impl View {
         self.check_sources();
     }
 
-    /// Starts finding which cited files changed since the diagram's revision (git runs once, on another thread).
+    /// Starts finding which cited files changed since the diagram's revision, and reading what the cited lines say (git runs on other threads).
     pub fn check_sources(&mut self) {
         let (Some(repo), Some(rev)) = (self.repo.clone(), self.d.rev.clone()) else { return };
         let paths: Vec<String> = self.d.sources.values().flatten().map(|s| s.path.clone()).collect::<BTreeSet<_>>().into_iter().collect();
         let (tx, rx) = channel();
-        std::thread::spawn(move || tx.send(code::changed(&repo, &rev, &paths)));
+        let (r, v) = (repo.clone(), rev.clone());
+        std::thread::spawn(move || tx.send(code::changed(&r, &v, &paths)));
         self.changes = Some(rx);
+        let sources: Vec<_> = self.d.sources.values().flatten().cloned().collect();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(code::cited(&repo, &rev, &sources)));
+        self.reads = Some(rx);
     }
 
     /// Receives more of the answers.
@@ -1272,6 +1285,12 @@ pub mod tests {
         tx.send(HashSet::new()).unwrap();
         v.tick(0.0);
         assert!(v.say.is_empty() && v.changed.is_empty());
+        // What the cited lines say comes on its own, and isn't said
+        let (tx, rx) = channel();
+        v.reads = Some(rx);
+        tx.send(code::Cited::from([(("a.rs".to_string(), 1), Some("}".to_string()))])).unwrap();
+        v.tick(0.0);
+        assert!(v.reads.is_none() && v.cited.len() == 1 && v.say.is_empty());
     }
 
     #[test]

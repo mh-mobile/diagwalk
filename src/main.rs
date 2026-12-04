@@ -331,6 +331,11 @@ fn start() -> Result<(), String> {
         tell(&mut views[0].say, d.clone());
     }
     if let Some(cols) = a.print {
+        for v in &mut views {
+            if let (Some(repo), Some(rev)) = (&v.repo, &v.d.rev) {
+                v.cited = code::cited(repo, rev, v.d.sources.values().flatten());
+            }
+        }
         return print(&views, cols, &mut stdout().lock(), !bad.is_empty());
     }
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
@@ -412,6 +417,18 @@ fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Resul
         // For the agent checking what it made: the boxes that cite no code
         let none: Vec<&str> = v.d.unsourced().into_iter().map(|n| v.d.nodes[n].label.as_str()).collect();
         if !none.is_empty() && writeln!(out, "{}{}", tr!("根拠のない箱：", "Boxes with no sources: "), none.join(tr!("、", ", "))).is_err() {
+            break;
+        }
+        // And what each cited line says: one pointing at a blank line or a `}` is fixed while making it
+        let mut cited = vec![];
+        for (n, node) in v.d.nodes.iter().enumerate() {
+            for s in v.d.sources.get(&n).into_iter().flatten() {
+                if let Some(line) = v.cited.get(&(s.path.clone(), s.line)) {
+                    cited.push(format!("  {}  {}:{}  {}", node.label, s.path, s.line, text::trim(code::said(line), 80)));
+                }
+            }
+        }
+        if !cited.is_empty() && writeln!(out, "{}\n{}", tr!("根拠の行：", "Cited lines:"), cited.join("\n")).is_err() {
             break;
         }
     }
@@ -1080,6 +1097,15 @@ mod tests {
         print(&[v], 80.0, &mut out, false).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.ends_with("根拠のない箱：待ち受け、とても長い名前の、箱に入らない箱\n"), "{s}");
+        // What the cited lines say, once read
+        let mut v = view::tests::view();
+        v.d.sources.insert(1, vec![svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }, svg::Source { path: "a.rs".into(), line: 7, label: "y".into() }]);
+        v.cited.insert(("a.rs".into(), 1), Some("}".into()));
+        v.cited.insert(("a.rs".into(), 7), None);
+        let mut out = vec![];
+        print(&[v], 80.0, &mut out, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.ends_with("根拠の行：\n  B  a.rs:1  }\n  B  a.rs:7  （その行はない）\n"), "{s}");
     }
 
     #[test]

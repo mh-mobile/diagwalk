@@ -1,8 +1,9 @@
 //! Reads the cited code from the file at that revision, and tells which cited files have changed since.
 
+use crate::svg::Source;
 use crate::text::{MUTE, Rgb, TEXT, clean, ja};
 use crate::tr;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -50,6 +51,35 @@ pub fn changed(repo: &Path, rev: &str, paths: &[String]) -> HashSet<String> {
         std::fs::read(repo.join(path)).map_or(true, |now| lf(now) != lf(then))
     };
     paths.iter().filter(|p| !p.starts_with('/') && !p.split('/').any(|c| c == "..")).filter(|p| differs(p)).cloned().collect()
+}
+
+/// The cited lines, at the revision: (path, line) → its text, trimmed; None when the file has no such line.
+/// Absent when the file couldn't be read.
+pub type Cited = HashMap<(String, usize), Option<String>>;
+
+/// What each cited line says, so a citation pointing at a blank line or a `}` shows. Each file is read once.
+/// It goes to the agent too (--print), so secrets are kept out as when asking: no files named as secret, no values.
+pub fn cited<'a>(repo: &Path, rev: &str, sources: impl IntoIterator<Item = &'a Source>) -> Cited {
+    let mut files: HashMap<&str, Option<Vec<String>>> = HashMap::new();
+    let mut out = Cited::new();
+    for s in sources {
+        if hidden(&s.path) {
+            continue;
+        }
+        if let Some(lines) = files.entry(&s.path).or_insert_with(|| file(repo, rev, &s.path).ok()) {
+            out.insert((s.path.clone(), s.line), s.line.checked_sub(1).and_then(|i| lines.get(i)).map(|l| mask(l.trim())));
+        }
+    }
+    out
+}
+
+/// A cited line as shown: its text, or what is wrong with it.
+pub fn said(line: &Option<String>) -> &str {
+    match line.as_deref() {
+        None => tr!("（その行はない）", "(no such line)"),
+        Some("") => tr!("（空行）", "(blank line)"),
+        Some(s) => s,
+    }
 }
 
 /// A line cut at LONG characters, ending in … when it was longer.
@@ -440,6 +470,32 @@ mod tests {
         for (repo, rev) in [(d.clone(), "--help"), (d.clone(), ""), (d.clone(), "nothere"), (d.join(".git"), rev.as_str())] {
             assert!(changed(&repo, rev, &paths(&["edited.rs"])).is_empty(), "unknown is unchanged: {rev}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_cited_line_is_read_at_the_revision_once_per_file() {
+        let d = std::env::temp_dir().join(format!("diagwalk-cited-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "fn handle() {\n\n    }\n").unwrap();
+        std::fs::write(d.join(".env"), "A=1\n").unwrap();
+        std::fs::write(d.join("c.rs"), "let api_token = \"abcd\";\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        let rev = String::from_utf8(Command::new("git").arg("-C").arg(&d).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+        std::fs::write(d.join("a.rs"), "now\n").unwrap();
+        let src = |path: &str, line| Source { path: path.into(), line, label: String::new() };
+        let all = [src("a.rs", 1), src("a.rs", 2), src("a.rs", 3), src("a.rs", 9), src("a.rs", 0), src("gone.rs", 1)];
+        let found = cited(&d, &rev, &all);
+        let at = |l| found.get(&("a.rs".to_string(), l)).cloned();
+        assert_eq!([at(1), at(2), at(3), at(9), at(0)], [Some(Some("fn handle() {".into())), Some(Some(String::new())), Some(Some("}".into())), Some(None), Some(None)]);
+        assert!(!found.contains_key(&("gone.rs".to_string(), 1)), "a file that can't be read says nothing");
+        let found = cited(&d, &rev, &[src(".env", 1), src("c.rs", 1)]);
+        assert!(!found.contains_key(&(".env".to_string(), 1)), "a file named as secret isn't read");
+        assert!(!found[&("c.rs".to_string(), 1)].as_ref().unwrap().contains("abcd"), "{found:?}");
+        assert_eq!([said(&None), said(&Some(String::new())), said(&Some("x".into()))], ["（その行はない）", "（空行）", "x"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
