@@ -1,0 +1,20 @@
+== Orders schema — ledger rollout
+╭╌accounts╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮          ╭╌checkout╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮          ╭╌ledger╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮
+╎┌─────────────────────────┐╎          ╎┌[~]──────────────────────┐╎          ╎┌[+]─────────────────────┐ ╎
+╎│        customers        │╎          ╎│         orders          │╎          ╎│     ledger_entries     │ ╎
+╎│  PK id           bigint │╎          ╎│   PK id          bigint │╎          ╎│  PK id             uuid│ ╎
+╎│  UK email  varchar(254) │◄─────┐ pl…╎│   FK customer_id bigint │╎ + records╎│  FK order_id     bigint│ ╎
+╎└────────────────────────…┘╎     └─────│      status varchar(32) │◄───────────│    amount numeric(12,2)│ ╎
+╰╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╯          ╎│total_amount numeric(12,…│◄╌╌╌╌╌┐    ╎│    currency     char(3)│ ╎
+                                       ╎│ +    ledger_ref    uuid │╎     ╎    ╎│ recorded_at timestamptz│ ╎
+                                       ╎│    placed_at timestamptz│╎     ╎    ╎└────────────────────────┘ ╎
+                                       ╰└─────────────────────────┘╯     ╎    ╎                           ╎
+                                                                         ╎ − logged                       ╎
+                                                                         ╎    ╎                           ╎
+                                                                         ╎    ╎┌[−]─────────────────────┐ ╎
+                                                                         ╎    ╎│       audit_log        │ ╎
+                                                                         ╎    ╎│  PK id           bigint│ ╎
+                                                                         └╌╌╌╌╌│  FK order_id     bigint│ ╎
+                                                                              ╎│    event    varchar(64)│ ╎
+                                                                              ╰└───────────────────────…┘╌╯
+exit: 0

@@ -1,0 +1,6 @@
+== Drilldown Overview
+┌───────────────┐                  ┌────────────────────┐              ┌─────────────────┐
+│ Edge Ingress  │       HTTPS      │    API Service     │      SQL     │    Database     │
+│   CDN / LB    │─────────────────►│Drill into child di…│─────────────►│   PostgreSQL    │
+└───────────────┘                  └───────────────────…┘              └─────────────────┘
+exit: 0

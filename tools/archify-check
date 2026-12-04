@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Usage: tools/archify-check [--update] [path/to/diagwalk]    (ARCHIFY=path/to/bin/archify.mjs picks another archify)
+#
+# Runs `diagwalk --print 110` on a copy of every example archify ships and compares what it says with
+# tools/archify-check.expected/. Exit status: 0 the same, 1 something differs, 2 couldn't run.
+# After reviewing a difference, --update rewrites the expected files.
+set -euo pipefail
+
+die() {
+  echo "archify-check: $*" >&2
+  exit 2
+}
+abs() { echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+expected=$here/archify-check.expected
+update=
+case ${1:-} in
+  --update) update=1 && shift ;;
+  -*) die "usage: tools/archify-check [--update] [path/to/diagwalk]" ;;
+esac
+diagwalk=${1:-$here/../target/release/diagwalk}
+[ -f "$diagwalk" ] && [ -x "$diagwalk" ] || die "no diagwalk at $diagwalk (cargo build --release, or pass the binary)"
+diagwalk=$(abs "$diagwalk")
+
+# archify is looked for where diagwalk looks for it (src/page.rs)
+archify=${ARCHIFY:-}
+if [ -z "$archify" ]; then
+  for d in .claude/skills/archify .agents/skills/archify; do
+    [ -f "$HOME/$d/bin/archify.mjs" ] && archify=$HOME/$d/bin/archify.mjs && break
+  done
+fi
+[ -f "$archify" ] || die "archify not found (set ARCHIFY to the path of bin/archify.mjs)"
+archify=$(abs "$archify")
+root=$(dirname "$(dirname "$archify")")
+version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/skill-release.json" 2>/dev/null | head -n 1)
+echo "archify ${version:-unknown}"
+
+# The examples are copied: archify writes the HTML next to the JSON
+tmp=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/in" "$tmp/actual"
+cp "$root"/examples/*.json "$tmp/in/" || die "no examples in $root/examples"
+cd "$tmp/in"
+for f in *.json; do
+  code=0
+  out=$(LANG=C LC_ALL=C ARCHIFY="$archify" "$diagwalk" "$f" --print 110 2>&1) || code=$?
+  # A path in an error would differ on every run and machine
+  printf '%s\nexit: %s\n' "$out" "$code" | sed -e "s|$tmp|<tmp>|g" -e "s|$root|<archify>|g" > "../actual/${f%.json}.txt"
+done
+n=$(find "$tmp/actual" -type f | wc -l | tr -d ' ')
+
+if [ -n "$update" ]; then
+  rm -rf "$expected"
+  cp -R "$tmp/actual" "$expected"
+  echo "$n examples: wrote $expected"
+  exit 0
+fi
+
+[ -d "$expected" ] || die "no $expected yet (run with --update)"
+cp -R "$expected" "$tmp/expected"
+cd "$tmp"
+if summary=$(diff -rq expected actual); then
+  echo "$n examples: all as expected"
+  exit 0
+fi
+echo "$n examples: $(printf '%s\n' "$summary" | wc -l | tr -d ' ') not as expected (after reviewing: tools/archify-check --update)"
+echo "$summary"
+echo
+diff -ruN expected actual || true
+exit 1

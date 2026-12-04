@@ -1,0 +1,27 @@
+== Deployment Release Lifecycle
+                               tests fail
+                         ▼────────────────────┐
+┌──────────┐  pic…╭┌──────────┐╌╌image…╌┌──────────┐  chec… ┌──────────┐  pro… ┌──────────┐
+│  Queued  │──────►│ Building │────────►│Verifying │───────►│  Ready   │──────►│   Live   │
+└─────────…┘      ╰└─────────…┘╌╌╌╌╌╌╌╌╌└─────────…┘        └─────────…┘       └─────────…┘
+                                   │          │                   ▲                 ╎ ▲
+                                   │ abort    └────────┐ ┌────────┘                 ╎ │
+                             abort │    needs sign-off │ │ approved       SLO alert ╎ │ recovered
+                                   ▼                   ▼ │                          ▼ │
+                             ┌──────────┐         ┌──────────┐                 ┌──────────┐
+                             │ Aborted  │         │Needs App…│                 │Health Pa…│
+                             └─────────…┘         └─────────…┘                 └─────────…┘
+                                                        │                            │
+                                                        │ denied                     │ breach persists
+                                                        ▼                            ▼
+                                                  ┌──────────┐                 ┌──────────┐
+                                                  │Cancelled │                 │Rolling B…│
+                                                  └─────────…┘                 └─────────…┘
+                                                                                    │ │
+                                                                           restored │ │ rollback error
+                                                                              ┌─────┘ └───────┐
+                                                                              ▼               ▼
+                                                                        ┌──────────┐    ┌──────────┐
+                                                                        │Rolled Ba…│    │  Failed  │
+                                                                        └─────────…┘    └─────────…┘
+exit: 0

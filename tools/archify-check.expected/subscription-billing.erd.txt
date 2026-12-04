@@ -1,0 +1,29 @@
+== Subscription billing schema
+╭accounts╌╌╌╌╌╌╌╌╌╌╌╌╌╌╮ ┌───billing─────────────────────catalog──────────────────┐╭╌payments╌╌╌╌╌╌╌╌╌╌╌╌╌╮
+╎┌────────────────────┐╎ │  ╎┌────────────────────┐ ╎   ╎┌────────────────────┐╎  │╎┌────────────────────┐╎
+╎│       tenant       │╎ │  ╎│    subscription    │ ╎   ╎│        plan        │╎  │╎│   payment_method   │╎
+╎│ PK id          uuid│◄─┘  ╎│ PK id        bigint│ ╎   ╎│ PK id   varchar(32)│╎  │╎│ PK id        bigint│╎
+╎│ UK slug varchar(64)│◄─────│ FK tenant_id   uuid│ ╎   ╎│   name  varchar(80)│╎  └─│ FK tenant_id   uuid│╎
+╎│   name varchar(160)│◄─┐  ╎│ FK price_id  bigint│ ╎   ╎│ billing_… varchar(…│╎   ╎│   kind  varchar(16)│╎
+╎└───────────────────…┘╎ │  ╎│  status varchar(16)│ ╎   ╎└───────────────────…┘╎   ╎│   last4     char(4)│╎
+╎                      ╎ │  ╎│   seats         int│────────┐        ▲          ╎   ╎└───────────────────…┘╎
+╎                      ╎ │  ╎└───────────────────…┘ ╎   ╎  │        │          ╎   ╎           ▲          ╎
+╎                      ╎ │  ╎           ▲           ╎   ╎  ▼        │          ╎   ╎           │          ╎
+╎┌────────────────────┐╎ │  ╎┌────────────────────┐ ╎   ╎┌────────────────────┐╎   ╎┌────────────────────┐╎
+╎│    user_account    │╎ │  ╎│      invoice       │ ╎   ╎│       price        │╎   ╎│      payment       │╎
+╎│ PK id          uuid│╎ │  ╎│ PK id        bigint│ ╎   ╎│ PK id        bigint│╎   ╎│ PK id        bigint│╎
+╎│UK email varchar(25…│╎ │  ╎│FK subscript… bigint│ ╎   ╎│FK plan_id varchar(…│╎   ╎│FK invoice_id bigint│╎
+╎│ display_… varchar(…│╎ │  ╎│UK number varchar(3…│ ╎   ╎│   currency  char(3)│╎   ╎│FK payment_m… bigint│╎
+╎│   locale    char(5)│╎ │  ╎│  status varchar(16)│ ╎   ╰└───────────────────…┘╯   ╎│amount numeric(12,2)│╎
+╎└───────────────────…┘╎ │  ╎│ subtotal… numeric(…│ ╎                              ╎└───────────────────…┘╎
+╎            ▲         ╎ │  ╎│ tax_amou… numeric(…│◄───────────────────────────────────        ▲          ╎
+╎            │         ╎ │  ╎└───────────────────…┘ ╎                              ╎           │          ╎
+╎            │         ╎ │  ╎           ▲           ╎                              ╎           │          ╎
+╎┌────────────────────┐╎ │  ╎┌────────────────────┐ ╎                              ╎┌────────────────────┐╎
+╎│     membership     │╎ │  ╎│    invoice_line    │ ╎                              ╎│       refund       │╎
+╎│ PK id        bigint│╎ │  ╎│ PK id        bigint│ ╎                              ╎│ PK id        bigint│╎
+╎│ FK tenant_id   uuid│──┘  ╎│FK invoice_id bigint│ ╎                              ╎│FK payment_id bigint│╎
+╎│ FK user_id     uuid│╎    ╎│ descript… varchar(…│ ╎                              ╎│amount numeric(12,2)│╎
+╰└───────────────────…┘╯    ╎│   quantity      int│ ╎                              ╰└───────────────────…┘╯
+                            ╰└───────────────────…┘╌╯
+exit: 0
