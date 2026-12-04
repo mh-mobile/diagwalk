@@ -84,14 +84,14 @@ fn env(key: &str) -> Option<String> {
 }
 
 /// Where Claude Code (CLAUDE_CONFIG_DIR) and Codex (CODEX_HOME) keep their conversations.
-fn homes(var: &dyn Fn(&str) -> Option<String>) -> (PathBuf, PathBuf) {
+pub fn homes(var: &dyn Fn(&str) -> Option<String>) -> (PathBuf, PathBuf) {
     let home = PathBuf::from(var("HOME").unwrap_or_default());
     let claude = var("CLAUDE_CONFIG_DIR").map_or(home.join(".claude"), PathBuf::from);
     let codex = var("CODEX_HOME").map_or(home.join(".codex"), PathBuf::from);
     (claude, codex)
 }
 
-fn on_path(program: &str) -> bool {
+pub fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 

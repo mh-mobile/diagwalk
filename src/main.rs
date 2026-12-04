@@ -4,6 +4,7 @@ mod ask;
 mod canvas;
 mod chat;
 mod code;
+mod doctor;
 mod finish;
 mod graph;
 mod link;
@@ -25,8 +26,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant, SystemTime};
 use text::ja;
 use view::View;
 
@@ -41,6 +42,7 @@ fn help() -> &'static str {
   diagwalk 図.json --print [桁数]                          文字で出す（動かさない）
   diagwalk mcp                                             エージェントの MCP サーバー（stdio）。開いている窓で見ている所を
                                                            エージェントが見て、指し、答えを図に残せる
+  diagwalk doctor                                          要るものがそろっているかを見る（何も変えない）。足りなければ直す 1 行を出す
 
 --session id  図を作った Claude Code か Codex の会話。質問はその会話のエージェントに聞く。
               ? のあと tab で深く聞くと、その会話を写して続け、--repo のコードを読んで答える。
@@ -61,6 +63,7 @@ ARCHIFY         archify.mjs の場所（既定は ~/.claude/skills/archify か ~
   diagwalk a.json --print [COLUMNS]            print as text (no moving)
   diagwalk mcp                                 MCP server for the agent (stdio): it sees what you look at in the
                                                open window, points at places, and leaves answers on the diagram
+  diagwalk doctor                              check what diagwalk needs (changes nothing); prints the line that fixes what is missing
 
 --session ID  The Claude Code or Codex conversation that made the diagram. Questions go to that agent.
               Press tab after ? to ask deep: it forks that conversation and reads the code in --repo to answer.
@@ -189,12 +192,16 @@ fn remember(file: &Path, session: Option<&str>) -> Option<String> {
     session.map(String::from).or_else(|| std::fs::read_to_string(&memo).ok().map(|s| s.trim().to_string()).filter(|s| is_id(s)))
 }
 
-fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View, String> {
-    // A repository given once is used from then on
-    let memo = file.with_extension("repo");
-    let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
-    let given = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir());
-    let repo = repo.or(known.as_deref());
+/// A diagram as read from its file, and a doubt about archify's HTML (if any).
+struct Read {
+    d: svg::Diagram,
+    page: PathBuf,
+    doubt: Option<String>,
+}
+
+/// Reads the diagram in a file, nothing else (no memos, no questions): again while open too. A JSON is made into
+/// its HTML first when that is older.
+fn read(file: &Path, repo: Option<&Path>) -> Result<Read, String> {
     let mut data = None;
     let mut page = file.to_path_buf();
     if file.extension().is_some_and(|e| e == "json") {
@@ -207,10 +214,6 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         data = Some(json);
     }
     let mut d = svg::read(&std::fs::read_to_string(&page).map_err(|e| e.to_string())?)?;
-    // Remembered only for a diagram that opened
-    if let Some(full) = given.filter(|_| ours(&memo, |s| s.starts_with('/') && !s.contains('\n'))) {
-        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
-    }
     if let Some(data) = &data {
         svg::add_views(&mut d, data);
     }
@@ -218,6 +221,20 @@ fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View,
         let version = page::version().map(|v| format!(" {v}")).unwrap_or_default();
         if ja() { format!("archify{version} の HTML の形が変わったかもしれない（{what}）") } else { format!("archify{version} may have changed its HTML ({what})") }
     });
+    Ok(Read { d, page, doubt })
+}
+
+fn load(file: &Path, repo: Option<&Path>, session: Option<&str>) -> Result<View, String> {
+    // A repository given once is used from then on
+    let memo = file.with_extension("repo");
+    let known = std::fs::read_to_string(&memo).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
+    let given = repo.and_then(|r| std::path::absolute(r).ok()).filter(|p| p.is_dir());
+    let repo = repo.or(known.as_deref());
+    let Read { d, page, doubt } = read(file, repo)?;
+    // Remembered only for a diagram that opened
+    if let Some(full) = given.filter(|_| ours(&memo, |s| s.starts_with('/') && !s.contains('\n'))) {
+        let _ = std::fs::write(&memo, full.to_string_lossy().as_bytes());
+    }
     let mut v = View::new(d, page, repo.map(Path::to_path_buf));
     // Ask the agent that has the conversation's record (it can be copied). Without a record, ask whichever is installed, without copying
     let session = remember(file, session);
@@ -267,6 +284,14 @@ fn start() -> Result<(), String> {
     if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::serve().map_err(|e| e.to_string());
     }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "doctor") {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let (claude, codex) = ask::homes(&|k| std::env::var(k).ok());
+        let (report, ok) = doctor::report(&home, (&claude, &codex), &exe, page::archify().map(|p| (p, page::version())), &doctor::version);
+        print!("{report}");
+        return if ok { Ok(()) } else { Err(tr!("足りないものがある（直す 1 行は上に）", "Something is missing (the line that fixes it is above)").into()) };
+    }
     let mut a = args(std::env::args_os().skip(1)).map_err(|why| format!("{why}\n\n{}", help()))?;
     if a.help {
         println!("{}", help());
@@ -277,11 +302,14 @@ fn start() -> Result<(), String> {
     if files.is_empty() {
         return Err(format!("{}\n\n{}", tr!("開く図がない。", "No diagram to open."), help()));
     }
-    let mut views = vec![];
+    let (mut views, mut watches) = (vec![], vec![]);
     let mut bad = vec![];
     for f in &files {
         match load(f, a.repo.as_deref(), a.session.as_deref()) {
-            Ok(v) => views.push(v),
+            Ok(v) => {
+                views.push(v);
+                watches.push(Watch::new(f));
+            }
             Err(why) => bad.push(if ja() { format!("{} を開けません：{why}", f.display()) } else { format!("can't open {}: {why}", f.display()) }),
         }
     }
@@ -308,6 +336,9 @@ fn start() -> Result<(), String> {
     if !(std::io::stdin().is_terminal() && stdout().is_terminal()) {
         return Err(tr!("端末で開いてください（--print なら文字で出せます）", "Open it in a terminal (--print prints it as text)").into());
     }
+    for v in &mut views {
+        v.check_sources();
+    }
     // A terminal crossterm can't wait on (stdin opened from /dev/tty, on macOS) would leave a blank screen at full CPU
     if event::poll(Duration::ZERO).is_err() {
         return Err(tr!("この端末からは読めません。端末でそのまま開いてください（--print なら文字で出せます）", "Can't read this terminal; open it in a terminal as it is (--print prints it as text)").into());
@@ -321,7 +352,7 @@ fn start() -> Result<(), String> {
             None
         }
     };
-    let done = run(&mut views, link.as_ref().map(|l| &l.rx));
+    let done = run(&mut views, &mut watches, link.as_ref().map(|l| &l.rx));
     LOOP.store(false, Ordering::Relaxed);
     // Everything is saved before the terminal is put back: after a hangup, nothing about the terminal may come first
     // Try every save; say at the end what couldn't be done
@@ -377,6 +408,11 @@ fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Resul
         let text = canvas::Canvas::new(&v.d, canvas::square(v.d.area[2] / cols)).text().join("\n");
         if writeln!(out, "== {}\n{text}", v.d.title).is_err() {
             break; // the reader closed first
+        }
+        // For the agent checking what it made: the boxes that cite no code
+        let none: Vec<&str> = v.d.unsourced().into_iter().map(|n| v.d.nodes[n].label.as_str()).collect();
+        if !none.is_empty() && writeln!(out, "{}{}", tr!("根拠のない箱：", "Boxes with no sources: "), none.join(tr!("、", ", "))).is_err() {
+            break;
         }
     }
     if failed { Err(tr!("開けなかった図がある（理由は上に）", "Some diagrams couldn't be opened (why is above)").into()) } else { Ok(()) }
@@ -522,7 +558,7 @@ fn watch(fd: i32, wait: Duration) {
 }
 
 /// The terminal is left as it was put back (the screen is ended by `start`, after saving).
-fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
+fn run(views: &mut [View], watches: &mut [Watch], asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
     // Not ratatui::init: its panic hook reports a failed restore with eprintln!, which panics again (abort) once the pane is closed
     catch_panic();
     catch_stop();
@@ -534,7 +570,7 @@ fn run(views: &mut [View], asks: Option<&Receiver<link::Ask>>) -> std::io::Resul
     let mut term = std::mem::ManuallyDrop::new(ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))?);
     let plain = plain();
     term.clear()?;
-    show(&mut term, views, plain, asks)
+    show(&mut term, views, watches, plain, asks)
 }
 
 /// Raw mode, the alternate screen, and taking the mouse and pastes.
@@ -595,15 +631,16 @@ fn read_draft(path: &Path) -> Option<String> {
 }
 
 /// When done, the checked summary (if any).
-fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
-    let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
-    let (mut at, mut last) = (0, Instant::now());
+fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], watches: &mut [Watch], plain: bool, asks: Option<&Receiver<link::Ask>>) -> std::io::Result<Option<String>> {
+    let (mut at, mut last, mut looked) = (0, Instant::now(), Instant::now());
     let mut finish: Option<Finish> = None;
     let mut parked: Option<Finish> = None;
     loop {
         if STOP.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        // A diagram read again may have another title
+        let titles: Vec<String> = views.iter().map(|v| v.d.title.clone()).collect();
         execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
         term.draw(|f| {
             ui::draw(&mut ui::Pen { buf: f.buffer_mut(), plain }, &titles, at, &mut views[at], finish.as_mut());
@@ -675,7 +712,73 @@ fn show(term: &mut ratatui::DefaultTerminal, views: &mut [View], plain: bool, as
         last = now;
         catch_up(views);
         pass(&mut views[at], finish.as_mut(), dt);
+        // The files are looked at once a second. Not under the summary: it's about the diagram as it was
+        if finish.is_none() && looked.elapsed() >= Duration::from_secs(1) {
+            looked = Instant::now();
+            for (v, w) in views.iter_mut().zip(watches.iter_mut()) {
+                w.look(v);
+            }
+        }
     }
+}
+
+/// A diagram read again, and when its HTML was modified after reading.
+type Reread = (Result<Read, String>, Option<SystemTime>);
+
+/// A diagram's file, watched while open (an agent fixing the diagram writes it again).
+struct Watch {
+    file: PathBuf,
+    /// When the file and its HTML were modified, as of the last reading
+    stamp: [Option<SystemTime>; 2],
+    /// Being read again, with when the HTML was modified after reading
+    reading: Option<Receiver<Reread>>,
+}
+
+impl Watch {
+    fn new(file: &Path) -> Watch {
+        Watch { file: file.to_path_buf(), stamp: stamp(file), reading: None }
+    }
+
+    /// Reads the diagram again once its file changed and then stayed still for a second (it may still be being
+    /// written), on another thread (archify may take seconds). What was read is put in between questions: not while
+    /// one is being typed. Failing, the diagram stays as it was until the file changes again.
+    fn look(&mut self, v: &mut View) {
+        if let Some(rx) = &self.reading {
+            if v.typing.is_some() {
+                return;
+            }
+            match rx.try_recv() {
+                Ok((read, html)) => {
+                    self.stamp[1] = html;
+                    match read {
+                        Ok(r) => v.redrawn(r.d, r.page, r.doubt),
+                        Err(why) => v.say = if ja() { format!("図を読み直せなかった（前の図のまま）：{why}") } else { format!("Couldn't read the diagram again (it stays as it was): {why}") },
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.reading = None;
+            return;
+        }
+        let now = stamp(&self.file);
+        let still = now.iter().flatten().all(|t| t.elapsed().is_ok_and(|d| d >= Duration::from_secs(1)));
+        if now != self.stamp && still {
+            let (tx, rx) = channel();
+            let (file, repo) = (self.file.clone(), v.repo.clone());
+            // The HTML made from the JSON now is newer, and isn't a change. The JSON's time is the one before reading:
+            // written again meanwhile, it is read again
+            std::thread::spawn(move || {
+                let _ = tx.send((read(&file, repo.as_deref()), stamp(&file)[1]));
+            });
+            (self.stamp, self.reading) = (now, Some(rx));
+        }
+    }
+}
+
+/// When a diagram's file and its HTML were last modified.
+fn stamp(file: &Path) -> [Option<SystemTime>; 2] {
+    [file.to_path_buf(), file.with_extension("html")].map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
 }
 
 /// Q: the summary (a parked one, else a new draft) once something was answered and nothing is awaited; else the view says why not.
@@ -813,6 +916,62 @@ mod tests {
     }
 
     #[test]
+    fn a_diagram_changed_while_open_is_read_again_between_questions() {
+        use svg::tests::{boxed, page};
+        let dir = std::env::temp_dir().join(format!("diagwalk-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let html = dir.join("d.html");
+        // ago: how long ago it was written (from a second on, it's still)
+        let write = |body: &str, ago: u64| {
+            std::fs::write(&html, page(900, 400, body)).unwrap();
+            std::fs::File::options().write(true).open(&html).unwrap().set_modified(SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        };
+        let settle = |w: &mut Watch, v: &mut View| {
+            for _ in 0..500 {
+                w.look(v);
+                if w.reading.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("not read");
+        };
+        write(&[boxed("a", 40, 40, "A"), boxed("b", 400, 40, "B"), boxed("c", 620, 200, "C")].concat(), 5);
+        let mut v = load(&html, None, None).unwrap();
+        let mut w = Watch::new(&html);
+        (v.at, v.mode) = (1, view::Mode::Near);
+        v.talk.push(view::tests::said(talk::Place::Node(2), None, "問", "文。"));
+        w.look(&mut v);
+        assert!(w.reading.is_none(), "unchanged");
+        // Changed: read once it's still
+        write(&[boxed("a", 40, 40, "A"), boxed("b", 400, 40, "B")].concat(), 0);
+        w.look(&mut v);
+        assert!(w.reading.is_none(), "still being written");
+        write(&[boxed("a", 40, 40, "A"), boxed("b", 400, 40, "B")].concat(), 4);
+        v.typing = Some(('?', "x".into()));
+        w.look(&mut v);
+        std::thread::sleep(Duration::from_millis(300));
+        w.look(&mut v);
+        assert!(w.reading.is_some() && v.d.nodes.len() == 3, "not put in while a question is typed");
+        v.typing = None;
+        settle(&mut w, &mut v);
+        assert_eq!(v.d.nodes.len(), 2);
+        assert!(v.at == 1 && v.mode == view::Mode::Near, "the box looked at is still looked at");
+        assert!(v.talk[0].place == talk::Place::Whole && v.talk[0].lost.is_some(), "its question is under the whole diagram");
+        assert!(v.say.contains("読み直した") && v.say.contains("1 件"), "{}", v.say);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 140, 40));
+        ui::draw(&mut ui::Pen { buf: &mut buf, plain: false }, &["x".into()], 0, &mut v, None);
+        // Not read: it stays as it was, and isn't tried again until it changes
+        write("<p>no diagram</p>", 3);
+        settle(&mut w, &mut v);
+        assert!(v.say.contains("読み直せなかった") && v.d.nodes.len() == 2, "{}", v.say);
+        v.say.clear();
+        w.look(&mut v);
+        assert!(w.reading.is_none() && v.say.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_mouse_moves_the_diagram_and_the_panel() {
         let mut v = view::tests::view();
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 140, 40));
@@ -910,8 +1069,17 @@ mod tests {
     fn printing_says_with_its_exit_status_that_a_diagram_failed() {
         let mut out = vec![];
         assert!(print(&[view::tests::view()], 80.0, &mut out, false).is_ok());
-        assert!(String::from_utf8(out).unwrap().contains("待ち受け"));
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("待ち受け") && !s.contains("根拠のない箱"), "{s}");
         assert!(print(&[view::tests::view()], 80.0, &mut vec![], true).is_err());
+        // In a diagram about code, the boxes that cite none are named for the agent to check
+        let mut v = view::tests::view();
+        v.d.rev = Some("r".into());
+        v.d.sources.insert(1, vec![svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
+        let mut out = vec![];
+        print(&[v], 80.0, &mut out, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.ends_with("根拠のない箱：待ち受け、とても長い名前の、箱に入らない箱\n"), "{s}");
     }
 
     #[test]

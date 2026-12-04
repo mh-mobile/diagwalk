@@ -358,7 +358,8 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
         && let Some(s) = v.d.sources.get(&v.at).and_then(|l| l.get(c.source)) {
             let rev = v.d.rev.as_deref().unwrap_or("");
             let count = v.d.sources.get(&v.at).map_or(0, Vec::len);
-            out += &format!("code open: {}:{} (source {}/{count} of {}: {}) at revision {}\n", s.path, s.line, c.source + 1, node(v, v.at), s.label, &rev[..rev.len().min(12)]);
+            let since = if v.changed.contains(&s.path) { "; the file has changed since" } else { "" };
+            out += &format!("code open: {}:{} (source {}/{count} of {}: {}) at revision {}{since}\n", s.path, s.line, c.source + 1, node(v, v.at), s.label, &rev[..rev.len().min(12)]);
             match &c.lines {
                 Ok(lines) => {
                     let end = (c.top + v.seen.code_rows.max(1)).min(lines.len());
@@ -418,12 +419,17 @@ fn diagram(v: &View) -> String {
         out += &format!("code: revision {rev}{}\n", v.repo.as_ref().map_or(String::new(), |r| format!(" of {}", r.display())));
     }
     out += "boxes (id \"label\" sublabel [kind]), with the code each cites (source n):\n";
+    let unsourced = v.d.unsourced();
     for (n, b) in v.d.nodes.iter().enumerate() {
         let sub = if b.sub.is_empty() { String::new() } else { format!(" {}", b.sub) };
         let kind = if b.kind.is_empty() { String::new() } else { format!(" [{}]", b.kind) };
         out += &format!("  {} \"{}\"{sub}{kind}\n", b.id, b.label);
         for (k, s) in v.d.sources.get(&n).into_iter().flatten().enumerate() {
-            out += &format!("    source {}: {}:{} {}\n", k + 1, s.path, s.line, s.label);
+            let since = if v.changed.contains(&s.path) { " (the file has changed since the revision)" } else { "" };
+            out += &format!("    source {}: {}:{} {}{since}\n", k + 1, s.path, s.line, s.label);
+        }
+        if unsourced.contains(&n) {
+            out += "    no source: it cites no code\n";
         }
     }
     out += "lines (id: from → to \"label\"), in the order they happen:\n";
@@ -511,6 +517,22 @@ pub mod tests {
         drop(link);
         assert!(!sock.exists(), "no socket left after it ends");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_diagram_tells_the_agent_which_boxes_cite_no_code() {
+        let mut v = view();
+        assert!(!diagram(&v).contains("no source"), "not about code");
+        v.d.rev = Some("r".into());
+        v.d.sources.insert(1, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }]);
+        let s = diagram(&v);
+        assert!(s.contains("  a \"待ち受け\" [backend]\n    no source: it cites no code\n") && s.contains("    source 1: a.rs:1 x\n  c ") && s.matches("no source").count() == 2, "{s}");
+        // A cited file changed since the revision is marked, here and where its code is open
+        v.changed.insert("a.rs".into());
+        assert!(diagram(&v).contains("    source 1: a.rs:1 x (the file has changed since the revision)\n"));
+        v.at = 1;
+        v.code = Some(crate::view::CodeView { source: 0, lines: Ok(vec![]), line: 1, top: 0, g: false });
+        assert!(look(&[v], 0, false).contains("at revision r; the file has changed since\n"));
     }
 
     #[test]

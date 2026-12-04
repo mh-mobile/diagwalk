@@ -1,7 +1,8 @@
-//! Reads the cited code from the file at that revision. Local changes aren't looked at.
+//! Reads the cited code from the file at that revision, and tells which cited files have changed since.
 
 use crate::text::{MUTE, Rgb, TEXT, clean, ja};
 use crate::tr;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -30,6 +31,25 @@ pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
         return Err(if ja() { format!("{rev} で読めない：{why}") } else { format!("can't read it at {rev}: {why}") });
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(|l| short(clean(&l.replace('\t', "    ")))).collect())
+}
+
+/// The cited files that differ in the working tree from the revision (changed in a later commit, or
+/// being edited, or gone). Unknown counts as unchanged: no such revision or path, no working tree, no git.
+/// The whole file is compared, so a change far from the cited line marks it too.
+pub fn changed(repo: &Path, rev: &str, paths: &[String]) -> HashSet<String> {
+    if rev.starts_with('-') || rev.is_empty() {
+        return HashSet::new();
+    }
+    // Not git diff: it refreshes the index, taking its lock from the user's own git (even with --no-optional-locks).
+    // The copy at the revision is read without filters, and line ends are let be (a checkout may turn them into CRLF)
+    let then = |path: &str| Command::new("git").arg("-C").arg(repo).args(["cat-file", "blob", &format!("{rev}:./{path}")]).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let lf = |b: Vec<u8>| b.into_iter().filter(|&c| c != b'\r').collect::<Vec<u8>>();
+    let differs = |path: &String| {
+        // `./` fails in a bare repository (no working tree to compare with)
+        let Some(then) = then(path) else { return false };
+        std::fs::read(repo.join(path)).map_or(true, |now| lf(now) != lf(then))
+    };
+    paths.iter().filter(|p| !p.starts_with('/') && !p.split('/').any(|c| c == "..")).filter(|p| differs(p)).cloned().collect()
 }
 
 /// A line cut at LONG characters, ending in … when it was longer.
@@ -384,6 +404,43 @@ mod tests {
         ] {
             assert_eq!(mask(line), shown, "{line}");
         }
+    }
+
+    #[test]
+    fn cited_files_changed_since_the_revision_are_found_in_the_working_tree() {
+        let d = std::env::temp_dir().join(format!("diagwalk-changed-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        for f in ["edited.rs", "committed.rs", "same.rs", "a b.rs", "sub/in.rs", "out.rs", "deleted.rs", "crlf.rs"] {
+            std::fs::write(d.join(f), "one\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        let rev = String::from_utf8(Command::new("git").arg("-C").arg(&d).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+        for f in ["committed.rs", "out.rs"] {
+            std::fs::write(d.join(f), "two\n").unwrap();
+        }
+        git(&["commit", "-qam", "y"]);
+        for f in ["edited.rs", "a b.rs", "sub/in.rs"] {
+            std::fs::write(d.join(f), "two\n").unwrap();
+        }
+        std::fs::remove_file(d.join("deleted.rs")).unwrap();
+        std::fs::write(d.join("crlf.rs"), "one\r\n").unwrap();
+        // Touched long ago, same content: the index could be refreshed with its new time
+        std::fs::File::options().write(true).open(d.join("same.rs")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        let paths = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let index = std::fs::read(d.join(".git/index")).unwrap();
+        let mut found: Vec<String> = changed(&d, &rev, &paths(&["edited.rs", "committed.rs", "same.rs", "a b.rs", "*.rs", "gone.rs", "../out.rs", "deleted.rs", "crlf.rs"])).into_iter().collect();
+        assert!(std::fs::read(d.join(".git/index")).unwrap() == index, "the index isn't rewritten (its lock is the user's git's)");
+        found.sort();
+        assert_eq!(found, ["a b.rs", "committed.rs", "deleted.rs", "edited.rs"], "a path is taken as it is, not as a pattern; line ends don't count");
+        // In a subfolder given as --repo, paths are from there, and outside isn't looked at
+        assert_eq!(changed(&d.join("sub"), &rev, &paths(&["in.rs", "../out.rs"])), HashSet::from(["in.rs".to_string()]));
+        for (repo, rev) in [(d.clone(), "--help"), (d.clone(), ""), (d.clone(), "nothere"), (d.join(".git"), rev.as_str())] {
+            assert!(changed(&repo, rev, &paths(&["edited.rs"])).is_empty(), "unknown is unchanged: {rev}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

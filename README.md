@@ -16,16 +16,23 @@ archify diagram, and opens it beside your conversation.
 
 ## What you can do
 
+- **Talk about what you see.** With the MCP server registered ([below](#let-the-agent-see-your-screen-mcp)),
+  the agent in your conversation sees the box you are looking at, and moves your screen
+  to the places it explains. Ask "what does this do?" and it knows what "this" is.
 - **Walk the diagram.** Select boxes and lines with the arrow keys, play the steps
   one by one (`space`, `n`/`b`), trace upstream, downstream and paths between boxes.
   Architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree,
   timeline and waterfall diagrams are supported.
 - **See the evidence.** `o` opens the source lines a box is based on (`path:line`,
-  at the revision the diagram was made from).
+  at the revision the diagram was made from). In a diagram about code, a box that
+  cites none says "No sources", and a cited file that has changed since then (committed
+  or being edited) says "changed since".
 - **Ask where you are.** `?` asks about the selected box, line or sentence of an
   earlier answer. Questions and answers stay attached to that place and are saved
   next to the diagram. `Tab` after `?` asks a *deep* question: it forks the agent
   conversation that built the diagram and lets the agent read the code.
+- **Fix it while open.** When the diagram's file changes, the open window reads it
+  again. Questions stay on the places still in the diagram.
 - **Switch to the browser.** `H` opens the same state in archify's HTML viewer.
 - **Wrap up.** `Q` drafts notes from your questions and answers.
 
@@ -97,6 +104,9 @@ not `run` (Codex waits only 10 seconds for an MCP server to start):
 claude mcp add --scope user diagwalk -- ~/diagwalk/target/release/diagwalk mcp   # Claude Code
 codex mcp add diagwalk -- ~/diagwalk/target/release/diagwalk mcp                  # Codex
 ```
+
+To check the setup, run `~/diagwalk/run doctor`. It lists archify, Node.js, the skill links
+and the MCP registrations, with the line that fixes what is missing. It changes nothing.
 
 - **`look`:** what you are looking at now: the selected box or line, the mode,
   highlighted boxes, the code on screen, the question you are typing, and the Q&A
