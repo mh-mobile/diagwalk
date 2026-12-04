@@ -364,7 +364,7 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
     }
     if let Some(c) = &v.code
         && let Some(s) = v.d.sources.get(&v.at).and_then(|l| l.get(c.source)) {
-            let rev = v.d.rev.as_deref().unwrap_or("");
+            let rev = v.d.rev_of(v.at).unwrap_or("");
             let count = v.d.sources.get(&v.at).map_or(0, Vec::len);
             let since = if v.changed.contains(&s.path) { "; the file has changed since" } else { "" };
             let version = if c.now { "as it is now in the working tree, not at the diagram's revision (the cited line may have moved)".to_string() } else { format!("at revision {}{since}", &rev[..rev.len().min(12)]) };
@@ -561,6 +561,13 @@ pub mod tests {
         views[0].point(Target::Edge(1), "").unwrap();
         let s = look(&views, 0, false);
         assert!(s.contains("selected: line bc: b → c \"書く\"\n  change: added\n"), "{s}");
+        // The removed box's code is open at the merge-base, and look says so
+        let v = &mut views[0];
+        (v.d.rev, v.d.base, v.at) = (Some("0123456789abcdef".into()), Some("fedcba9876543210".into()), 1);
+        v.d.sources.insert(1, vec![crate::svg::Source { path: "b.rs".into(), line: 1, label: String::new() }]);
+        v.code = Some(crate::view::CodeView { source: 0, lines: Ok(vec![]), line: 1, top: 0, g: false, now: false });
+        let s = look(&views, 0, false);
+        assert!(s.contains("code open: b.rs:1 ") && s.contains(" at revision fedcba987654\n"), "{s}");
     }
 
     #[test]

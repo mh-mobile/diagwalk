@@ -741,7 +741,7 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
             let since = if v.changed.contains(&s.path) { tr!(" 図のあとで変更", " changed since") } else { "" };
             add(&mut out, &format!("{} {file}:{}{since}  {}", if on { '►' } else { ' ' }, s.line, s.label), if on { Look::Mark } else { Look::Plain });
             // What the line says, so one pointing at a blank line or a `}` shows without opening it
-            if let Some(line) = v.cited.get(&(s.path.clone(), s.line)) {
+            if let Some(line) = v.cited.get(&(v.at, i)) {
                 out.push((trim(&format!("    {}", code::said(line)), w), Look::Dim));
             }
         }
@@ -894,7 +894,7 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let Some(s) = v.d.sources.get(&v.at).and_then(|l| l.get(c.source)) else { return };
     let bar = mix(BG, LINE, 0.18);
     pen.fill(Rect { height: 1, ..r }, style(TEXT, bar));
-    let rev = v.d.rev.as_deref().unwrap_or("");
+    let rev = v.d.rev_of(v.at).unwrap_or("");
     let title = if c.now {
         format!(" {}:{}  {}", s.path, s.line, tr!("今のファイル（行はずれているかもしれない）", "the file now (the line may have moved)"))
     } else {
@@ -1241,6 +1241,15 @@ mod tests {
         draw(&mut Pen { buf: &mut buf, plain: true }, &["x".into()], 0, &mut v, None);
         let s = text(&buf).replace(' ', "");
         assert!(s.contains("[-]") && s.contains("-削除") && !s.contains('−'), "{s}");
+        // The removed box's code is at the merge-base, and its pane says so
+        (v.d.rev, v.d.base) = (Some("aaaaaaaa1".into()), Some("bbbbbbbb2".into()));
+        for n in [0, 1] {
+            v.d.sources.insert(n, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: String::new() }]);
+        }
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false, now: false });
+        assert!(text(&screen(&mut v, 140, 30)).contains(" a/b.rs:3  bbbbbbbb "));
+        v.at = 1;
+        assert!(text(&screen(&mut v, 140, 30)).contains(" a/b.rs:3  aaaaaaaa "));
     }
 
     #[test]
@@ -1275,8 +1284,8 @@ mod tests {
         v.mode = Mode::Near;
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }, crate::svg::Source { path: "a/b.rs".into(), line: 4, label: String::new() }]);
         assert!(!text(&screen(&mut v, 140, 30)).contains("空 行"), "nothing until it is read");
-        v.cited.insert(("a/b.rs".into(), 3), Some("fn handle() {".into()));
-        v.cited.insert(("a/b.rs".into(), 4), Some(String::new()));
+        v.cited.insert((0, 0), Some("fn handle() {".into()));
+        v.cited.insert((0, 1), Some(String::new()));
         let s = text(&screen(&mut v, 140, 30));
         assert!(s.contains("    fn handle() {") && s.contains("（ 空 行 ）"), "{s}");
     }

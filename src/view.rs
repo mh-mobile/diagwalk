@@ -12,6 +12,7 @@ use crate::text::{flat, ja, trim};
 use crate::tr;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -360,12 +361,12 @@ impl View {
         let (Some(repo), Some(rev)) = (self.repo.clone(), self.d.rev.clone()) else { return };
         let paths: Vec<String> = self.d.sources.values().flatten().map(|s| s.path.clone()).collect::<BTreeSet<_>>().into_iter().collect();
         let (tx, rx) = channel();
-        let (r, v) = (repo.clone(), rev.clone());
-        std::thread::spawn(move || tx.send(code::changed(&r, &v, &paths)));
+        let r = repo.clone();
+        std::thread::spawn(move || tx.send(code::changed(&r, &rev, &paths)));
         self.changes = Some(rx);
-        let sources: Vec<_> = self.d.sources.values().flatten().cloned().collect();
+        let sources = self.d.cited();
         let (tx, rx) = channel();
-        std::thread::spawn(move || tx.send(code::cited(&repo, &rev, &sources)));
+        std::thread::spawn(move || tx.send(code::cited(&repo, &sources)));
         self.reads = Some(rx);
     }
 
@@ -842,7 +843,7 @@ impl View {
             self.say = tr!("この箱には、根拠のコードがない", "This box cites no code").into();
             return;
         };
-        let lines = match (&self.repo, &self.d.rev) {
+        let lines = match (&self.repo, self.d.rev_of(self.at)) {
             (Some(repo), Some(rev)) => code::file(repo, rev, &s.path),
             _ => Err(tr!("--repo でリポジトリを渡すと、ここにコードが出る", "Pass the repository with --repo to see the code here").into()),
         };
@@ -856,7 +857,7 @@ impl View {
     fn code_now(&mut self, now: bool) {
         let Some(c) = &self.code else { return };
         let Some(path) = self.d.sources.get(&self.at).and_then(|l| l.get(c.source)).map(|s| s.path.clone()) else { return };
-        let lines = match (&self.repo, &self.d.rev) {
+        let lines = match (&self.repo, self.d.rev_of(self.at)) {
             (Some(repo), _) if now => code::now(repo, &path),
             (Some(repo), Some(rev)) => code::file(repo, rev, &path),
             _ => return,
@@ -945,7 +946,8 @@ impl View {
         };
         let lit = self.lit().map_or(String::new(), |l| l.0.iter().map(|&n| name(n)).collect::<Vec<_>>().join(comma));
         // What git reads (the code cited here, where names in the question appear) is read by what is returned
-        let cited: Vec<(String, crate::svg::Source)> = ends.iter().flat_map(|&n| self.d.sources.get(&n).into_iter().flatten().take(3).map(move |s| (name(n).to_string(), s.clone()))).collect();
+        let at = |n: usize| self.d.rev_of(n).unwrap_or_default().to_string();
+        let cited: Vec<(String, String, crate::svg::Source)> = ends.iter().flat_map(|&n| self.d.sources.get(&n).into_iter().flatten().take(3).map(move |s| (name(n).to_string(), at(n), s.clone()))).collect();
         let git = self.repo.clone().zip(self.d.rev.clone());
         let label = if let Place::Edge(n) = place { self.d.edges[n].label.as_str() } else { "" };
         let asked = format!("{q} {label}");
@@ -968,14 +970,16 @@ impl View {
         Box::new(move || {
             let mut code = String::new();
             if let Some((repo, rev)) = &git {
-                // Per file, its content and the line numbers already given (so nearby sources don't send the same line twice)
-                let mut read: HashMap<&str, (Vec<String>, BTreeSet<usize>)> = HashMap::new();
-                for (who, s) in &cited {
-                    if !read.contains_key(s.path.as_str()) {
-                        let Ok(lines) = code::file(repo, rev, &s.path) else { continue };
-                        read.insert(&s.path, (lines, BTreeSet::new()));
-                    }
-                    let (lines, shown) = read.get_mut(s.path.as_str()).unwrap();
+                // Per file (at the revision it is cited at), its content and the line numbers already given (so nearby sources don't send the same line twice)
+                let mut read = HashMap::new();
+                for (who, at, s) in &cited {
+                    let (lines, shown) = match read.entry((at.as_str(), s.path.as_str())) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            let Ok(lines) = code::file(repo, at, &s.path) else { continue };
+                            e.insert((lines, BTreeSet::<usize>::new()))
+                        }
+                    };
                     let new: String = code::around(lines, s.line, 30).lines().filter(|l| l.split(':').next().and_then(|k| k.parse().ok()).is_none_or(|k| shown.insert(k))).map(|l| format!("{l}\n")).collect();
                     let new = if new.is_empty() { tr!("（上に出したところ）\n", "(shown above)\n").into() } else { new };
                     code += &if ja() { format!("{}:{}（{who}：{}）\n{new}\n", s.path, s.line, s.label) } else { format!("{}:{} ({who}: {})\n{new}\n", s.path, s.line, s.label) };
@@ -1336,7 +1340,7 @@ pub mod tests {
         // What the cited lines say comes on its own, and isn't said
         let (tx, rx) = channel();
         v.reads = Some(rx);
-        tx.send(code::Cited::from([(("a.rs".to_string(), 1), Some("}".to_string()))])).unwrap();
+        tx.send(code::Cited::from([((0, 0), Some("}".to_string()))])).unwrap();
         v.tick(0.0);
         assert!(v.reads.is_none() && v.cited.len() == 1 && v.say.is_empty());
     }
@@ -1792,6 +1796,55 @@ pub mod tests {
         let make = v.asking("x", None, false);
         std::fs::remove_dir_all(&d).unwrap();
         assert!(!make().contains("2: line 2"));
+    }
+
+    #[test]
+    fn a_removed_boxs_code_is_read_at_the_merge_base() {
+        let d = std::env::temp_dir().join(format!("diagwalk-base-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).status().unwrap().success());
+        let head = || String::from_utf8(std::process::Command::new("git").arg("-C").arg(&d).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+        git(&["init", "-q"]);
+        std::fs::write(d.join("old.rs"), "fn audit() {}\n").unwrap();
+        std::fs::write(d.join("kept.rs"), "audit();\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = head();
+        // The pull request: old.rs is gone, and the same line of kept.rs says something else
+        std::fs::remove_file(d.join("old.rs")).unwrap();
+        std::fs::write(d.join("kept.rs"), "ledger();\n").unwrap();
+        git(&["commit", "-qam", "head"]);
+        let src = |p: &str| crate::svg::Source { path: p.into(), line: 1, label: String::new() };
+        let mut v = View::new(three(), PathBuf::from("/x.html"), Some(d.clone()));
+        (v.d.rev, v.d.base, v.d.nodes[0].change) = (Some(head()), Some(base.clone()), Some(crate::svg::Change::Removed));
+        v.d.sources.insert(0, vec![src("old.rs"), src("kept.rs")]);
+        v.d.sources.insert(1, vec![src("kept.rs")]);
+        let shown = |v: &View| v.code.as_ref().unwrap().lines.clone();
+        v.open_code(0);
+        assert_eq!(shown(&v), Ok(vec!["fn audit() {}".to_string()]), "not \"it isn't there\" at the diagram's revision");
+        v.open_code(1);
+        assert_eq!(shown(&v), Ok(vec!["audit();".to_string()]));
+        // w and back: the merge-base again
+        v.code_now(true);
+        v.code_now(false);
+        assert_eq!(shown(&v), Ok(vec!["audit();".to_string()]));
+        // The box that stays reads the diagram's revision
+        v.at = 1;
+        v.open_code(0);
+        assert_eq!(shown(&v), Ok(vec!["ledger();".to_string()]));
+        // What the cited lines say, and the code a question carries, each at its own revision
+        let said = code::cited(&d, &v.d.cited());
+        assert_eq!([&said[&(0, 0)], &said[&(0, 1)], &said[&(1, 0)]], [&Some("fn audit() {}".to_string()), &Some("audit();".to_string()), &Some("ledger();".to_string())]);
+        v.code = None;
+        press(&mut v, "n");
+        let p = v.prompt("x", None, false);
+        assert!(p.contains("1: audit();") && p.contains("1: ledger();") && p.contains("1: fn audit() {}"), "{p}");
+        // Without a merge-base in the page, the diagram's revision as before
+        v.d.base = None;
+        v.at = 0;
+        v.open_code(0);
+        assert!(shown(&v).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -115,6 +115,8 @@ pub struct Diagram {
     /// In a sequence diagram, the thin bars on the lifelines (while called and running)
     pub bars: Vec<[f64; 4]>,
     pub rev: Option<String>,
+    /// The merge-base, in a diagram of a pull request: archify checks a removed box's sources there
+    pub base: Option<String>,
     pub sources: HashMap<usize, Vec<Source>>,
     pub views: Vec<View>,
 }
@@ -123,6 +125,18 @@ impl Diagram {
     /// Whether it marks what a pull request changed.
     pub fn marked(&self) -> bool {
         self.nodes.iter().any(|n| n.change.is_some()) || self.edges.iter().any(|e| e.change.is_some())
+    }
+
+    /// The revision a box's code is cited at: the merge-base for a removed box, else the diagram's.
+    pub fn rev_of(&self, n: usize) -> Option<&str> {
+        let base = self.base.as_deref().filter(|_| self.nodes[n].change == Some(Change::Removed));
+        base.or(self.rev.as_deref())
+    }
+
+    /// Every cited source with where it is read: (box, which of its sources), the revision, the source.
+    pub fn cited(&self) -> Vec<((usize, usize), String, Source)> {
+        let all = self.sources.iter().flat_map(|(&n, list)| list.iter().enumerate().map(move |(k, s)| (n, k, s)));
+        all.filter_map(|(n, k, s)| Some(((n, k), self.rev_of(n)?.to_string(), s.clone()))).collect()
     }
 
     /// The boxes that cite no code, in a diagram about code (one with a revision); none in other diagrams.
@@ -439,8 +453,10 @@ fn keep(texts: &mut Vec<Text>, mut t: Text) {
 fn read_evidence(json: &str, d: &mut Diagram, ids: &HashMap<String, usize>) {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return };
     let Some(nodes) = v["nodes"].as_object() else { return };
-    // The revision goes to git as an argument, so take only a commit hash.
-    d.rev = v["repository"]["revision"].as_str().filter(|r| (7..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
+    // The revisions go to git as arguments, so take only commit hashes.
+    let hash = |r: &Value| r.as_str().filter(|r| (7..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from);
+    d.rev = hash(&v["repository"]["revision"]);
+    d.base = hash(&v["repository"]["baseRevision"]);
     for (id, list) in nodes {
         let Some(&n) = ids.get(id) else { continue };
         let list = list.as_array().into_iter().flatten();
@@ -649,6 +665,23 @@ pub mod tests {
         }
         let none = read(&body).unwrap();
         assert!(none.rev.is_none() && none.sources.is_empty() && none.views.is_empty());
+    }
+
+    #[test]
+    fn a_removed_box_is_cited_at_the_merge_base_when_the_page_has_one() {
+        let proof = |repo: &str| format!(r#"<script id="archify-source-evidence-data" type="application/json">{{"repository":{{{repo}}},"nodes":{{"a":[{{"path":"f.rs","line":3}}],"b":[{{"path":"g.rs","line":1}}]}}}}</script>"#);
+        let body = page(900, 400, &(boxed("a", 1, 1, "A").replace("<g ", r#"<g data-change="removed" "#) + &boxed("b", 300, 1, "B").replace("<g ", r#"<g data-change="modified" "#)));
+        let d = read(&(proof(r#""revision":"abc1234","baseRevision":"def5678""#) + &body)).unwrap();
+        assert_eq!((d.rev_of(0), d.rev_of(1)), (Some("def5678"), Some("abc1234")), "only the removed box");
+        let mut cited: Vec<_> = d.cited().into_iter().map(|(at, rev, s)| (at, rev, s.path)).collect();
+        cited.sort();
+        assert_eq!(cited, [((0, 0), "def5678".to_string(), "f.rs".to_string()), ((1, 0), "abc1234".to_string(), "g.rs".to_string())]);
+        // Without one, or with one that isn't a commit hash (it goes to git as an argument), the diagram's revision
+        for repo in [r#""revision":"abc1234""#, r#""revision":"abc1234","baseRevision":"--help""#, r#""revision":"abc1234","baseRevision":"HEAD""#] {
+            assert_eq!(read(&(proof(repo) + &body)).unwrap().rev_of(0), Some("abc1234"), "{repo}");
+        }
+        let none = read(&(proof(r#""url":"x""#) + &body)).unwrap();
+        assert!(none.rev_of(0).is_none() && none.cited().is_empty());
     }
 
     #[test]

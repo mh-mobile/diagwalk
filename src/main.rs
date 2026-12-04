@@ -332,8 +332,8 @@ fn start() -> Result<(), String> {
     }
     if let Some(cols) = a.print {
         for v in &mut views {
-            if let (Some(repo), Some(rev)) = (&v.repo, &v.d.rev) {
-                v.cited = code::cited(repo, rev, v.d.sources.values().flatten());
+            if let Some(repo) = &v.repo {
+                v.cited = code::cited(repo, &v.d.cited());
             }
         }
         return print(&views, cols, &mut stdout().lock(), !bad.is_empty());
@@ -444,8 +444,8 @@ fn print(views: &[View], cols: f64, out: &mut impl Write, failed: bool) -> Resul
         // And what each cited line says: one pointing at a blank line or a `}` is fixed while making it
         let mut cited = vec![];
         for (n, node) in v.d.nodes.iter().enumerate() {
-            for s in v.d.sources.get(&n).into_iter().flatten() {
-                if let Some(line) = v.cited.get(&(s.path.clone(), s.line)) {
+            for (k, s) in v.d.sources.get(&n).into_iter().flatten().enumerate() {
+                if let Some(line) = v.cited.get(&(n, k)) {
                     cited.push(format!("  {}  {}:{}  {}", node.label, s.path, s.line, text::trim(code::said(line), 80)));
                 }
             }
@@ -1122,8 +1122,8 @@ mod tests {
         // What the cited lines say, once read
         let mut v = view::tests::view();
         v.d.sources.insert(1, vec![svg::Source { path: "a.rs".into(), line: 1, label: "x".into() }, svg::Source { path: "a.rs".into(), line: 7, label: "y".into() }]);
-        v.cited.insert(("a.rs".into(), 1), Some("}".into()));
-        v.cited.insert(("a.rs".into(), 7), None);
+        v.cited.insert((1, 0), Some("}".into()));
+        v.cited.insert((1, 1), None);
         let mut out = vec![];
         print(&[v], 80.0, &mut out, false).unwrap();
         let s = String::from_utf8(out).unwrap();

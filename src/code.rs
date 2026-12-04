@@ -74,21 +74,22 @@ pub fn changed(repo: &Path, rev: &str, paths: &[String]) -> HashSet<String> {
     paths.iter().filter(|p| !p.starts_with('/') && !p.split('/').any(|c| c == "..")).filter(|p| differs(p)).cloned().collect()
 }
 
-/// The cited lines, at the revision: (path, line) → its text, trimmed; None when the file has no such line.
+/// What the cited lines say: (box, which of its sources) → the line's text, trimmed; None when the file has no such line.
 /// Absent when the file couldn't be read.
-pub type Cited = HashMap<(String, usize), Option<String>>;
+pub type Cited = HashMap<(usize, usize), Option<String>>;
 
-/// What each cited line says, so a citation pointing at a blank line or a `}` shows. Each file is read once.
+/// What each cited line says at the revision it is cited at (see Diagram::cited), so a citation pointing at a blank line
+/// or a `}` shows. Each file is read once.
 /// It goes to the agent too (--print), so secrets are kept out as when asking: no files named as secret, no values.
-pub fn cited<'a>(repo: &Path, rev: &str, sources: impl IntoIterator<Item = &'a Source>) -> Cited {
-    let mut files: HashMap<&str, Option<Vec<String>>> = HashMap::new();
+pub fn cited(repo: &Path, sources: &[((usize, usize), String, Source)]) -> Cited {
+    let mut files: HashMap<(&str, &str), Option<Vec<String>>> = HashMap::new();
     let mut out = Cited::new();
-    for s in sources {
+    for (at, rev, s) in sources {
         if hidden(&s.path) {
             continue;
         }
-        if let Some(lines) = files.entry(&s.path).or_insert_with(|| file(repo, rev, &s.path).ok()) {
-            out.insert((s.path.clone(), s.line), s.line.checked_sub(1).and_then(|i| lines.get(i)).map(|l| mask(l.trim())));
+        if let Some(lines) = files.entry((rev, &s.path)).or_insert_with(|| file(repo, rev, &s.path).ok()) {
+            out.insert(*at, s.line.checked_sub(1).and_then(|i| lines.get(i)).map(|l| mask(l.trim())));
         }
     }
     out
@@ -526,14 +527,20 @@ mod tests {
         let rev = String::from_utf8(Command::new("git").arg("-C").arg(&d).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
         std::fs::write(d.join("a.rs"), "now\n").unwrap();
         let src = |path: &str, line| Source { path: path.into(), line, label: String::new() };
-        let all = [src("a.rs", 1), src("a.rs", 2), src("a.rs", 3), src("a.rs", 9), src("a.rs", 0), src("gone.rs", 1)];
-        let found = cited(&d, &rev, &all);
-        let at = |l| found.get(&("a.rs".to_string(), l)).cloned();
-        assert_eq!([at(1), at(2), at(3), at(9), at(0)], [Some(Some("fn handle() {".into())), Some(Some(String::new())), Some(Some("}".into())), Some(None), Some(None)]);
-        assert!(!found.contains_key(&("gone.rs".to_string(), 1)), "a file that can't be read says nothing");
-        let found = cited(&d, &rev, &[src(".env", 1), src("c.rs", 1)]);
-        assert!(!found.contains_key(&(".env".to_string(), 1)), "a file named as secret isn't read");
-        assert!(!found[&("c.rs".to_string(), 1)].as_ref().unwrap().contains("abcd"), "{found:?}");
+        // Source k of box 0, at the revision
+        let at = |list: &[Source]| cited(&d, &list.iter().enumerate().map(|(k, s)| ((0, k), rev.clone(), s.clone())).collect::<Vec<_>>());
+        let found = at(&[src("a.rs", 1), src("a.rs", 2), src("a.rs", 3), src("a.rs", 9), src("a.rs", 0), src("gone.rs", 1)]);
+        let line = |k| found.get(&(0, k)).cloned();
+        assert_eq!([line(0), line(1), line(2), line(3), line(4)], [Some(Some("fn handle() {".into())), Some(Some(String::new())), Some(Some("}".into())), Some(None), Some(None)]);
+        assert!(!found.contains_key(&(0, 5)), "a file that can't be read says nothing");
+        let found = at(&[src(".env", 1), src("c.rs", 1)]);
+        assert!(!found.contains_key(&(0, 0)), "a file named as secret isn't read");
+        assert!(!found[&(0, 1)].as_ref().unwrap().contains("abcd"), "{found:?}");
+        // Each at its own revision: a removed box's line is read at the merge-base, where the same line of the file says something else
+        std::fs::write(d.join("a.rs"), "fn other() {\n").unwrap();
+        git(&["commit", "-qam", "y"]);
+        let found = cited(&d, &[((0, 0), "HEAD".into(), src("a.rs", 1)), ((1, 0), rev.clone(), src("a.rs", 1)), ((1, 1), rev.clone(), src("a.rs", 3))]);
+        assert_eq!([&found[&(0, 0)], &found[&(1, 0)], &found[&(1, 1)]], [&Some("fn other() {".to_string()), &Some("fn handle() {".to_string()), &Some("}".to_string())]);
         assert_eq!([said(&None), said(&Some(String::new())), said(&Some("x".into()))], ["（その行はない）", "（空行）", "x"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
