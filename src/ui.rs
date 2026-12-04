@@ -97,15 +97,26 @@ fn help_keys() -> Keys {
     ]
 }
 
-fn code_keys() -> Keys {
-    vec![
+/// w shows the file as it is now when it changed since the diagram (or when it is shown), and esc comes back from it first.
+fn code_keys(v: &View) -> Keys {
+    let now = v.code.as_ref().is_some_and(|c| c.now);
+    let changed = v.code.as_ref().and_then(|c| v.d.sources.get(&v.at)?.get(c.source)).is_some_and(|s| v.changed.contains(&s.path));
+    let mut keys = vec![
         ("↑/↓ u/d space/b", tr!("動かす", "scroll")),
         ("gg/G", tr!("先頭・末尾", "top/bottom")),
         ("r", tr!("根拠の行に戻る", "back to the cited line")),
         ("o", tr!("次の根拠", "next source")),
         ("?", tr!("ここを質問", "ask about this")),
-        ("esc", tr!("図へ戻る", "back")),
-    ]
+    ];
+    if now {
+        keys.push(("esc", tr!("図の版へ", "back to the diagram's version")));
+    } else {
+        if changed {
+            keys.push(("w", tr!("今のファイル", "the file now")));
+        }
+        keys.push(("esc", tr!("図へ戻る", "back")));
+    }
+    keys
 }
 
 /// On terminals that draw box-drawing characters full-width, use ASCII.
@@ -181,7 +192,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     let mut list = match &finish {
         Some(f) => finish_keys(f),
         _ if v.typing.is_some() => typing_keys(v.typing.as_ref().map_or('?', |t| t.0)),
-        _ if v.code.is_some() => code_keys(),
+        _ if v.code.is_some() => code_keys(v),
         _ if v.focus.is_some() => talk_keys(),
         _ => main_keys(),
     };
@@ -862,8 +873,12 @@ fn code_pane(pen: &mut Pen, r: Rect, v: &mut View) {
     let bar = mix(BG, LINE, 0.18);
     pen.fill(Rect { height: 1, ..r }, style(TEXT, bar));
     let rev = v.d.rev.as_deref().unwrap_or("");
-    let since = if v.changed.contains(&s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
-    let title = format!(" {}:{}  {}{since}", s.path, s.line, &rev[..rev.len().min(8)]);
+    let title = if c.now {
+        format!(" {}:{}  {}", s.path, s.line, tr!("今のファイル（行はずれているかもしれない）", "the file now (the line may have moved)"))
+    } else {
+        let since = if v.changed.contains(&s.path) { tr!("（図の版。今のファイルは変わっている）", " (as of the diagram; the file has changed since)") } else { "" };
+        format!(" {}:{}  {}{since}", s.path, s.line, &rev[..rev.len().min(8)])
+    };
     pen.write(r.x, r.y, r.width, &trim(&title, r.width as usize), style(TEXT, bar).add_modifier(Modifier::BOLD));
     let lines = match &c.lines {
         Ok(l) => l,
@@ -960,7 +975,7 @@ mod tests {
         press(&mut long, "→t");
         let mut code = view();
         code.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0, g: false });
+        code.code = Some(CodeView { source: 0, lines: Ok(vec!["let 変数 = \"全角\"; // x".repeat(9); 40]), line: 3, top: 0, g: false, now: false });
         let mut pointed = serial(3);
         pointed.point(crate::view::Target::Edge(1), &"長いメモ".repeat(40)).unwrap();
         for mut v in [view(), serial(3), serial(60), long, code, pointed] {
@@ -1189,11 +1204,25 @@ mod tests {
         let mut v = view();
         v.mode = Mode::Near;
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false, now: false });
         assert!(!text(&screen(&mut v, 140, 30)).contains("変 わ"));
         v.changed.insert("a/b.rs".into());
         let s = text(&screen(&mut v, 140, 30));
         assert!(s.contains("b.rs:3 図 の あ と で 変 更") && s.contains("今 の フ ァ イ ル は 変 わ っ て い る"), "{s}");
+    }
+
+    #[test]
+    fn the_code_pane_says_which_version_it_shows_and_what_w_and_esc_do() {
+        let mut v = view();
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 9]), line: 3, top: 0, g: false, now: false });
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(!s.contains("w 今") && s.contains("esc 図 へ 戻 る"), "w only when the file changed: {s}");
+        v.changed.insert("a/b.rs".into());
+        assert!(text(&screen(&mut v, 140, 30)).contains("w 今 の フ ァ イ ル"));
+        v.code.as_mut().unwrap().now = true;
+        let s = text(&screen(&mut v, 140, 30));
+        assert!(s.contains("a/b.rs:3  今 の フ ァ イ ル （ 行 は ず れ て い る か も し れ な い ）") && s.contains("esc 図 の 版 へ") && !s.contains("w 今"), "{s}");
     }
 
     #[test]
@@ -1212,7 +1241,7 @@ mod tests {
     fn code_shows_its_line_and_why_there_is_none() {
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a/b.rs".into(), line: 3, label: "根拠".into() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok((1..9).map(|i| format!("line{i}")).collect()), line: 3, top: 0, g: false, now: false });
         let s = text(&screen(&mut v, 120, 30));
         assert!(s.contains("a/b.rs:3") && s.contains("     3 line3") && s.contains("line8"), "{s}");
         v.code.as_mut().unwrap().lines = Err("ないものはない".into());
@@ -1224,7 +1253,7 @@ mod tests {
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "src/components/settings/Panel.tsx".into(), line: 1, label: String::new() }]);
         let why = "0123abcd で読めない：fatal: path 'src/components/settings/Panel.tsx' exists on disk, but not in '0123abcd'";
-        v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Err(why.into()), line: 1, top: 0, g: false, now: false });
         let s = text(&screen(&mut v, 80, 24)).replace([' ', '\n'], "");
         assert!(s.contains(&why.replace(' ', "")), "{s}");
     }
@@ -1368,7 +1397,7 @@ mod tests {
         // A line of code
         let mut v = view();
         v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: String::new() }]);
-        v.code = Some(CodeView { source: 0, lines: Ok(vec![format!("{}終わり", "x".repeat(300))]), line: 1, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec![format!("{}終わり", "x".repeat(300))]), line: 1, top: 0, g: false, now: false });
         let s = text(&screen(&mut v, 120, 30));
         assert!(s.lines().any(|l| l.contains("     1 xxx") && l.contains('…')), "{s}");
         // A question taller than the panel

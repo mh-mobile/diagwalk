@@ -54,6 +54,8 @@ pub struct CodeView {
     pub top: usize,
     /// g was pressed once (waiting for vim's gg)
     pub g: bool,
+    /// Showing the file as it is now, not at the diagram's revision (w; esc goes back)
+    pub now: bool,
 }
 
 /// Where things are on screen as drawn. Remembered to know what the mouse is on.
@@ -847,7 +849,27 @@ impl View {
         let top = s.line.saturating_sub(1 + self.seen.code_rows.max(12) / 3);
         // A cited line past the end of the file (it changed since) still shows the file's last page
         let top = lines.as_ref().map_or(top, |l| top.min(l.len().saturating_sub(self.seen.code_rows.max(1))));
-        self.code = Some(CodeView { source, lines, line: s.line, top, g: false });
+        self.code = Some(CodeView { source, lines, line: s.line, top, g: false, now: false });
+    }
+
+    /// Shows the open code's file as it is now, or at the diagram's revision again. Where it was scrolled stays.
+    fn code_now(&mut self, now: bool) {
+        let Some(c) = &self.code else { return };
+        let Some(path) = self.d.sources.get(&self.at).and_then(|l| l.get(c.source)).map(|s| s.path.clone()) else { return };
+        let lines = match (&self.repo, &self.d.rev) {
+            (Some(repo), _) if now => code::now(repo, &path),
+            (Some(repo), Some(rev)) => code::file(repo, rev, &path),
+            _ => return,
+        };
+        let c = self.code.as_mut().expect("checked above");
+        (c.lines, c.now) = (lines, now);
+        self.say = if !now {
+            String::new()
+        } else if self.changed.contains(&path) {
+            tr!("今のファイル。行はずれているかもしれない", "The file as it is now. The line may have moved").into()
+        } else {
+            tr!("今のファイル（図の版と同じ）", "The file as it is now (the same as in the diagram)").into()
+        };
     }
 
     fn code_key(&mut self, k: KeyCode) -> bool {
@@ -877,6 +899,12 @@ impl View {
                 let next = (c.source + 1) % self.d.sources.get(&self.at).map_or(1, Vec::len);
                 self.open_code(next);
             }
+            // The file as it is now, near the same line (it may have moved); esc comes back to the diagram's version first
+            KeyCode::Char('w') => {
+                let now = !c.now;
+                self.code_now(now);
+            }
+            KeyCode::Esc if c.now => self.code_now(false),
             KeyCode::Esc | KeyCode::Char('q') => self.code = None,
             KeyCode::Char('?') => self.type_question(None),
             _ => return false,
@@ -923,9 +951,10 @@ impl View {
         let asked = format!("{q} {label}");
         // With the code open, what's on screen now too
         let screen = match &self.code {
-            Some(CodeView { lines: Ok(l), top, source, .. }) => {
+            Some(CodeView { lines: Ok(l), top, source, now, .. }) => {
                 let path = self.d.sources.get(&self.at).and_then(|s| s.get(*source)).map_or("", |s| s.path.as_str());
-                format!("{} {path}:{}\n{}\n", tr!("画面に見えているところ", "What is on the screen"), top + 1, code::around(l, top + self.seen.code_rows.max(20) / 2, self.seen.code_rows.max(20) / 2))
+                let what = if *now { tr!("画面に見えているところ（今のファイル。図の版ではない）", "What is on the screen (the file as it is now, not at the diagram's revision)") } else { tr!("画面に見えているところ", "What is on the screen") };
+                format!("{} {path}:{}\n{}\n", what, top + 1, code::around(l, top + self.seen.code_rows.max(20) / 2, self.seen.code_rows.max(20) / 2))
             }
             _ => String::new(),
         };
@@ -1485,7 +1514,7 @@ pub mod tests {
         v.page = PathBuf::from(format!("/d/{hostile}.html"));
         v.talk.push(said(Place::Node(1), None, "前", &format!("{hostile}。二つめ。")));
         press(&mut v, "→");
-        v.code = Some(CodeView { source: 0, lines: Ok(vec![hostile.clone(); 3]), line: 1, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec![hostile.clone(); 3]), line: 1, top: 0, g: false, now: false });
         let built = [
             ("quick", v.prompt("なぜ？", Some((0, 0)), false)),
             ("deep", v.prompt("なぜ？", Some((0, 0)), true)),
@@ -1656,7 +1685,7 @@ pub mod tests {
         assert_eq!(v.asked_at().1, Place::Node(1));
         // The code on the screen says which file it is
         v.d.sources.insert(1, (1..5).map(|i| crate::svg::Source { path: format!("x/{i}.rs"), line: 1, label: String::new() }).collect());
-        v.code = Some(CodeView { source: 3, lines: Ok(vec!["fn four() {}".into(); 5]), line: 1, top: 2, g: false });
+        v.code = Some(CodeView { source: 3, lines: Ok(vec!["fn four() {}".into(); 5]), line: 1, top: 2, g: false, now: false });
         assert!(v.prompt("q", None, false).contains("画面に見えているところ x/4.rs:3\n"));
     }
 
@@ -1671,6 +1700,42 @@ pub mod tests {
         assert_eq!((v.at, v.play, v.step()), (1, false, Some(2)), "b.rs, the box the step goes to");
         v.tick(9.0);
         assert_eq!(v.step(), Some(2));
+    }
+
+    #[test]
+    fn w_shows_the_file_as_it_is_now_and_esc_comes_back_to_the_diagrams_version() {
+        let d = std::env::temp_dir().join(format!("diagwalk-now-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "then\nx\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        std::fs::write(d.join("a.rs"), "added\nnow\n").unwrap();
+        let mut v = View::new(three(), PathBuf::from("/x.html"), Some(d.clone()));
+        v.d.rev = Some("HEAD".into());
+        v.d.sources.insert(0, vec![crate::svg::Source { path: "a.rs".into(), line: 1, label: String::new() }]);
+        v.changed.insert("a.rs".into());
+        press(&mut v, "o");
+        let shown = |v: &View| v.code.as_ref().map(|c| (c.lines.clone().unwrap_or_default(), c.now));
+        assert_eq!(shown(&v), Some((vec!["then".into(), "x".into()], false)));
+        press(&mut v, "jw");
+        assert_eq!(shown(&v), Some((vec!["added".into(), "now".into()], true)));
+        assert_eq!((v.code.as_ref().unwrap().top, v.say.as_str()), (1, "今のファイル。行はずれているかもしれない"), "where it was scrolled stays");
+        assert!(v.prompt("x", None, false).contains("（今のファイル。図の版ではない）"));
+        // esc: first back to the diagram's version, then out of the code
+        v.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(shown(&v), Some((vec!["then".into(), "x".into()], false)));
+        v.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(v.code.is_none());
+        // w again goes back too; the next source opens at the revision
+        press(&mut v, "ow");
+        assert!(v.code.as_ref().is_some_and(|c| c.now));
+        press(&mut v, "w");
+        assert!(v.code.as_ref().is_some_and(|c| !c.now) && v.say.is_empty());
+        press(&mut v, "wo");
+        assert!(v.code.as_ref().is_some_and(|c| !c.now && c.lines == Ok(vec!["then".into(), "x".into()])));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1980,12 +2045,12 @@ pub mod tests {
         press(&mut v, "o");
         assert!(v.code.as_ref().unwrap().lines.as_ref().is_err_and(|e| e.contains("--repo")));
         assert!(press(&mut v, "q") && v.code.is_none(), "q in the code only closes the code");
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 5]), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 5]), line: 3, top: 0, g: false, now: false });
         press(&mut v, "jjjjjjjjj");
         assert_eq!(v.code.as_ref().unwrap().top, 4);
         press(&mut v, "kkkkkkkkkr");
         assert_eq!(v.code.as_ref().unwrap().top, 2);
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false, now: false });
         v.seen.code_rows = 10;
         press(&mut v, "dd");
         assert_eq!(v.code.as_ref().unwrap().top, 10);
@@ -2023,7 +2088,7 @@ pub mod tests {
         v.d.views.push(Sight { label: "見".into(), note: String::new(), focus: vec![0] });
         // From line 3 of the code being read
         press(&mut v, "+u");
-        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false });
+        v.code = Some(CodeView { source: 0, lines: Ok(vec!["x".into(); 50]), line: 3, top: 0, g: false, now: false });
         press(&mut v, "jj");
         (v.free, v.cam, v.aim) = (true, Some((4.0, 5.0)), (4.0, 5.0));
         let before = v.spot();

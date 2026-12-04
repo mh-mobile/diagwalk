@@ -359,7 +359,8 @@ fn look(views: &[View], at: usize, summing: bool) -> String {
             let rev = v.d.rev.as_deref().unwrap_or("");
             let count = v.d.sources.get(&v.at).map_or(0, Vec::len);
             let since = if v.changed.contains(&s.path) { "; the file has changed since" } else { "" };
-            out += &format!("code open: {}:{} (source {}/{count} of {}: {}) at revision {}{since}\n", s.path, s.line, c.source + 1, node(v, v.at), s.label, &rev[..rev.len().min(12)]);
+            let version = if c.now { "as it is now in the working tree, not at the diagram's revision (the cited line may have moved)".to_string() } else { format!("at revision {}{since}", &rev[..rev.len().min(12)]) };
+            out += &format!("code open: {}:{} (source {}/{count} of {}: {}) {version}\n", s.path, s.line, c.source + 1, node(v, v.at), s.label);
             match &c.lines {
                 Ok(lines) => {
                     let end = (c.top + v.seen.code_rows.max(1)).min(lines.len());
@@ -531,7 +532,7 @@ pub mod tests {
         v.changed.insert("a.rs".into());
         assert!(diagram(&v).contains("    source 1: a.rs:1 x (the file has changed since the revision)\n"));
         v.at = 1;
-        v.code = Some(crate::view::CodeView { source: 0, lines: Ok(vec![]), line: 1, top: 0, g: false });
+        v.code = Some(crate::view::CodeView { source: 0, lines: Ok(vec![]), line: 1, top: 0, g: false, now: false });
         assert!(look(&[v], 0, false).contains("at revision r; the file has changed since\n"));
     }
 
@@ -601,7 +602,7 @@ pub mod tests {
         v.talk.push(crate::view::tests::said(Place::Node(1), None, "前の問", "前の答。次の文。"));
         v.talk.push(crate::view::tests::said(Place::Node(2), None, "よその問", "よその答"));
         press(&mut v, "→u");
-        v.code = Some(crate::view::CodeView { source: 0, lines: Ok((1..=40).map(|i| format!("line{i}")).collect()), line: 3, top: 1, g: false });
+        v.code = Some(crate::view::CodeView { source: 0, lines: Ok((1..=40).map(|i| format!("line{i}")).collect()), line: 3, top: 1, g: false, now: false });
         v.seen.code_rows = 5;
         press(&mut v, "?なに");
         let mut views = [v];
@@ -622,6 +623,9 @@ pub mod tests {
             assert!(s.contains(part), "{part}\n{s}");
         }
         assert!(!s.contains("line7") && !s.contains("よその"), "{s}");
+        views[0].code.as_mut().unwrap().now = true;
+        assert!(look(&views, 0, true).contains("code open: src/b.rs:3 (source 1/1 of box b \"B\": 根拠) as it is now in the working tree, not at the diagram's revision"));
+        views[0].code.as_mut().unwrap().now = false;
         // Doesn't move while typing. Nor during Q's summary
         let (ok, why) = call(&mut views, "show", json!({"box": "a"}));
         assert!(!ok && why.contains("質問を打っている") && views[0].at == 1, "{why}");

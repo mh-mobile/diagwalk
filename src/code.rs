@@ -31,7 +31,28 @@ pub fn file(repo: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
         let why = String::from_utf8_lossy(&out.stderr).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(clean).unwrap_or_default();
         return Err(if ja() { format!("{rev} で読めない：{why}") } else { format!("can't read it at {rev}: {why}") });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().map(|l| short(clean(&l.replace('\t', "    ")))).collect())
+    Ok(shown(&out.stdout))
+}
+
+/// The file as it is now in the working tree (it may have changed since the revision). The same paths as `file`.
+pub fn now(repo: &Path, path: &str) -> Result<Vec<String>, String> {
+    if path.starts_with('/') || path.split('/').any(|c| c == "..") || !inside(repo, path) {
+        return Err(if ja() { format!("{path} は --repo の外を指している") } else { format!("{path} points outside --repo") });
+    }
+    std::fs::read(repo.join(path)).map(|b| shown(&b)).map_err(|e| if ja() { format!("今のファイルを読めない：{e}") } else { format!("can't read the file as it is now: {e}") })
+}
+
+/// Whether the path, its links followed, is still in the folder (a link may point anywhere). One that isn't there is.
+fn inside(repo: &Path, path: &str) -> bool {
+    match (repo.join(path).canonicalize(), repo.canonicalize()) {
+        (Ok(full), Ok(repo)) => full.starts_with(repo),
+        _ => true,
+    }
+}
+
+/// Lines as shown: tabs as spaces, control characters out, each cut at LONG.
+fn shown(b: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(b).lines().map(|l| short(clean(&l.replace('\t', "    ")))).collect()
 }
 
 /// The cited files that differ in the working tree from the revision (changed in a later commit, or
@@ -470,6 +491,24 @@ mod tests {
         for (repo, rev) in [(d.clone(), "--help"), (d.clone(), ""), (d.clone(), "nothere"), (d.join(".git"), rev.as_str())] {
             assert!(changed(&repo, rev, &paths(&["edited.rs"])).is_empty(), "unknown is unchanged: {rev}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_file_as_it_is_now_is_read_only_inside_the_repository() {
+        let d = std::env::temp_dir().join(format!("diagwalk-now-file-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("r/sub")).unwrap();
+        std::fs::write(d.join("r/sub/a.rs"), "a\tb\r\nc\n").unwrap();
+        std::fs::write(d.join("outside.rs"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(d.join("outside.rs"), d.join("r/out.rs")).unwrap();
+        std::os::unix::fs::symlink("sub/a.rs", d.join("r/in.rs")).unwrap();
+        let r = d.join("r");
+        assert_eq!(now(&r, "sub/a.rs"), Ok(vec!["a    b".to_string(), "c".to_string()]));
+        assert_eq!(now(&r, "in.rs").map(|l| l.len()), Ok(2), "a link inside is followed");
+        for path in ["out.rs", "../outside.rs", "/etc/hosts"] {
+            assert!(now(&r, path).is_err_and(|e| e.contains("--repo の外")), "{path}");
+        }
+        assert!(now(&r, "gone.rs").is_err_and(|e| e.starts_with("今のファイルを読めない")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
