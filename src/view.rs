@@ -72,6 +72,8 @@ pub struct Seen {
     pub code_rows: usize,
     /// Where typing happens. The terminal's cursor is put here (the IME's candidates show here)
     pub caret: Option<(u16, u16)>,
+    /// Where what was just said is, when it has a link (a click opens it)
+    pub link: Option<(Rect, String)>,
 }
 
 pub struct View {
@@ -124,6 +126,8 @@ pub struct View {
     /// The same against the merge-base, for the boxes a pull request removed (their code is read there)
     pub changed_base: HashSet<String>,
     changes: Option<Receiver<(HashSet<String>, HashSet<String>)>>,
+    /// A send to ArtiTail under way (P)
+    sending: Option<Receiver<Result<String, String>>>,
     /// What each cited line says at the revision, read on another thread when opened
     pub cited: code::Cited,
     reads: Option<Receiver<code::Cited>>,
@@ -214,6 +218,7 @@ impl View {
             changed: HashSet::new(),
             changed_base: HashSet::new(),
             changes: None,
+            sending: None,
             cited: code::Cited::new(),
             reads: None,
             serial,
@@ -387,6 +392,12 @@ impl View {
 
     /// Receives more of the answers.
     pub fn listen(&mut self) {
+        // Here, not in tick: a send that ends while another tab is shown is said there too
+        match self.sending.as_ref().map(Receiver::try_recv) {
+            Some(Ok(said)) => (self.sending, self.say) = (None, said.unwrap_or_else(|why| why)),
+            Some(Err(TryRecvError::Disconnected)) => self.sending = None,
+            _ => {}
+        }
         // A question whose agent started gets it; one deleted (or deleted and brought back, stopped) meanwhile
         // lets it go, which stops it
         let all = &mut self.talk;
@@ -794,6 +805,15 @@ impl View {
                     Ok(()) => tr!("HTML を、今の状態で開きました", "Opened the HTML in this state").into(),
                     Err(why) => why,
                 }
+            }
+            KeyCode::Char('P') => {
+                if self.sending.is_none() {
+                    let (tx, rx) = channel();
+                    let (page, title) = (self.page.clone(), self.d.title.clone());
+                    std::thread::spawn(move || tx.send(crate::artitail::send(&page, &title)));
+                    self.sending = Some(rx);
+                }
+                self.say = tr!("ArtiTail に送っています…", "Sending to ArtiTail…").into();
             }
             KeyCode::PageUp => self.scroll_panel(-8),
             KeyCode::PageDown => self.scroll_panel(8),

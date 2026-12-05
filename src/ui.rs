@@ -91,6 +91,7 @@ fn help_keys() -> Keys {
         ("PgUp / PgDn", tr!("右の欄を動かす（ホイールも）", "scroll the side panel (wheel too)")),
         ("tab / shift-tab", tr!("次の図、前の図", "next diagram, previous diagram")),
         ("H", tr!("いまの状態で HTML を開く", "open the HTML in this state")),
+        ("P", tr!("HTML を ArtiTail に送る（~/.diagwalk/artitail-url に URL を書いたとき）", "send the HTML to ArtiTail (with its URL in ~/.diagwalk/artitail-url)")),
         ("Q", tr!("分かったことをまとめて終わる", "sum up what you learned and quit")),
         ("q", tr!("まとめずに終わる（問答は残る）", "quit without a summary (questions are kept)")),
         ("esc", tr!("全体の再生に戻る", "back to playing the whole diagram")),
@@ -183,6 +184,7 @@ pub fn draw(pen: &mut Pen, titles: &[String], at: usize, v: &mut View, finish: O
     v.seen.lines.clear();
     v.seen.mini = None;
     v.seen.caret = None;
+    v.seen.link = None;
     if all.width < 50 || all.height < 14 {
         pen.fill(all, style(TEXT, BG));
         pen.write(1, 0, all.width.saturating_sub(1), tr!("50x14 以上に広げてください", "Make the window at least 50x14"), style(TEXT, BG));
@@ -804,6 +806,8 @@ fn lines(v: &View, w: usize) -> Vec<Row> {
 fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
     // The typing field and notices are fixed at the bottom
     let mut under: Vec<(String, Look)> = vec![];
+    // How many of under's rows are what was just said (they come last, at the panel's foot)
+    let mut said = 0;
     if let Some((what, s)) = &v.typing {
         if let Some(quote) = v.from.and_then(|(n, i)| v.talk[n].sentences().get(i).cloned()) {
             under.push((format!("└ {}", trim(&quote, (r.width as usize).saturating_sub(2))), Look::Dim));
@@ -828,10 +832,16 @@ fn side_panel(pen: &mut Pen, r: Rect, v: &mut View) {
             }
         }
         if !v.say.is_empty() {
+            let before = under.len();
             under.extend(wrap(&v.say, r.width as usize).into_iter().map(|l| (l, Look::Mark)));
+            said = under.len() - before;
         }
     }
     let keep = under.len().min(r.height as usize);
+    if let Some(url) = crate::artitail::link(&v.say).filter(|_| said > 0) {
+        let rows = said.min(keep) as u16;
+        v.seen.link = Some((Rect { y: r.y + r.height - rows, height: rows, ..r }, url.to_string()));
+    }
     let cut = under.len() > keep;
     let mut under = under.split_off(under.len() - keep);
     // What is typed can be taller than the panel: its top is cut, and that shows
