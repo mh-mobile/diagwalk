@@ -36,6 +36,11 @@ archify diagram, and opens it beside your conversation.
 - **Fix it while open.** When the diagram's file changes, the open window reads it
   again. Questions stay on the places still in the diagram.
 - **Switch to the browser.** `H` opens the same state in archify's HTML viewer.
+- **Send to ArtiTail.** With an [ArtiTail](https://github.com/mh-mobile/artitail) URL in
+  `~/.diagwalk/artitail-url` (`echo https://artitail.<tailnet>.ts.net > ~/.diagwalk/artitail-url`),
+  `P` sends the diagram's HTML and shows the URL to view it.
+  Where it went is kept beside the diagram in `.artitail`, so sending a changed diagram again adds a
+  version to the same artifact. It is sent with `curl` (without `~/.curlrc` or a proxy).
 - **Wrap up.** `Q` drafts notes from your questions and answers, and tells the
   conversation beside where they are when its relay is open.
 
@@ -168,6 +173,9 @@ question, diagwalk sends it to the agent that built the diagram (`claude -p` or
   what you are typing, and the Q&A there. It goes to the agent's model provider like
   the rest of the conversation. So do questions you send to the conversation (`@`),
   and where the notes are when you finish with `Q`.
+
+- **`P`, if an ArtiTail URL is written:** the diagram's HTML goes to the ArtiTail at that URL. The HTML
+  includes what the cited lines say. Use `http://` only for localhost or inside a tailnet.
 
 Don't put secrets in diagrams. Files whose names look like secrets are not sent as
 `git grep` hits, and `w` doesn't open them. In the hits that are sent, the value is replaced with `***` where a

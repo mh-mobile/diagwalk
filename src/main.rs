@@ -1,5 +1,6 @@
 //! Reads archify diagrams by moving through them in the terminal. Shows the same thing as the HTML, and can open the HTML in the current state.
 
+mod artitail;
 mod ask;
 mod canvas;
 mod chat;
@@ -898,7 +899,11 @@ fn mouse(v: &mut View, kind: MouseEventKind, p: Position) {
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if let Some((r, kx, ky)) = v.seen.mini.filter(|m| m.0.contains(p)) {
+            if let Some((_, url)) = v.seen.link.clone().filter(|l| l.0.contains(p)) {
+                if let Err(why) = artitail::open(&url) {
+                    v.say = why;
+                }
+            } else if let Some((r, kx, ky)) = v.seen.mini.filter(|m| m.0.contains(p)) {
                 let b = v.drawn().bounds;
                 let (w, h) = (v.seen.map.width as f64, v.seen.map.height as f64);
                 v.free = true;
@@ -1020,6 +1025,21 @@ mod tests {
         w.look(&mut v);
         assert!(w.reading.is_none() && v.say.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sent_link_is_where_it_is_shown() {
+        let mut v = view::tests::view();
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 140, 40));
+        v.say = "ArtiTail に送りました（v1、クリックで開く）：https://artitail.example.ts.net/#0123456789ab".into();
+        ui::draw(&mut ui::Pen { buf: &mut buf, plain: true }, &["x".into()], 0, &mut v, None);
+        let (r, url) = v.seen.link.clone().expect("a link");
+        assert_eq!(url, "https://artitail.example.ts.net/#0123456789ab");
+        let shown: String = (r.y..r.bottom()).flat_map(|y| (r.x..r.right()).map(move |x| (x, y))).map(|(x, y)| buf[(x, y)].symbol().to_string()).collect();
+        assert!(shown.contains("ArtiTail") && shown.contains("0123456789ab"), "{shown}");
+        v.say = "読み直した".into();
+        ui::draw(&mut ui::Pen { buf: &mut buf, plain: true }, &["x".into()], 0, &mut v, None);
+        assert!(v.seen.link.is_none());
     }
 
     #[test]
